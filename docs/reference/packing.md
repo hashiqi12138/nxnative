@@ -46,6 +46,13 @@
 - **Fix:** `profile_derivation_reason` treats committed shader tables as covering `shader_versions` plus any additional registered builds explicitly verified in `shader_covers` (Hades II `v655360`, FIFA 23 `v196608`); any other registered build derives its own shader tables even when `shader_versions` is present (and avoids extracting `shader_versions` unnecessarily). `report_profile_status` compares `pkg_ver`'s module build IDs (ignoring `display`) against `reg.builds().get(pkg_ver)` and reports registered builds without `[RED]`, while mismatched, mixed, or unregistered modules stay red. `dm/tools/tests/test_nsp_registered_update.py` covers all cases.
 - **Found on:** [Mario Kart World](../../dm/games/0400C3F00006E000/README.md) 1.8.0 (`v917504`, 11,601 shaders vs `v0`'s 11,558; PR #2621) and existing multi-build profiles such as [Super Mario Bros. Wonder](../../dm/games/010015100B514000/README.md) when packed without all `shader_versions`.
 
+### An update's prewarm capture reports missing shaders
+
+- **Symptom:** `merge_prewarm_seeds.py` reports `profile package v0` and `missing shader` for rows captured on an update. A capture with only duplicates and missing shaders can disappear from the local inbox.
+- **Cause:** the importer checked every capture against the repository profile's shader map. Its cleanup treated a key absent from that map as missing from the capture's version.
+- **Fix:** resolve the capture's version against shader coverage in the repository and local build profiles. Import shared rows using the repository map when a matching map is unavailable, and keep the capture if any rows remain unresolved. [Prewarm import usage](../development.md#prewarm-lists)
+- **Found on:** [Mario Kart World](../../dm/games/0400C3F00006E000/README.md#180). The same 1.8.0 compute key was accepted with the derived map and reported missing with the v0 map.
+
 ### A NUP or a dump of a game with no profile stops before the survey
 
 - **Symptom:** `[RED] a NUP packs only a game with a profile, and <title ID> has none: the survey that makes a provisional profile reads NSPs`, or the same line for a dump folder ([issue #1265](https://github.com/seedds/nxnative/issues/1265)). A folder holding `exefs/` and `romfs/` directly, or only `updates/<version>/`, was not taken for a dump at all: the script asks for `prod.keys`, then stops with `no NSP with a readable title ID`.
@@ -610,6 +617,14 @@
 - **Cause:** `shader_split.py` writes one row per shader key, where the key was first found, and it scans in path order: `aoc/<index>/…` sorts before most game paths. A DLC that ships a copy of one of the game's shaders gave that shader a DLC row whenever the DLC was installed, and a game row when it was not. `dlc_only_shader_change` requires the game's rows (the rows outside `/aoc/`) to be the same on both sides, so a profile split with such a DLC built only with that DLC, and one split without it would not have built with it.
 - **Fix:** general, in the split (`merge_keys`): a key found in both the game and a DLC is the game's row, whatever the scan order; otherwise the first copy is kept, and two different copies of one key are still red. The game's rows are then the same with or without any DLC, and the derivation rule stays strict in both directions. The profiles with DLC rows were split again with their DLC: PRAGMATA's 45 shared shaders moved to the game's rows (no other change); Mario + Rabbids Sparks of Hope (7 DLC) and FINAL FANTASY X/X-2 HD Remaster (2) came out the same; Xenoblade Chronicles 2, split here with more DLC than its profile, derived a DLC-only profile with no game row changed. `test_split_dlc_shared` (the merge: the game's copy in either order; fails without the change) and `test_nsp_incremental` `DlcOnlyShaders` (both directions with a shared shader; a profile under the old crediting is refused).
 - **Found on:** [PRAGMATA](../../dm/games/0400C76024710000/README.md) v196608 from a NUP with no DLC, against a profile split with `re_dlc_000.pak`, which holds 45 of the game's shaders ([issue #2439](https://github.com/seedds/nxnative/issues/2439), diagnosed by its reporter and a commenter, both splits checked on their data).
+
+### A generated profile omits the OpenGL library from the app
+
+- **Symptom:** the Mac or iOS build reports that it translated the OpenGL shaders for an NVN game, but the installed app has no supplemental GL library and its OpenGL draws are missing.
+- **Cause:** the packer generates a working profile when the registered profile has no committed NVN shader map. That derivation copied the build and settings but dropped `gl_capture.tsv`. Both packers use the list to decide whether the game needs the GL library alongside its NVN shaders.
+- **Fix:** a shader-only derivation keeps the registered GL capture list. A derivation for another build still starts without it. Refreshing copied files updates or removes the list without discarding the generated NVN shader tables.
+- **Check:** `test_nsp_incremental` covers copying, updating, removing and excluding the list for another build.
+- **Found on:** [NARUTO SHIPPUDEN: ULTIMATE NINJA STORM 4 ROAD TO BORUTO 1.1.0](../../dm/games/01003F800CF5C000/README.md), during app packaging.
 
 ### A program of a multi-program game mounts the wrong DLC
 

@@ -347,11 +347,19 @@ Most service calls can be found before they crash, before the first boot or the 
 
 ### A read-only mount of the game's own save data
 
-- **Symptom:** `game called nn::diag abort: Result 0, call site main+0x3917270` about 48 s into every start after the game first saved, right after `fs mount save0`; the first start, with no account save yet, went on. Earlier the log has `[RED] fs read-only mount of another program's save data SaveReadOnly: program <the game's own ID>, the host has none`.
-- **Cause:** the game mounts its own account save read-only as `SaveReadOnly` at boot (`fs::MountSaveDataReadOnly` with its own application ID; `fs::IsSaveDataExisting` had told it the save exists). The host answered every such mount TargetNotFound. Once an account save existed, the game read through that mount and aborted where it checks the mount's name against `SaveReadOnly` (main+0x349d880 → main+0x3917260).
-- **Fix:** `hle_fs.c` mounts the game's own save data read-only on its committed save directory (`DM_SAVE`, not the transaction's work directory), creating it empty on a first start, as the console creates the save data; another program's save data is still TargetNotFound, and so is the game's own when `DM_SAVE` is unset or its folder cannot be made (a red line, no exit).
-- **Check:** `make -C dm/host/tests GAME=<id> run` (`t_fs_case`): the own save mounts read-only, reads the committed files and not the uncommitted ones, refuses writes; another program's gets TargetNotFound; a first start mounts an empty save; no `DM_SAVE`, or a file in its place, gets TargetNotFound. In the game, a start with the save the abort happened on runs past it.
-- **Found on:** [Nintendo Switch Sports Resort](../../dm/games/04008E001F098000/README.md) (Switch 2, `04008E001F098000`, v65536).
+- **Symptom:** `game called nn::diag abort: Result 0, call site main+0x3917270` about 48 s into every start after the game first saved, right after `fs mount save0`; the first start, with no account save yet, went on. Earlier the log has `[RED] fs read-only mount of another program's save data SaveReadOnly: program <the game's own ID>, the host has none` (or `program 0000000000000000` when a guest passes `ApplicationId` 0 for the calling application).
+- **Cause:** the game mounts its own account save read-only as `SaveReadOnly` at boot (`fs::MountSaveDataReadOnly` with its own application ID; `fs::IsSaveDataExisting` had told it the save exists). The host answered every such mount TargetNotFound, and also compared `ApplicationId` 0 literally instead of treating Horizon's zero value as the calling application. Once an account save existed, the game read through that mount and aborted where it checks the mount's name against `SaveReadOnly` (main+0x349d880 → main+0x3917260).
+- **Fix:** `hle_fs.c` resolves `ApplicationId` 0 to the profile's program ID in both `fs::IsSaveDataExisting(ApplicationId, Uid)` and `fs::MountSaveDataReadOnly(name, ApplicationId, Uid)`, and mounts the game's own save data read-only on its committed save directory (`DM_SAVE`, not the transaction's work directory), creating it empty on a first start, as the console creates the save data; another program's save data is still TargetNotFound, and so is the game's own when `DM_SAVE` is unset or its folder cannot be made (a red line, no exit).
+- **Check:** `make -C dm/host/tests GAME=<id> run` (`t_fs_case`, `t_account_save`): `IsSaveDataExisting` and `MountSaveDataReadOnly` accept both the profile's program ID and `ApplicationId` 0 for registered users, mount read-only, read the committed files and not the uncommitted ones, see sibling commits live, and refuse writes; unknown UIDs and another program's ID get false / TargetNotFound; a first start mounts an empty save; no `DM_SAVE`, or a file in its place, gets TargetNotFound. In the game, a start with the save the abort happened on runs past it.
+- **Found on:** Nintendo Switch Sports Resort (Switch 2, `04008E001F098000`, v65536). The `ApplicationId` 0 case was found on STAR WARS: Battlefront Classic Collection. [Nintendo Switch Sports Resort](../../dm/games/04008E001F098000/README.md), [STAR WARS: Battlefront Classic Collection](../../dm/games/010040701B948000/README.md), [PR #3445](https://github.com/seedds/nxnative/pull/3445).
+
+### A save mount name reused after Unmount
+
+- **Symptom:** Battlefront II reports “Save failed” and the log says `fs write to a read-only mount` for `SaveGames2`.
+- **Cause.** The engine uses SDL to unmount `savedata`, change its mode and mount it writable before saving. The host treated save mounts as permanent, so the old name still referred to the read-only mount and the new mount returned `PathExists`.
+- **Fix.** Save mounts release their names on `Unmount`. A read-only mount reads the committed save, and a writable mount shares a live transaction or clones the committed save when no writable name remains. Releasing the last writable name invalidates its writable handles. Repeated remounts reuse table entries.
+- **Check.** `t_fs_case` reproduces the read-only to writable remount, commits a slot, switches back to read-only, and checks alias lifetime, rollback and slot reuse.
+- **Found on** [STAR WARS: Battlefront Classic Collection](../../dm/games/010040701B948000/README.md).
 
 ### Device save data on the account save's directory
 
@@ -471,7 +479,7 @@ Most service calls can be found before they crash, before the first boot or the 
 
 - **Symptom:** the game shows the add-on content version error (`game asks to show an error: add-on content version mismatch`) after its title screen, with every add-on in `DM_AOC_DIR`; with `DM_FS=1` the first add-on's file opens and the second's is not found under the same mount name (Pokémon Friends: `AVCtitle:/AocVersion/AocVersion_DLC01.json` opens, `AocVersion_DLC02.json` is `fs stat not found`).
 - **Cause:** the game checks each add-on in turn under one mount name: `MountAddOnContent("AVCtitle", index)`, read its version file, `Unmount`. On Horizon Unmount releases the name. The host's mount table is permanent and its Unmount a no-op, and a mount under a name in use answers success with the old target, so the second add-on's mount still showed the first one's files.
-- **Fix:** an add-on content mount releases its name at Unmount (`hle_fs.c` `host_unmount`): the entry is marked released, which no name lookup matches (`mnt_is`). The entry and its image stay, as an open image file names its entry by index, and a later mount of the same image under any name takes that entry back (`mount_releasable` / `mount_impl`), so cycling through the add-ons does not grow the table. Save, RomFS and other mounts keep the permanent table.
+- **Fix:** an add-on content mount releases its name at Unmount (`hle_fs.c` `host_unmount`): the entry is marked released, which no name lookup matches (`mnt_is`). The entry and its image stay, as an open image file names its entry by index, and a later mount of the same image under any name takes that entry back (`mount_releasable` / `mount_impl`), so cycling through the add-ons does not grow the table. The RomFS mount is permanent.
 - **Found on:** Pokémon Friends (`010008C01E742000`, update 1.1.5, two add-ons; no profile in the repository yet). Its expected versions are one string, `"3"`, compared for equality (`AocVersionCheker.Check`), which both add-ons hold.
 
 ### A cache storage mount name used for the next index
@@ -540,6 +548,13 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Found on:** a left and a right Joy-Con 2 on an M1 Pro Mac, macOS 27.2: [Metroid Dread](../../dm/games/010093801237C000/README.md) (both woke and played as one pair, pairing by Sync during the game, the Home quit prompt; a Joy-Con paired back to a Switch 2 woke for it and was left alone, `woke for another host`, until Sync paired it with the Mac again) and [Super Mario Odyssey](../../dm/games/0100000000010000/README.md) (motion: the cap throw by shaking, from the pair's right Joy-Con; rumble on both Joy-Cons).
 - **Note:** protocol credit: the community's reverse engineering of these controllers ([Finally the Controller Works](https://github.com/Peterksharma/switch2mac), ndeadly/switch2_controller_research, trevlars/switch2-controllers-linux, Nadeflore/switch2-controllers); the code was written from those notes. A Pro Controller 2 (an M4 Pro Mac, Super Mario Bros. Wonder 1.2.0, [issue #1267](https://github.com/seedds/nxnative/issues/1267)) paired by Sync on the first try and sends the Joy-Con 2's report layout (GR `0x1000000`, GL `0x2000000`, C `0x4000`), with full stick travel from its factory calibration and Home's quit prompt; its rumble channel came from the notes and is now [checked in Echoes of Wisdom](../../dm/games/01008CF01BAAC000/README.md#controller-rumble), and its gyro scale is the Joy-Con 2's, not measured on it. Its motion map is measured: [A Pro Controller 2's motion turned a quarter turn](#a-pro-controller-2s-motion-turned-a-quarter-turn). This Mac's own address comes from `IOBluetoothHostController`, read once the app may use Bluetooth. On iOS there is no API for the device's own address, so a controller in pairing mode is used there without bonding. The Joy-Con 2's mouse sensor: [The Joy-Con 2 mouse sensor and pointer](#the-joy-con-2-mouse-sensor-and-pointer).
 
+### A third-party Joy-Con 2 that answers only on the console's command channel
+
+- **Symptom:** with Switch 2 controllers on, holding Sync on a NYXI Hyperion 3 (a Joy-Con 2 replacement that advertises exactly like one: `0x0553`, `057E:2066` / `2067`) logs `command 0x02 timed out` and `the controller did not answer the identity read`, and the host drops it; the controller switches off. A standalone CoreBluetooth probe saw the same: no reply to any command on `649D4AC9-…` (identity read, `0x07/0x01`, `0x10/0x01`, feature masks, player lights), with or without the SMP security request macOS gets from it about 0.8 s after connecting.
+- **Cause:** the controller implements only the console's own path. It takes commands only on the "vibration + command" channel (handle `0x0016`: `65A724B3-…` right, `CE49A830-…` left), as the report the console sends there (`0x00`, a 16-byte rumble block, then the command), and it sends only its side report (handle `0x000E`: `D5A9E01E-…` / `CC1BBBB5-…`, reports `0x08` / `0x07`), never the common report on `AB7DE9BE-…FD2`, even after `0x03/0x0A`. Its compact 30-byte motion carries an orientation quaternion and the accelerometer, no gyro. It ends the connection about 30 s after it is made unless the host is subscribed to the side report. Its memory reads back filler for the stick calibration blocks (the stick drifted with them); the identity block is real (serial, `057E`, `2066`).
+- **Fix:** when the first command on the shared channel gets no answer (before any reply has arrived), `pad_switch2_apple.m` sends it again on the vibration + command channel and routes subsequent commands and 1 s keepalives there (`s2_command_vc`), subscribes to the side report instead of the common report, and rewrites each side report as the common report (`s2_side_to_common`: buttons, the stick in its side's slot, the accelerometer, and the angular rate from the change of orientation between reports at the controller's 800 Hz sample time). Such a controller skips stored stick calibration and uses typical values. Bonding (`0x15`) works through the same channel: the controller then wakes toward the Mac. Rumble needs nothing new: the usual 33-byte report on its vibration channel buzzes it (a 17-byte one, or rumble on the vibration + command channel, does not). Nintendo's Joy-Con 2s answer on the shared channel at once and never reach this path.
+- **Found on:** a left and a right NYXI Hyperion 3 (base model) on an M5 Pro Mac (Apple N1 Bluetooth), macOS 26.6.2: Super Mario Odyssey (both as one pair: sticks, buttons, the cap throw by shaking, rumble), Mario Kart World 1.8.0 (a whole race; [issue #3421](https://github.com/seedds/nxnative/issues/3421), [PR #3423](https://github.com/seedds/nxnative/pull/3423)). Motion and side-report layouts follow `novakpetya/linux-switch2`'s `PROTOCOL.md` (sections 13-27). Not checked: a Pro-style third-party controller (its side report `0x09` is not mapped, so Pro Controller 2 does not enter this fallback), and a Nintendo Joy-Con 2 with this change (it takes the unchanged path).
+
 ### A Switch 2 controller's stick at rest reads as in use
 
 - **Symptom:** a game that turns a feature off while a stick is in use keeps it off after the stick is let go, some of the time. Breath of the Wild with a Pro Controller 2: motion aiming did nothing on about half the aims, and from the first use of the right stick on.
@@ -578,6 +593,7 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Symptom:** a pair of Joy-Cons is one Pro-style controller: the game cannot see a dual controller with two sensors, one Joy-Con cannot be a sideways player with its rail buttons, and a game's single / dual assignment calls (`SetNpadJoyAssignmentModeSingle` / `Dual`) change nothing; a game that wants two players from one pair (its controller screen) gets one.
 - **Cause:** every controller was a full-key (or handheld) npad: `style_for_player` knew only those two styles, the styles the game supports were recorded but never consulted, `fill` kept the low 16 button bits (no SL / SR), the vibration handles knew types 3 and 4 only, and the assignment calls were ignored.
 - **Fix:** a front end that reads Joy-Cons one by one reports them to the npad layer (`dm_joy_attach`, `dm_joy_set`, `dm_motion_set_joy` in `dm_input.h`, no controller-specific names); nothing changes until one does. Docked, a pad that holds both Joy-Cons is one JoyDual npad (both Joy-Cons' buttons, rail buttons included, each stick on its side, a six-axis handle per Joy-Con) when the game supports JoyDual; when the game asks for single assignment, the left Joy-Con stays on the npad (JoyLeft, or the one the game named) and the other takes the lowest free supported npad (JoyRight); one Joy-Con alone is JoyLeft or JoyRight. The controller applet splits a pair when the game wants more players than there are controllers. A game that supports no Joy-Con style gets the pad's merged state as a whole controller: full-key, or JoyDual when the game supports JoyDual but not full-key ([A controller in a style the game does not support](#a-controller-in-a-style-the-game-does-not-support)). Vibration handles exist for the Joy-Con styles (type 5, 6, 7) and reach the motor of their Joy-Con, on whichever npad it is. Handheld mode: player 1's Joy-Cons count as attached to the console (the Handheld npad) and are not split; a player 2 Joy-Con pair is as docked.
+- **Joining a split pair back:** a pair the game split by single assignment stayed split until the game set dual assignment again: `MergeSingleJoyAsDualJoy` and `StartLrAssignmentMode` were ignored, and the L + R gesture joined only two Joy-Cons the transport held apart. Mario Kart World 1.8.0 split a pair in its two-player screen and kept it split back in single player. Now `MergeSingleJoyAsDualJoy` on the two halves' npads (either order) makes the pair one dual npad again; while `StartLrAssignmentMode` is active and the game supports `JoyDual`, pressing L on the left Joy-Con and R on the right one (without rail buttons, while docked) rejoins the pair immediately; and outside L/R assignment mode, holding L and R for three seconds (`JOY_REJOIN_NS`) joins a pair the game split. Found on: a NYXI Hyperion 3 pair in Mario Kart World 1.8.0 (the 3 s gesture, after the 2P screen) on an M5 Pro Mac, macOS 26.6.2; `MergeSingleJoyAsDualJoy` and `StartLrAssignmentMode` are covered by `t_hid`.
 - **Choosing on the controllers:** the Switch 2 transport pairs a left and a right Joy-Con that connect; holding SL + SR on one of a pair for three seconds gives it a player of its own, and holding L on a left one alone and R on a right one alone for three seconds pairs them (`s2_gesture`), as a Switch's Change Grip/Order screen does, without its screen.
 - **Found on:** a left and a right Joy-Con 2 on a Mac:
 
@@ -834,6 +850,15 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `t_hid` (`t_imu_noise`: spread, whiteness and the stillness criterion; `t_live_rest`, `t_live_still_dither`, `t_six_ic_info`, the calibration load and store) and `t_motion` (`rest_checks`). With a DualSense, over 1,876 still answers the game got a mean gyro of 0.00, −0.04, −0.00 deg/s after its offset (0.6, 0.1, −0.7 deg/s) was learned.
 - **Found on:** [Nintendo Switch Sports Resort](../../dm/games/04008E001F098000/README.md) (`04008E001F098000`, v65536).
 
+### Unaltered six-axis passthrough
+
+- **Symptom:** at boot, `[RED] sf: the game connects to service hid itself, which the host does not serve`, then `CRASH sig=11 addr=0` in `hid::detail::EnableSixAxisSensorPassthrough` (`sdk+0x244fac` in SDK 13.3.4), under `hid::EnableSixAxisSensorPassthrough`.
+- **Cause:** as for [forced vibration sessions](#forced-vibration-sessions), the SDK's call goes to the hid service (IHidServer `EnableSixAxisSensorUnalteredPassthrough`, and `IsSixAxisSensorUnalteredPassthroughEnabled` for the getter), which sm refuses, and reads the null service object.
+- **Fix:** `hle_hid.c` answers `EnableSixAxisSensorPassthrough` and `IsSixAxisSensorPassthroughEnabled`. The setting is kept per sensor, as the game last set it, with device 2's under device 0 as for its calibration, and a handle that is no npad or names a device past 2 is refused with the SDK's codes. The host's values do not change with it: it has no user calibration to leave out, and the rest offset it takes off a GameController's gyro stays.
+- **Open:** what passthrough leaves out on a console is taken from its name (the user calibration); no game is known to read the difference.
+- **Check:** `t_hid`: off before it is set, then as set; per device; on and off through device 2 read through device 0, and the other way, on a sensor nothing else set; the two invalid handles refused.
+- **Found on:** Nintendo Switch Sports 1.5.0 (`0100D2F00D5C0000`, no profile here), [#3378](https://github.com/seedds/nxnative/issues/3378): it crashed about 2.8 s after boot, before the title screen; the reporter's run with the same two hooks gets past it.
+
 ### `nfp`'s extended application area
 
 - **Symptom:** `[RED] sf: the game connects to service nfp:user itself`, then `game called nn::diag abort: Result 0xe15` under the game's own initialization (`main+0x115deb0`).
@@ -1025,9 +1050,11 @@ Most service calls can be found before they crash, before the first boot or the 
 
 ### Mouse, keyboard and key code maps
 
-- **Symptom:** the first boot aborted in `hid::GetMouseState` (the SDK's mouse resource was never initialized).
+- **Symptom:** the first boot aborted in `hid::GetMouseState` (the SDK's mouse resource was never initialized). With SDK 20.5.3, `InitializeMouse(const MouseHandle&)` aborts at boot with `Result 0xe15` and `[RED] sf: the game connects to service hid itself`.
+- **Cause:** the handle overloads reach the same SDK mouse resource for the ordinary mouse. `GetMouseHandle()` creates the value 0 without HID IPC. The SDK initializer then tries to activate that resource through the absent HID service.
 - **Fix:** hooked: `hid::GetMouseState`, `hid::GetKeyboardStates`, and `kpr::GetKeyCodeMap`, which asks the settings service (`settings::detail::GetKeyCodeMap`) for the keyboard layout's map; the host leaves the map zero.
-- **Found on:** [13 Sentinels: Aegis Rim](../../dm/games/01003FC01670C000/README.md) (SDK 11, `GetMouseState`); [Monster Hunter Rise](../../dm/games/0100B04011742000/README.md) (SDK 11, `GetKeyboardStates`); [DRAGON QUEST VII Reimagined](../../dm/games/0100A9D01C446000/README.md) (`kpr::GetKeyCodeMap`: the game zeroes a 0x1000-byte map and fetches it only once a keyboard reports keys, `main+0x1f0eb4`).
+- `InitializeMouse(handle)` and `GetMouseStates(states, count, handle)` reuse the existing disconnected mouse handling. A history with no samples returns zero and leaves the buffer untouched. With zero entries available, the SDK history read does the same (`sdk+0x63d934` to `sdk+0x63dab8`). The game's poll branches on the returned count (`main+0x968104`).
+- **Found on:** [13 Sentinels: Aegis Rim](../../dm/games/01003FC01670C000/README.md) (SDK 11, `GetMouseState`); [Monster Hunter Rise](../../dm/games/0100B04011742000/README.md) (SDK 11, `GetKeyboardStates`); [DRAGON QUEST VII Reimagined](../../dm/games/0100A9D01C446000/README.md) (`kpr::GetKeyCodeMap`: the game zeroes a 0x1000-byte map and fetches it only once a keyboard reports keys, `main+0x1f0eb4`); Cyberpunk 2077 (v262144, `InitializeMouse(handle)` at `main+0x968060`).
 
 ### Poké Ball Plus (Palma)
 
@@ -1072,6 +1099,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Found on:** [Mario Kart 8 Deluxe](../../dm/games/0100152000022000/README.md) (4.0.0 and 4.0.1; GitHub issue #550).
 - **Check:** `t_oe` and `t_hid` (`dm/host/tests`). On the Mac, from a save past the Mii pick: L+R at the title, Down, A (2P), A (Grand Prix), A (50cc). The log shows `oe library applet: controller support`, then `oe focus state → 2 (library applet open)` and `→ 1 (library applet closed)`, and the character select takes input. With one controller and no window (or under `DM_CTL`) the applet logs `too few, closed as the player would (canceled)` once and the engine class menu comes back; with a window its prompt waits for a second player ([The controller applet waits for players](#the-controller-applet-waits-for-players)).
 
+### A foreground applet leaves an AlwaysSuspend game running
+
+- **Symptom:** the profile selector is still open when the game crashes with a watchdog timeout. Cyberpunk 2077's watchdog reaches an undefined instruction at `main+0xd22624` after counting 120 seconds of `SleepThread` intervals.
+- **Cause:** focus handling mode 3 (AlwaysSuspend) suppresses focus notifications because Horizon suspends application execution while a library applet owns the foreground. The host recorded the focus state and blocked the applet caller. Other guest threads could still leave kernel waits and run.
+- **Fix:** in AlwaysSuspend mode, an open foreground library applet freezes the guest clock and parks guest threads at counter reads and when returning from SVC and spin-wait gates. The native UI remains responsive. The last applet's return releases those gates, even if another reason keeps the guest clock frozen.
+- **Found on:** Cyberpunk 2077, Switch 2 update `v262144`.
+- **Check:** `t_oe` covers nested applets and focus mode changes during an applet. `t_sync_wait` covers overlapping suspension reasons.
+
 ### The controller applet waits for players
 
 - **Symptom:** with [Press a button to join](../settings.md#press-a-button-to-join) on, a game's player screen closes when the game asks for more players than have pressed a button. The log shows `hid controller applet: 2 to 2 players wanted, 1 connected: too few, closed as the player would (canceled)` (Mario Kart World 1.8.0, pull request #1596).
@@ -1096,6 +1131,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** the host now does the same (`hle_swkbd.c`). The iOS input box froze the clock a second time around its own wait (`front_ios.m`), so the first fix changed nothing on the phone (4,977 ms and 2,577 ms frames, 5,181 wakeups a second): look for every caller of `guest_clock_freeze_for`, the front ends included. The inline keyboard keeps the freeze: its game (Monster Hunter Rise) does not block on hardware at all, and the host's input box blocks it.
 - **Found on:** [Octopath Traveler 0](../../dm/games/01005270232F2000/README.md).
 - **Check:** on the Mac `DM_KBD=<text> DM_TEST_SWKBD_HOLD_MS=8000` holds the keyboard up: frozen, 8.8 fps and 7,936 wakeups a second in that window; running, 30 fps and 1,788.
+
+### The software keyboard reads the SDK's work buffer
+
+- **Symptom:** `CRASH sig=11` in `swkbd_u16_to_u8` under `swkbd_show` when the player opens the world-name keyboard.
+- **Cause** — The host read the initial-text work-buffer pointer from `ShowKeyboardArg+0x4d0`. SDK 4.4.1 uses `+0x400`, as both `ShowKeyboard` (`sdk+0x1c9500`) and `SetInitialText` (`sdk+0x1c9df0`) show. In the crash the host added the correct text offset `0x14` to an unrelated word from beyond the old argument.
+- **Fix** — `hle_swkbd.c` reads the SDK 3–5 work-buffer field when there is initial text. The layout also appears in SDK 3.5.3 (Manual Samuel) and 5.5.0 (Cuphead). SDK 6.5.0 (Fire Emblem: Three Houses) already uses `+0x4d0`.
+- **Found on** — [Minecraft: Nintendo Switch Edition](../../dm/games/01006BD001E06000/README.md).
+- **Check** — `t_swkbd` passes an SDK 4 argument with initial text and checks that the applet presents the text and returns UTF-16 when requested.
 
 ### The inline keyboard as a resident library applet
 
@@ -1131,6 +1174,13 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Cause:** `nn::ngc::ProfanityFilter` is polymorphic and Monster Hunter Rise masks the name through its vtable (slot 8, `MaskProfanityWordsInText(int *, char16_t *, uint32_t)`). The constructor hook did nothing, so the object kept what the heap held. Other games call the methods by name: DARK SOULS: REMASTERED calls the UTF-16 overload (`EPiPtj`) by name, and the host had taken it over only in the filter's vtable, so the SDK's version ran on a filter whose word list the host never loaded; The Great Ace Attorney Chronicles calls `ngc::ProfanityFilter::MaskProfanityWordsInText(int *, char *, uint32_t)`, `SetMaskMode` and `Finalize` by name rather than through the vtable.
 - **Fix:** the filter now gets a host vtable (`ngc_vtable` in `hle_misc.c`): each slot of the SDK's `_ZTVN2nn3ngc15ProfanityFilterE` is matched by address with the class's methods, and slots the loader already bound to forced take-overs keep them. The `unsigned short` and `char16_t` overloads are taken over by name too, as are the `char` overload, `SetMaskMode` and `Finalize` (`hle_misc.c`). Nothing is masked or reported.
 - **Found on:** [Monster Hunter Rise](../../dm/games/0100B04011742000/README.md) (the vtable); [DARK SOULS: REMASTERED](../../dm/games/01004AB00A260000/README.md) (SDK 4.5.0; one boot: the UTF-16 overload by name); [The Great Ace Attorney Chronicles](../../dm/games/010036E00FB20000/README.md) (SDK 10.4.1: the `char` overload, `SetMaskMode`, `Finalize`).
+
+### The offline profanity filter's content version
+
+- **Symptom:** the keyboard returns valid text, but the game displays `That name cannot be used.` for player and farm names.
+- **Cause:** the filter's initializer returns success, but `GetContentVersion` returned zero. Grand Bazaar checks the virtual method's result and treats zero as a validation failure (`main+0x2bd13b8` in 1.5.0).
+- **Fix:** return version 1 for the host's offline filter, through both the symbol hook and the vtable. The host has no access to the Nintendo SDK's system word list, so the offline filter reports no matches.
+- **Found on:** [STORY OF SEASONS: Grand Bazaar](../../dm/games/0100DAE01E4C8000/README.md#mac-testing), [issue #3459](https://github.com/seedds/nxnative/issues/3459).
 
 ### `nn::ngc` China-region profanity check and mask
 
@@ -1180,8 +1230,15 @@ Most service calls can be found before they crash, before the first boot or the 
 
 - **Symptom:** `CRASH sig=11 addr=0 pc=0` with the link register just after a call to a `vi::SetLayerNextHdr…` or `vi::ClearLayerNextHdr…` function.
 - **Cause:** the SDK forwards a layer's HDR metadata through a table its graphics system fills, which is null on the host.
-- **Fix:** every layer HDR metadata call of SDK 22's free functions succeeds with nothing to apply (`dm/gfx/hle_vi.c`): the content gamut, the HDR to SDR tone mapping, the standard and extended content luminance ranges, the adjustable Bezier tone curve, and the clears of the gamut, the tone mapping and the curve. The host presents SDR.
+- **Fix:** every layer HDR metadata call of SDK 22's free functions succeeds with nothing to apply (`dm/gfx/hle_vi.c`): the content gamut, the HDR to SDR tone mapping, the standard and extended content luminance ranges, the adjustable Bezier tone curve, and the clears of the gamut, the tone mapping and the curve. The host's HDR layer takes no metadata ([HDR output](rendering.md#hdr-output)), so the values are only logged, with `DM_HDR` 1 or 2, when they change (at most a line a second each).
 - **Found on:** [Donkey Kong Bananza](../../dm/games/040074A01BF12000/README.md) (the set calls); the curve and the clears: [Mario Kart World](../../dm/games/0400C3F00006E000/README.md) 1.8.0 sets the curve every frame, from pull request #1116 (that build is not run here).
+
+### vi HDR status
+
+- **Symptom:** with the SDR answer, a Switch 2 game that renders HDR on an HDR display never does: Ocarina of Time keeps an 8-bit window (`0x25`).
+- **Cause:** `nn::vi::QueryDisplayHdrStatus` (format, on, peak in nits) and `QueryDisplayHdrPaperWhite` are answered by the host at the public wrapper (`HLE_FORCE`, `hle_vi.c`), so the SDK's own `DefaultDisplay::QueryHdrStatus` (SDK 22.2.8, `sdk+0x5de630`), with its cached status and status event, never runs. A game that asks every frame (Ocarina of Time, `main+0x346c6e4`) gets the host's current answer every frame; there is no event to signal.
+- **Fix:** the answer is the present's (`nvn_mtl.m` `mtl_hdr_vi`): with `DM_HDR=2` (Game's HDR) on a screen with EDR headroom, HDR output (format 1) with a peak of the live headroom x 203 nits (smoothed, in 5 % steps), and paper white 203 nits (BT.2408); SDR otherwise and with `DM_HDR=1` (BT.2446). With `DM_HDR` off the answer is SDR and nothing is logged.
+- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#hdr) (v131072): it recreates its window as RGB10A2 holding PQ and follows a new peak on the same frame.
 
 ### Layer frame numbers
 
@@ -1254,6 +1311,13 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Cause:** both reach the applet proxy: `FinishStartupLogo` through `am::GetApplicationFunctions`, the SDK 21 registration through `am::GetCommonStateGetter`.
 - **Fix:** the host has no startup logo (`hle_oe.c`): `FinishStartupLogo` is a no-op, and `EnableStartupLogoDisappearedMessage` queues message 95 (startup logo disappeared) at once through the notification queue and its event, since the logo is already gone. The number comes from the PR's run (the game popped it and went on); it was not found in the SDK's code.
 - **Found on:** [Metroid Dread](../../dm/games/010093801237C000/README.md); Fit Boxing 3 (`0100AC101BFA2000`, provisional profile, no note; [PR #1973](https://github.com/seedds/nxnative/pull/1973)).
+
+### System gameplay recording with a work buffer
+
+- **Symptom:** a null read in `oe::EnableGamePlayRecording` before the first frame.
+- **Cause:** Splatoon 2 5.5.2 calls this SDK 3.4.1 entry point unconditionally with a 96 MiB work buffer (`main+0x3a3e28`). The SDK creates transfer memory, then dereferences the absent `am::GetApplicationFunctions` proxy at `sdk+0x14f778` to initialize system video recording.
+- **Fix:** `hle_oe.c` handles this overload alongside the other system recording switches. On a host without a system recorder it returns without borrowing the game's buffer.
+- **Found on:** [Splatoon 2](../../dm/games/01003BC0000A0000/README.md) 5.5.2. The Mac startup probe passed the call, opened the audio renderer and reached frame 1,200.
 
 ### Copyright frame buffer overlay
 
@@ -2012,6 +2076,13 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Cause:** the game chooses its output from `nn::vi::QueryDisplayBufferMaxResolution` (its tables: 0 is 720p, 1 is 1080p, 2 is 1440p, 3 is 4K), and what the game got before the hook gave it 720p.
 - **Fix:** `hle_vi.c` answers as a Switch 2 does: in handheld mode its own 1080p screen; in console mode the largest of the four that the display the game is shown on holds, as a docked Switch 2 does with its TV. The display's size comes from the front end (`front_display_pixels`: on the Mac the window's screen in its current mode, an iPhone's or iPad's screen), 1080p when it is not known. The host logs the answer once.
 - **Found on:** [Fire Emblem Fortune's Weave](../../dm/games/04007EF01F8AE000/README.md): its DLSS output is 2048x1152 for 1440p and for 4K, from 1024x576; for 1080p it renders 960x540 into 1920x1080, a fifth fewer pixels at each stage, and the output matches the screen.
+
+### The display's refresh rate
+
+- **Symptom:** a Switch 2 game stays on its boot screen with audio and repeatedly logs `[nvn] WindowInitialize`.
+- **Cause:** `nn::vi::QueryDisplayCurrentRefreshRate` only accepts the SDK's own default display (`sdk+0x55dbd0`). It returns `0x272` for the host's display without writing the rate. Cyberpunk 2077 ignores the result and treats a zero rate as VRR. Its frame loop then requests four active swap-chain textures (`main+0x854fe8`), but its window builder initializes two in the observed mode (`main+0x8155d0`), so it rebuilds the swap chain each frame.
+- **Fix:** `hle_vi.c` writes the currently configured guest vsync rate in Hz for the display returned by the host's `OpenDefaultDisplay`. An unrecognized display still gets `0x272` with the output untouched. `t_vi_history` verifies the 60 and 120 Hz replies and the invalid-display case.
+- **Found on:** Cyberpunk 2077 (v262144). Reporting 60 Hz in the original Mac test reduced about 5,600 window initializations in 180 seconds to three and let the game proceed to its loading screen. [PR #3293](https://github.com/seedds/nxnative/pull/3293)
 
 ### A game that decodes its code at run time
 

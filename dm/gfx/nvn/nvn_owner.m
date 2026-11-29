@@ -182,6 +182,8 @@ static void alias_index(const alias_key *k, int add) {
 static nvn_hmap g_alias_seen = {.klen = sizeof(alias_key)};   // key → the submission of its last lookup or creation (own_hook_submission; alias_take_over spares entries looked up lately)
 static CFMutableSetRef g_alias_set;                           // the textures in the sharing table (non-owning; "is this shared")
 static uint64_t g_alias_evicted, g_alias_taken, g_alias_pool_entries, g_alias_looks;   // shared textures evicted on pool Finalize / when another texture took over their storage, serial entries that went with their pool, and entries takeovers looked at, in total (the memory report)
+static _Atomic uint64_t g_alias_takeover_gen;
+uint64_t own_alias_takeover_gen(void) { return atomic_load_explicit(&g_alias_takeover_gen, memory_order_acquire); }
 int own_shared_locked(id o) { return g_alias_set && o && CFSetContainsValue(g_alias_set, (__bridge const void *)o); }
 int own_keeps_locked(id o) { return tex_object_pinned(o) || own_shared_locked(o); }
 static void obj_drop(id o) { own_hook_drop(o, own_keeps_locked(o)); }   // caller holds g_smu
@@ -242,7 +244,7 @@ static uint32_t alias_take_over(const alias_key *nk, uint64_t now) {
         }
     }
     for (uint32_t j = 0; j < n; j++) alias_del(&ks[j]);
-    if (n) { own_note(0); g_alias_taken += n; }
+    if (n) { atomic_fetch_add_explicit(&g_alias_takeover_gen, 1, memory_order_release); own_note(0); g_alias_taken += n; }
     return n;
 }
 uint32_t own_alias_take_over_locked(const alias_key *k) { return alias_take_over(k, own_hook_submission()); }
@@ -349,6 +351,14 @@ static void ghost_trim(unsigned budget) {
     }
 }
 void own_ghost_trim(void) { pthread_mutex_lock(&g_smu); ghost_trim(GHOST_TRIM); pthread_mutex_unlock(&g_smu); }
+const void *own_ghost_ref_locked(uint64_t k) { return g_ghost.n ? nvn_hm_get(&g_ghost, &k) : NULL; }
+void own_ghost_each_locked(void (^fn)(uint64_t serial, id o)) {
+    if (!g_ghost.n) return;
+    for (uint32_t i = 0; i < g_ghost.cap; i++) {
+        if (!g_ghost.vals[i]) continue;
+        uint64_t k; memcpy(&k, g_ghost.keys + (size_t)i * 8, 8); fn(k, (__bridge id)g_ghost.vals[i]);
+    }
+}
 const void *own_resolve_ref(uint64_t k) {
     pthread_mutex_lock(&g_smu); const void *o = nvn_hm_get(&g_by_serial, &k);
     if (!o && g_ghost.n && (o = nvn_hm_get(&g_ghost, &k))) ghost_used(k);
