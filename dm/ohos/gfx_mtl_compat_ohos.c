@@ -52,6 +52,19 @@ void mtl_present_progress(uint64_t *queued, uint64_t *done) { if (queued) *queue
 static _Atomic uint64_t g_rec_frame;
 void mtl_present_recorded(uint64_t frame) { uint64_t w = atomic_load(&g_rec_frame); while (frame > w && !atomic_compare_exchange_weak(&g_rec_frame, &w, frame)) {} }
 
+// ---- HDR output, depth reset, replay-thread table and queue timing (upstream additions after 8e38d3e0) ----
+// OHOS presents SDR only: DM_HDR is not read, and vi answers SDR (0 = SDR, no peak).
+int mtl_hdr_requested(void) { return 0; }
+int mtl_hdr_vi(uint16_t *peak) { if (peak) *peak = 0; return 0; }
+int mtl_hdr_vi_answer(void) { return 0; }
+// nvnDeviceInitialize resets the Metal backend's depth mode; the Vulkan replay keeps its own per-device state.
+void mtl_device_reset_depth(void) { }
+// The Metal replay thread's address-to-pool table (nvn_mtl.m pc_tab); the Vulkan replay has no such cache.
+void mtl_pc_claim(void) { }
+// Queue timing comes from the Metal submission path; the Vulkan backend logs its own present breakdown instead.
+double mtl_gpu_queue_ms(uint64_t f) { (void)f; return -1; }
+int mtl_present_queue_ms(uint64_t n, double *ms) { (void)n; if (ms) *ms = 0; return 0; }
+
 // ---- display link ----
 uint64_t mtl_link_drain_take_ns(void) { return 0; }
 int mtl_link_rate(void) { return 60; }

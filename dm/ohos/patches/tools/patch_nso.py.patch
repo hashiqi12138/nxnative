@@ -189,7 +189,7 @@
      pos, at = {}, here()
      for seg, _ in parts:
          for x in seg: pos[x.address] = at; at += 4
-@@ -987,8 +1008,8 @@
+@@ -931,8 +952,8 @@
      start first). So SIGTERM stays blocked across the fork, which keeps it pending in the kernel, until a worker has the default action back and that action can end it.
      In this process it acts only while waiting for the results: the handler's sys.exit raised during the pool's teardown could stop a terminate halfway and leave workers behind, or be discarded
      in a destructor."""
@@ -200,7 +200,7 @@
      def worker_signals():
          signal.signal(signal.SIGTERM, signal.SIG_DFL)
          signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
-@@ -1959,6 +1980,7 @@
+@@ -1903,6 +1924,7 @@
      for src_ in (os.path.abspath(__file__), nso.__file__, nso_code.__file__, nso_asm.__file__, nso_syms.__file__, ue_cvar.__file__, ue_malloc.__file__, fps_target.__file__, monolith_fps.__file__, ue_fixed_rate.__file__, unity_fps.__file__, unity_bucket.__file__, ue_region.__file__, ue_ring.__file__, snowdrop_pools.__file__, os.path.join(os.path.dirname(ue_malloc.__file__), 'loader_census.py'), *PATCH_FILES): f.write(hashlib.sha256(open(src_, 'rb').read()).hexdigest() + f'  {os.path.relpath(os.path.abspath(src_), os.path.dirname(os.path.abspath(__file__)))}\n')
  with open(P('fixups.tsv'), 'w') as f:
      f.write(f'# PATCH_OFF\t{PATCH_OFF:#x}\n# KEY_PAGE_OFF\t{KEY_PAGE_OFF:#x}\n# KEY_PAGE_SIZE\t0x4000\n# TEXT_END\t{TEXT_END:#x}\n# RO_OFF\t{RO_OFF:#x}\n# DATA_OFF\t{DATA_OFF:#x}\n')

@@ -1,0 +1,17 @@
+--- a/games/0100005027A18000/game.tsv
++++ b/games/0100005027A18000/game.tsv
+@@ -27,6 +27,8 @@
+ mem_alias	0x118000000
+ mem_stack	0x10000000
+ app_pool	0xCD500000
++# Maps count against the application pool as on Horizon; the Android/OHOS port ran 1.0.4 with this key.
++mem_map_limit	on
+ 
+ # ---- Shader split ----
+ shader_groups	/Data/=data
+@@ -39,3 +41,5 @@
+ # ---- Frame rate ----
+ # The rewriter finds the Unity NVN device's vblank timer. The host sets its count and duration with the presentation cap.
+ fps_target	60
++# The game asks for present interval 2; display mode ignores it (the Android/OHOS port needed both keys on 1.0.4).
++present_interval	display

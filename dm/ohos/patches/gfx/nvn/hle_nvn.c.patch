@@ -11,7 +11,7 @@
  nvn_slot_t nvn_slot[NVN_NFUNC];                 // The thunk accesses it by i*16; the layout must not change
 @@ -140,6 +142,7 @@
      o->origin = NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT; mtl_set_origin_lower_left(1);   // NVN's default; every game so far switched to upper-left right away, Link's Awakening keeps it
-     mtl_set_depth_zero(0);   // NVN's default depth mode: near = -w (GL)
+     mtl_device_reset_depth();   // NVN's default depth mode: near = -w (GL), fresh per-device shader count
      OLOG("DeviceInitialize %p flags=%#x", (void *)d, o->flags);
 +    { static int dn; if (dn < 8) { dn++; LOG("[nvn] DeviceInitialize %p flags=%#x caller=%p", (void *)d, o->flags, __builtin_return_address(0)); } }
      return 1;
@@ -56,7 +56,7 @@
      if (o->mem && !(o->flags & 0x200)) dm_device_share(share_mem, o->size, 1);   // the GPU maps the storage: the host refuses to unmap it until Finalize, as Horizon does (hle_svc.c)
      if (!o->mem && !(o->flags & 0x200)) LOG("[RED] MemoryPoolInitialize: non-virtual pool has no storage flags=%#x size=%#llx", o->flags, o->size);
      if (getenv("DM_NVN_VLOG")) { LOG("[nvn] MemoryPool %p mem=%p size=%#llx flags=%#x", (void *)p, (void *)o->mem, (unsigned long long)o->size, o->flags); void dm_backtrace(uint64_t fp); dm_backtrace((uint64_t)__builtin_frame_address(0)); }
-@@ -867,7 +880,9 @@
+@@ -879,7 +892,9 @@
  
  // ---------- Programs ----------
  NVN(nvnProgramInitialize, NVNboolean, NVNprogram *p, NVNdevice *d) {
@@ -67,7 +67,7 @@
  }
  NVN(nvnProgramFinalize, void, NVNprogram *p) {
      pthread_mutex_lock(&g_sub_mu); mtl_prog_forget((const prog_t *)p); mtl_prog_release((prog_t *)p); pthread_mutex_unlock(&g_sub_mu);
-@@ -1100,7 +1115,9 @@
+@@ -1112,7 +1127,9 @@
      // not rewrite that queue state (Xenoblade 2 creates its queue first).
      *(queue_t *)q = (queue_t){MAGIC('Q', 'U', 'E', 'U'), d, 0,
                              !d || ((const dev_t_ *)d)->origin == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT, nvn_new_serial()};
@@ -78,7 +78,7 @@
  }
  NVN(nvnQueueFinalize, void, NVNqueue *q) {
      nvn_queue_forget((queue_t *)q);
-@@ -1653,6 +1670,8 @@
+@@ -1722,6 +1739,8 @@
  }
  NVN(nvnCommandBufferSetDepthRange, void, NVNcommandBuffer *c, float n, float f) { *REC(c, OP_DEPTH_RANGE, p_depth_range) = (p_depth_range){n, f}; }
  NVN(nvnCommandBufferBindProgram, void, NVNcommandBuffer *c, const NVNprogram *p, int stages) {
@@ -86,8 +86,8 @@
 +        LOG("[dbg] BindProgram REC c=%p p=%p stages=%#x magic=%#x nstage=%u serial=%llu", (void *)c, (void *)p, stages, pp ? pp->magic : 0, pp ? pp->nstage : 0, pp ? (unsigned long long)pp->serial : 0ull); } }
      *REC(c, OP_BIND_PROGRAM, p_bind_program) = (p_bind_program){(const prog_t *)p, stages};
  }
- static void bind_state(NVNcommandBuffer *c, int kind, const void *st, size_t n) {
-@@ -4326,6 +4345,7 @@
+ static inline void bind_state(NVNcommandBuffer *c, int kind, const void *st, size_t n) {
+@@ -4481,6 +4500,7 @@
  // The host identifies stages by the control section and does not use the extension field: convert to plain NVNshaderData and hand it to SetShaders.
  typedef struct { NVNbufferAddress data; const void *control; uint64_t ext; } shader_data_ext;
  NVN_NOPROTO(nvnProgramSetShadersExt, NVNboolean, NVNprogram *p, int n, const shader_data_ext *sd) {

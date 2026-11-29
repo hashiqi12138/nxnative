@@ -545,7 +545,8 @@ void dm_fps_read(int *now, double *avg_ms, int *avg10) {
 // the XComponent's surface changed size (or was recreated): rebuild the swapchain on the next present
 void dm_ohos_window_resized(void) { atomic_store(&g_lost, 1); pthread_mutex_lock(&g_present_mu); swap_destroy(); pthread_mutex_unlock(&g_present_mu); }
 
-uint64_t mtl_present(const tex_t *t, double period, const int crop[4], uint64_t *copy) {
+uint64_t mtl_present(const tex_t *t, double period, const int crop[4], int vi_hdr, uint64_t *copy) {
+    (void)vi_hdr;   // no HDR output on this port: vi reports SDR
     if (copy) *copy = 0;   // no present snapshot on this port: mtl_present_wait_texture falls back to mtl_present_wait
     vk_init();
     { uint64_t vk_replay_ns(void); double vk_gpu_ms_recent(void);
