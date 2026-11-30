@@ -1,6 +1,6 @@
 --- a/host/main.c
 +++ b/host/main.c
-@@ -9,14 +9,17 @@
+@@ -10,14 +10,17 @@
  #include <sys/time.h>
  #include <unistd.h>
  void probe_install(void); void hid_keys_init(void); void stubs_report(void); void crash_install(void); void guest_thread_init(void); void guest_gate_stack(int own_stack); uint32_t svc_thread_main_init(void);
@@ -19,7 +19,7 @@
      guest_gate_stack(0);   // the guest code runs on this thread's own stack: its SVCs get a stack of their own
      { void dm_oodle_serve_maybe(int); dm_oodle_serve_maybe(0); }   // DM_OODLE_SERVE tool mode: the game's own Oodle decoder over stdin / stdout (hle_oodle.c, exits when the input ends)
      uint32_t hmain = svc_thread_main_init();   // Main thread handle: x0 of nnosInitialize (stored in an sdk global, used by ThreadManagerImplByHorizon); x1 = pointer to the argument area
-@@ -39,6 +42,16 @@
+@@ -40,6 +43,16 @@
      LOG(">>> nnMain"); ((fn0)req("nnMain"))();
      LOG("nnMain returned");
  }
@@ -36,7 +36,7 @@
  
  struct dm_flags g_flag;
  uint64_t g_t0_ns;
-@@ -57,8 +70,9 @@
+@@ -58,8 +71,9 @@
      return age > 0 ? mono - (uint64_t)age : mono;
  }
  
@@ -47,7 +47,7 @@
  const dm_game_t *dm_game_cur(void) {
      static const dm_game_t *g;
      if (!g) {
-@@ -103,6 +117,21 @@
+@@ -104,6 +118,21 @@
      flags_init();
      { void dm_diag_samplers_start(void); dm_diag_samplers_start(); }   // DM_MEMSTAT / DM_THRCPU (memstat.m): after the iOS front end has set the env files' switches
      if (argc < 2) die("usage: dmhost <dir> [mod...] [-- game arguments...]");

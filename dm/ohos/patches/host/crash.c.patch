@@ -44,7 +44,7 @@
  #include <signal.h>
  #include <dlfcn.h>
  #include <sys/ucontext.h>
-@@ -173,11 +210,15 @@
+@@ -175,6 +212,10 @@
  }
  __attribute__((weak)) void dm_gfx_addr_note(uint64_t a, char *note, size_t n) { (void)a; if (n) note[0] = 0; }   // nvn_mtl.m provides the strong definition
  __attribute__((weak)) void dm_vm_census(FILE *f) { (void)f; }   // memstat.m provides the strong definition (tests that link crash.c alone have none)
@@ -52,7 +52,10 @@
 +static void dm_vm_census_shim(FILE *f) { (void)f; }   // OHOS: memstat.m is not built (Apple-only); the census would have nowhere to go anyway
 +#define dm_vm_census dm_vm_census_shim
 +#endif
- static void on_crash(int sig, siginfo_t *si, void *uc_) {
+ static int crash_read_u64(uint64_t base, int64_t byte_off, uint64_t *out) {
+     if (byte_off < 0) {
+         uint64_t d = (uint64_t)(-byte_off);
+@@ -222,7 +263,7 @@
      ucontext_t *uc = uc_;
      if (sig == SIGTRAP && g_trap_hook && g_trap_hook(uc)) return;
      if (sig == SIGSEGV || sig == SIGBUS) {
@@ -61,7 +64,7 @@
          for (int i = 0; i < g_nfault_hook; i++) if (g_fault_hook[i](si->si_addr, is_write, uc)) return;
      }
      crash_gate(sig);
-@@ -186,7 +227,7 @@
+@@ -232,7 +273,7 @@
      for (int i = 0; ftrylockfile(stderr); i++) {
          if (i < 100) { usleep(10000); continue; }
          char b[256]; int n = snprintf(b, sizeof b, "[dm] CRASH sig=%d (stderr held for 1 s, no dump)", sig);
@@ -70,7 +73,7 @@
          for (int k = 0; k < 2; k++) { module_t *m = module_of((void *)at[k]);
              n += m ? snprintf(b + n, sizeof b - n, " %s=%s+%#llx", k ? "lr" : "pc", m->name, at[k] - (uint64_t)m->base) : snprintf(b + n, sizeof b - n, " %s=%#llx", k ? "lr" : "pc", at[k]); }
          n += snprintf(b + n, sizeof b - n, "\n");
-@@ -195,13 +236,13 @@
+@@ -241,13 +282,13 @@
      }
      funlockfile(stderr);
      fprintf(stderr, "[dm] CRASH sig=%d", sig);
@@ -88,7 +91,7 @@
          if (a < 0x100000000ull || (a & 7) || vm_read_overwrite(mach_task_self(), (vm_address_t)a, sizeof w, (vm_address_t)w, &got) != KERN_SUCCESS || got != sizeof w) continue;
          fprintf(stderr, "[dm] *x%d:", i);
          for (int k = 0; k < 6; k++) off("", w[k]);
-@@ -210,7 +251,7 @@
+@@ -256,7 +297,7 @@
      // What the graphics layer knows of the addresses in the registers (dm_gfx_addr_note: the memory pool, a texture's storage, a GPU write the host recorded on the page). A game's own
      // data overwritten with float words (PRAGMATA's render command lists) asks whether the GPU or a host copy wrote there
      for (int i = 0; i < 29; i++) {
@@ -97,7 +100,7 @@
          if (a < 0x100000000ull) continue;
          dm_gfx_addr_note(a, note, sizeof note);
          if (note[0]) fprintf(stderr, "[dm] x%d %#llx:%s\n", i, (unsigned long long)a, note);
-@@ -221,8 +262,8 @@
+@@ -267,8 +308,8 @@
          char spec[512]; snprintf(spec, sizeof spec, "%s", getenv("DM_CRASH_PEEK"));
          for (char *tok = strtok(spec, ","); tok; tok = strtok(NULL, ",")) {
              uint64_t a = 0; char *p = tok;
@@ -108,21 +111,14 @@
              else continue;
              if (*p == '+' || *p == '-') { long long d = strtoll(p, &p, 0); a += (uint64_t)d; }
              if (*p == '*') { uint64_t v = 0; vm_size_t got = 0; if (vm_read_overwrite(mach_task_self(), (vm_address_t)a, 8, (vm_address_t)&v, &got) != KERN_SUCCESS || got != 8) { fprintf(stderr, "[dm] peek %s: %#llx unreadable\n", tok, (unsigned long long)a); continue; } a = v; }
-@@ -234,13 +275,13 @@
+@@ -280,8 +321,8 @@
              fputc('\n', stderr);
          }
      }
 -    dm_backtrace(uc->uc_mcontext->__ss.__fp);
+-    crash_dump_stack(stderr, uc->uc_mcontext->__ss.__fp, uc->uc_mcontext->__ss.__sp);
 +    dm_backtrace(DM_UC_SS(uc)->__fp);
-     // Stack scan: when the frame chain is broken (a return address was overwritten, pc = lr lands on garbage) the backtrace prints nothing; scan 512 words up from sp and list everything that resolves to a module / host symbol (nearest callers first)
--    {   uint64_t sp = uc->uc_mcontext->__ss.__sp;   // The frame just popped (when a return address was overwritten, the bad value and the leftovers of whatever overwrote it sit below sp)
--        fprintf(stderr, "[dm] fp=%#llx  0x100 bytes below sp:", (unsigned long long)uc->uc_mcontext->__ss.__fp);
-+    {   uint64_t sp = DM_UC_SS(uc)->__sp;   // The frame just popped (when a return address was overwritten, the bad value and the leftovers of whatever overwrote it sit below sp)
-+        fprintf(stderr, "[dm] fp=%#llx  0x100 bytes below sp:", (unsigned long long)DM_UC_SS(uc)->__fp);
-         for (int i = -32; i < 0 && sp && !(sp & 7); i++) fprintf(stderr, "%s%llx", (i + 32) % 4 ? " " : "\n[dm]   ", (unsigned long long)((uint64_t *)sp)[i]);
-         fputc('\n', stderr); }
--    {   uint64_t sp = uc->uc_mcontext->__ss.__sp; int n = 0;
-+    {   uint64_t sp = DM_UC_SS(uc)->__sp; int n = 0;
-         fprintf(stderr, "[dm] stack scan sp=%#llx:", (unsigned long long)sp);
-         for (int i = -32; i < 512 && n < 24 && sp && !(sp & 7); i++) {
-             uint64_t v = ((uint64_t *)sp)[i]; Dl_info di;
++    crash_dump_stack(stderr, DM_UC_SS(uc)->__fp, DM_UC_SS(uc)->__sp);
+     // How full the address space is: an allocation that found no room (a thread's stack, a realloc, a Metal heap) aborts with the footprint far below the memory limit (issue #2444)
+     dm_vm_census(stderr);
+     if (g_dump_hook) g_dump_hook();

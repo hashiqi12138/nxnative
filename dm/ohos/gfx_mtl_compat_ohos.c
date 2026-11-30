@@ -5,12 +5,16 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include "nvn_obj.h"
 #include "nvn_mtl.h"
 #include "nvn_capture.h"
 #include "nvn_accel.h"
 #include "nvn_raytrace.h"
+#include "nvn_hmap.h"
 #include "hle_movie_avc.h"
 
 // ---- globals the Vulkan backend references (gfx_vk_core.c, gfx_vk_shader.c) ----
@@ -64,6 +68,58 @@ int mtl_hdr_vi_answer(void) { return 0; }
 // still running (Zelda: BotW on this port). Reset it to NVN's default the way nvn_mtl.m's does.
 void mtl_device_reset_depth(void) {
     mtl_set_depth_zero(0);   // NVN's default: near = -w (GL); declared in nvn_mtl.h
+}
+
+// ---- immutable host program descriptors (nvn_owner.m own_prog_record, upstream 5cd94346) ----
+// NVN reads an NVNprogram at BindProgram, so a game may finalize, reuse or unmap its guest storage before the command
+// buffer is submitted (Xenoblade Chronicles 2 Switch 2 Edition, Torna). The Vulkan replay keeps the pointer in
+// p_bind_program and reads the program again at replay (gfx_vk_exec.c bind_program calls prog_key on it), so it needs the
+// same never-freed host copy nvn_owner.m makes for Metal. Keyed by the program's initialization serial: address reuse
+// never aliases a newer program onto an older record, and a by-value copy (which carries the serial but not the
+// address) finds the same entry.
+enum { OHOS_PROG_SLAB_N = 256 };
+typedef struct ohos_prog_slab { prog_t items[OHOS_PROG_SLAB_N]; struct ohos_prog_slab *next; } ohos_prog_slab;
+static ohos_prog_slab *g_ohos_prog_slabs;
+static unsigned g_ohos_prog_slab_used = OHOS_PROG_SLAB_N;
+static nvn_hmap g_ohos_prog_desc = {.klen = 8};
+static pthread_mutex_t g_ohos_prog_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static prog_t *ohos_prog_alloc_locked(const prog_t *src) {
+    if (g_ohos_prog_slab_used >= OHOS_PROG_SLAB_N) {
+        ohos_prog_slab *s = calloc(1, sizeof *s);
+        if (!s) return NULL;
+        s->next = g_ohos_prog_slabs; g_ohos_prog_slabs = s; g_ohos_prog_slab_used = 0;
+    }
+    prog_t *dst = &g_ohos_prog_slabs->items[g_ohos_prog_slab_used++];
+    *dst = *src;
+    return dst;
+}
+
+const prog_t *own_prog_record(const prog_t *p) {
+    if (!p) return NULL;
+    uint64_t ser = p->serial;
+    pthread_mutex_lock(&g_ohos_prog_mu);
+    if (!ser) {   // never initialized with a serial: no key to file it under, so every call gets its own snapshot
+        const prog_t *copy = ohos_prog_alloc_locked(p);
+        pthread_mutex_unlock(&g_ohos_prog_mu);
+        return copy;
+    }
+    const prog_t *have = nvn_hm_get(&g_ohos_prog_desc, &ser);
+    if (have && !memcmp(have, p, sizeof *p)) { pthread_mutex_unlock(&g_ohos_prog_mu); return have; }
+    // A different descriptor under the same serial (a caller mutated fields without minting a new serial, as the unit
+    // tests do): keep its own snapshot without displacing the canonical entry.
+    const prog_t *copy = ohos_prog_alloc_locked(p);
+    if (!have) nvn_hm_put(&g_ohos_prog_desc, &ser, (void *)copy);
+    pthread_mutex_unlock(&g_ohos_prog_mu);
+    return copy;
+}
+
+const prog_t *own_prog_find(uint64_t serial) {
+    if (!serial) return NULL;
+    pthread_mutex_lock(&g_ohos_prog_mu);
+    const prog_t *have = nvn_hm_get(&g_ohos_prog_desc, &serial);
+    pthread_mutex_unlock(&g_ohos_prog_mu);
+    return have;
 }
 // The Metal replay thread's address-to-pool table (nvn_mtl.m pc_tab); the Vulkan replay has no such cache.
 void mtl_pc_claim(void) { }

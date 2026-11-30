@@ -46,9 +46,10 @@
          except (ProcessLookupError, PermissionError): pass   # every member gone, or only zombies left (macOS answers EPERM for those)
  
 -    def pause(self): self._signal(signal.SIGSTOP); self.paused = True
-+    def pause(self): self._signal(getattr(signal, 'SIGSTOP', signal.SIGTERM)); self.paused = True
- 
+-
 -    def resume(self): self._signal(signal.SIGCONT); self.paused = False
++    def pause(self): self._signal(getattr(signal, 'SIGSTOP', signal.SIGTERM)); self.paused = True
++
 +    def resume(self): self._signal(getattr(signal, 'SIGCONT', signal.SIGTERM)); self.paused = False
  
      def _gone(self, secs):   # waits up to secs for the group to end (reaping the direct child on the way); → whether it did

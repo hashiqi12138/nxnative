@@ -321,8 +321,8 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
             fputc('\n', stderr);
         }
     }
-    dm_backtrace(uc->uc_mcontext->__ss.__fp);
-    crash_dump_stack(stderr, uc->uc_mcontext->__ss.__fp, uc->uc_mcontext->__ss.__sp);
+    dm_backtrace(DM_UC_SS(uc)->__fp);
+    crash_dump_stack(stderr, DM_UC_SS(uc)->__fp, DM_UC_SS(uc)->__sp);
     // How full the address space is: an allocation that found no room (a thread's stack, a realloc, a Metal heap) aborts with the footprint far below the memory limit (issue #2444)
     dm_vm_census(stderr);
     if (g_dump_hook) g_dump_hook();

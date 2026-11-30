@@ -1,6 +1,6 @@
 --- a/host/hle_lifecycle.c
 +++ b/host/hle_lifecycle.c
-@@ -4,22 +4,52 @@
+@@ -4,16 +4,21 @@
  // EXIT_DRAIN_MS), wait for the archive's write within DM_QUIT_ARCH_MS of the start, the same time a quit gives it, then the continuation (then: execve of the next program) or _exit(0).
  // The default action also exits in about 0.08 s (exit code 143); the value of this function is that order, exit code 0, the pipelines the run compiled kept, and the next program.
  #include "hle.h"
@@ -14,6 +14,7 @@
 +#include <time.h>
 +#endif
  void hlecount_flush(void); void dm_rec_finish(void);
+ __attribute__((weak)) void dm_session_events_end_quit(void) {}   // session_events.c provides the strong definition (t_pso_archive links hle_lifecycle.c alone)
  // The drain waits for the NVN calls under way. One that compiles its pipeline can take seconds (a draw waiting in pso_get → arch_capture → MTLCompiler: the stall a harness stops a
  // run for with SIGTERM), and before, the exit waited for it and ended at a 1.5 s fallback with nothing written: every SIGTERM run of Ocarina of Time without a window lost 400-500
  // pipelines, built again at the next start (PR #2625). The drain runs beside the rest now and is waited for EXIT_DRAIN_MS; the archive's write goes on either way
@@ -22,6 +23,7 @@
  static _Atomic int g_exit_taken;   // the one path that ends the process: the exit itself, or the deadline if the exit is stuck
  static void exit_end(void (*then)(void *), void *arg) {
      if (atomic_exchange(&g_exit_taken, 1)) for (;;) pause();   // the other path is ending the process (then may be execve under way: one runs it)
+@@ -21,7 +26,32 @@
      if (then) then(arg);   // returns only if it failed (prog_exec logs why)
      _exit(0);
  }
@@ -54,7 +56,7 @@
  void dm_host_shutdown_then(const char *why, void (*then)(void *), void *arg) {
      static _Atomic int once; if (atomic_exchange(&once, 1)) return;
      uint64_t t0 = now_ns(); LOG("received %s: graceful exit", why);
-@@ -39,11 +69,62 @@
+@@ -41,11 +71,62 @@
      LOG("graceful exit done (%.3f s)", (now_ns() - t0) / 1e9);
      exit_end(then, arg);
  }
