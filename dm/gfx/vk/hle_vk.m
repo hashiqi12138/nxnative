@@ -201,7 +201,7 @@ static id<MTLSamplerState> ab_sampler_fail(void) {
 // p is the push-constant block; U / B / T / S are members of a set's argument buffer at buffer slot `slot`, with a separate Metal ID (+ element);
 // o is a dynamic offset's index in q, and q is the slot of that offset buffer
 typedef struct { char kind; uint8_t set, slot; uint16_t count, binding, arg_id; } shres;
-typedef struct { char key[17]; int frag, comp, nres, geom_vp; uint16_t wg[3]; shres *res; } shinfo;   // res: owned for the loaded table's lifetime; geom_vp: location + 1
+typedef struct { char key[17], entry[17], metal[52]; int frag, comp, nres, geom_vp; uint16_t wg[3]; shres *res; } shinfo;   // res: owned for the loaded table's lifetime; geom_vp: location + 1
 enum { ST_VERT, ST_FRAG, ST_COMP };
 static int is_arg(char k) { return k && strchr("UBTS", k); }
 static shinfo *g_sh; static int g_nsh;
@@ -250,6 +250,13 @@ static void sh_read_table(FILE *f) {
         char *rest = line, *key = strsep(&rest, "\t"), *stage = strsep(&rest, "\t"), *res = strsep(&rest, "\t\n");   // strsep keeps the empty resource field of a shader without resources
         if (!key || !stage || !res || strlen(key) != 16) { LOG("[vk] [RED] malformed shader table row; shader refused"); continue; }
         shinfo s = {0}; memcpy(s.key, key, 16); s.frag = !strcmp(stage, "frag");
+        if (rest) {
+            strsep(&rest, "\t\n");   // source path, present in both table formats
+            const char *entry = strsep(&rest, "\t\n"), *metal = strsep(&rest, "\t\r\n");
+            if (entry && metal && strlen(entry) == 16 && strlen(metal) < sizeof s.metal) {
+                strlcpy(s.entry, entry, sizeof s.entry); strlcpy(s.metal, metal, sizeof s.metal);
+            }
+        }
         if (!strncmp(stage, "comp:", 5)) {
             const char *p = stage + 5; unsigned x, y, z;
             if (!sh_number(&p, &x) || *p++ != ',' || !sh_number(&p, &y) || *p++ != ',' || !sh_number(&p, &z) || *p || !x || !y || !z) goto invalid_stage;
@@ -284,6 +291,12 @@ static void sh_load(void) {
 }
 static const shinfo *sh_find(const char *key) { shinfo k; memcpy(k.key, key, 16); return g_nsh ? bsearch(&k, g_sh, g_nsh, sizeof *g_sh, sh_cmp) : NULL; }
 
+static id<MTLCounterSet> g_ts_set;
+static id<MTLBuffer> g_ts_scratch;
+static id<MTLEvent> g_ts_ev;
+static uint64_t g_ts_ev_val;
+static int g_ts_ok;   // 1 when classic Metal stage-boundary timestamp counter sampling is available
+
 static void dev_init_once(void) {
     @autoreleasepool {
         g_dev = (__bridge id<MTLDevice>)mtl_device_classic();
@@ -293,6 +306,16 @@ static void dev_init_once(void) {
         g_q = [g_dev newCommandQueueWithMaxCommandBufferCount:64]; g_q.label = @"vk";
         g_ev = [g_dev newSharedEvent];
         g_dss_off = [g_dev newDepthStencilStateWithDescriptor:[MTLDepthStencilDescriptor new]];
+        if ([g_dev supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+            for (id<MTLCounterSet> cs in g_dev.counterSets) {
+                if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) { g_ts_set = cs; break; }
+            }
+        }
+        if (g_ts_set) {
+            g_ts_scratch = [g_dev newBufferWithLength:4 options:MTLResourceStorageModePrivate];
+            g_ts_ev = [g_dev newEvent];
+            g_ts_ok = g_ts_scratch != nil && g_ts_ev != nil;
+        }
         sh_load();
         VLOG("Metal device %s; %d shader table entries", g_dev.name.UTF8String, g_nsh);
     }
@@ -323,6 +346,29 @@ struct VkImage_T { __strong id<MTLTexture> tex; const fmt_t *f; VkFormat fmt; Vk
 struct VkImageView_T { __strong id<MTLTexture> tex; VkImage img; };
 struct VkSampler_T { __strong id<MTLSamplerState> s; __strong VkSamplerMetal *ref; };
 struct VkShaderModule_T { const shinfo *si; __strong id<MTLFunction> fn, fn_d; char key[17]; int tried_d; };   // fn_d: the dual-source variant vk_<key>_d, looked up on first use
+static const shinfo *shader_entry(VkShaderModule m, const VkPipelineShaderStageCreateInfo *stage) {
+    const shinfo *s = m->si;
+    if (!s || !s->entry[0]) return s;   // single-entry libraries, and in-memory test shaders
+    if (!stage->pName) return NULL;
+    uint8_t hash[CC_SHA256_DIGEST_LENGTH]; char key[17];
+    CC_SHA256(stage->pName, (CC_LONG)strlen(stage->pName), hash);
+    for (int i = 0; i < 8; i++) snprintf(key + 2 * i, 3, "%02x", hash[i]);
+    while (s > g_sh && !memcmp(s[-1].key, m->key, 16)) s--;
+    for (; s < g_sh + g_nsh && !memcmp(s->key, m->key, 16); s++) {
+        VkShaderStageFlagBits kind = s->frag ? VK_SHADER_STAGE_FRAGMENT_BIT : s->comp ? VK_SHADER_STAGE_COMPUTE_BIT :
+            s->geom_vp ? VK_SHADER_STAGE_GEOMETRY_BIT : VK_SHADER_STAGE_VERTEX_BIT;
+        if (kind == stage->stage && !strcmp(s->entry, key)) return s;
+    }
+    LOG("[vk] [RED] shader %s has no entry %s for stage %#x", m->key, stage->pName, stage->stage);
+    return NULL;
+}
+static const char *shader_metal_key(VkShaderModule m, const shinfo *s) {
+    return s && s->entry[0] ? s->metal : m->key;
+}
+static id<MTLFunction> shader_function(VkShaderModule m, const shinfo *s) {
+    if (s && s->entry[0]) return [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s", s->metal]];
+    return m->fn;
+}
 struct VkPipelineCache_T { int unused; };
 // A result is valid once the Metal command buffer that wrote it has completed (g_done >= ticket).
 // Timestamps use that command buffer's completion time in ns (timestampPeriod 1).
@@ -333,9 +379,10 @@ struct VkFence_T { _Atomic uint64_t val; };   // 0 = signalled; FENCE_NONE = uns
 struct VkEvent_T { _Atomic uint64_t val; };   // the same encoding: set by the host (0), reset (FENCE_NONE), or set once the submit that sets it (its value) has completed
 
 #define MAXB 64
-typedef struct { uint32_t binding, count, base; VkDescriptorType type; int dyn, imm; } lbind;   // base: first element in a set's array; dyn: first dynamic offset in the set (-1 if not dynamic)
+enum { MAX_PUSH_DESCRIPTORS = 32 };
+typedef struct { uint32_t binding, count, base; VkDescriptorType type; VkShaderStageFlags stages; int dyn, imm; } lbind;   // base: first element in a set's array; dyn: first dynamic offset in the set (-1 if not dynamic)
 // refs: the handle and each set allocated from it (dsl_put frees on the last): Vulkan lets sets, and pipelines made with it, outlive vkDestroyDescriptorSetLayout
-struct VkDescriptorSetLayout_T { _Atomic int refs; uint32_t n, total, ndyn; lbind b[MAXB]; int8_t idx[128]; __strong VkSamplerMetal **imm; };
+struct VkDescriptorSetLayout_T { _Atomic int refs; uint32_t n, total, ndyn; VkDescriptorSetLayoutCreateFlags flags; uint64_t key; lbind b[MAXB]; int8_t idx[128]; __strong VkSamplerMetal **imm; };
 // A descriptor holds the Metal objects it was written with (retained), as a hardware descriptor holds a copy of the object's handle: a set may still name a view, sampler
 // or buffer the game has destroyed (the hardware reads it only when a draw samples it), and the replay binds every element of an array the shader takes. Descriptors
 // used to point at this layer's view / sampler / buffer structs, and Super Mario Galaxy 2 crashed reading a freed view's texture from element 1 of its 8-texture array
@@ -345,8 +392,8 @@ typedef struct { __strong id<MTLBuffer> buf; VkDeviceSize off; __strong id<MTLTe
 struct VkDescriptorPool_T { struct VkDescriptorSet_T *sets; };
 struct VkDescriptorSet_T { VkDescriptorSetLayout L; VkDescriptorPool pool; struct VkDescriptorSet_T *prev, *next; desc_t *d; uint64_t gen; };   // d: L->total descriptors (ARC objects: no flexible array)
 static _Atomic uint64_t g_set_gen;   // a new value at allocation and after every write/copy: cached argument buffers become stale
-struct VkDescriptorUpdateTemplate_T { uint32_t n; VkDescriptorUpdateTemplateEntry e[]; };
-struct VkPipelineLayout_T { uint32_t nset, pc_size; VkDescriptorSetLayout set[8]; };   // pc_size: end of the highest push-constant range; pipelines copy what they use (pipe_make)
+struct VkDescriptorUpdateTemplate_T { uint32_t n; VkPipelineBindPoint bp; VkDescriptorUpdateTemplateEntry e[]; };
+struct VkPipelineLayout_T { uint32_t nset, pc_size; VkDescriptorSetLayout set[8]; uint64_t compat[8]; };   // compat: keys for the successive prefixes of the layout
 
 typedef struct { VkFormat fmt; VkAttachmentLoadOp load, sload; VkAttachmentStoreOp store, sstore; } ratt;
 struct VkRenderPass_T { uint32_t natt, ncol; ratt att[16]; int col[8], res[8], depth; };
@@ -381,7 +428,7 @@ struct VkPipeline_T {
     __strong id<MTLRenderPipelineState> pso; __strong id<MTLDepthStencilState> dss;
     const shinfo *vs, *fs; uint32_t vb_mask; uint8_t vb_slot[14]; uint32_t vb_stride[14];
     __strong id<MTLComputePipelineState> cpso; const shinfo *cs; MTLSize wg;
-    uint32_t pc_size, nset; VkDescriptorSetLayout set[8];   // from its pipeline layout, which may be destroyed first: the push-constant size, and the set layouts (held) for a missing binding's report
+    uint32_t pc_size, nset; VkDescriptorSetLayout set[8]; uint64_t compat[8];   // copied from its pipeline layout, which may be destroyed first
     MTLPrimitiveType prim; MTLCullMode cull; int cull_both; MTLWinding wind; MTLTriangleFillMode fill; MTLDepthClipMode clip;
     int fan, restart;   // a triangle fan, drawn as a list (fan_arrays, fan_indexed), and its primitive restart
     int bias, dyn_bias, dyn_blend; float bias_c, bias_s, bias_cl; float blend[4]; uint32_t sref_f, sref_b;
@@ -426,7 +473,13 @@ static int argbuf_ok(const shinfo *si) {
     return 1;
 }
 struct VkCommandPool_T { struct VkCommandBuffer_T *cbs; };
-struct VkCommandBuffer_T { void *loader; VkCommandPool pool; struct VkCommandBuffer_T *prev, *next; uint8_t *buf; size_t n, cap; };
+typedef struct push_set { struct push_set *next; struct VkDescriptorSet_T set; } push_set;
+typedef struct { uint64_t compat; VkDescriptorSet pushed; } recorded_set;
+struct VkCommandBuffer_T {
+    void *loader; VkCommandPool pool; struct VkCommandBuffer_T *prev, *next; uint8_t *buf; size_t n, cap;
+    push_set *pushes;
+    recorded_set sets[2][8];
+};
 struct VkSwapchainKHR_T { uint32_t n, next; VkImage img[4]; uint64_t ticket[4]; uint8_t held[4]; pthread_mutex_t mu; pthread_cond_t cv; };
 
 static void *zalloc(size_t n) { void *p = calloc(1, n); if (!p) die("[vk] out of memory %zu", n); return p; }
@@ -440,7 +493,8 @@ static VkResult fill_names(const char *const *names, uint32_t n, uint32_t *count
 }
 static const char *const g_inst_ext[] = {"VK_KHR_surface", "VK_NN_vi_surface", "VK_KHR_get_physical_device_properties2", "VK_KHR_get_surface_capabilities2"};
 static const char *const g_dev_ext[] = {"VK_KHR_swapchain", "VK_KHR_descriptor_update_template", "VK_KHR_maintenance1", "VK_KHR_get_memory_requirements2",
-                                        "VK_KHR_dedicated_allocation", "VK_KHR_bind_memory2", "VK_EXT_extended_dynamic_state", "VK_EXT_4444_formats"};
+                                        "VK_KHR_dedicated_allocation", "VK_KHR_bind_memory2", "VK_EXT_extended_dynamic_state", "VK_EXT_4444_formats",
+                                        VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
 static void join_names(char *out, size_t n, const char *const *names, uint32_t count) {
     out[0] = 0; size_t o = 0;
     for (uint32_t i = 0; i < count && o + 2 < n; i++) o += snprintf(out + o, n - o, "%s%s", i ? " " : "", names[i]);
@@ -503,7 +557,7 @@ static void pdev_props(VkPhysicalDeviceProperties *p) {
     l->maxFramebufferWidth = l->maxFramebufferHeight = 16384; l->maxFramebufferLayers = 2048;
     l->framebufferColorSampleCounts = l->framebufferDepthSampleCounts = l->framebufferStencilSampleCounts = l->framebufferNoAttachmentsSampleCounts = 0x7;
     l->maxColorAttachments = 8; l->sampledImageColorSampleCounts = l->sampledImageIntegerSampleCounts = l->sampledImageDepthSampleCounts = l->sampledImageStencilSampleCounts = 0x7;
-    l->storageImageSampleCounts = 1; l->maxSampleMaskWords = 1; l->timestampComputeAndGraphics = 1; l->timestampPeriod = 1;
+    l->storageImageSampleCounts = 1; l->maxSampleMaskWords = 1; l->timestampComputeAndGraphics = g_ts_ok ? 1 : 0; l->timestampPeriod = 1;
     l->maxClipDistances = 8; l->maxCullDistances = 0; l->maxCombinedClipAndCullDistances = 8; l->discreteQueuePriorities = 2;
     l->pointSizeRange[0] = 1; l->pointSizeRange[1] = 511; l->lineWidthRange[0] = l->lineWidthRange[1] = 1; l->pointSizeGranularity = 0.0625f; l->lineWidthGranularity = 0;
     l->strictLines = 1; l->standardSampleLocations = 1; l->optimalBufferCopyOffsetAlignment = 256; l->nonCoherentAtomSize = 64;
@@ -530,7 +584,12 @@ static void dedicated_req(void *pn) {
         if (s->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) { VkMemoryDedicatedRequirements *d = (void *)s; d->prefersDedicatedAllocation = d->requiresDedicatedAllocation = VK_FALSE; }
 }
 VK(vkGetPhysicalDeviceProperties, void, VkPhysicalDevice pd, VkPhysicalDeviceProperties *p) { (void)pd; pdev_props(p); }
-VK(vkGetPhysicalDeviceProperties2, void, VkPhysicalDevice pd, VkPhysicalDeviceProperties2 *p) { (void)pd; pdev_props(&p->properties); }
+VK(vkGetPhysicalDeviceProperties2, void, VkPhysicalDevice pd, VkPhysicalDeviceProperties2 *p) {
+    (void)pd; pdev_props(&p->properties);
+    for (VkBaseOutStructure *s = p->pNext; s; s = s->pNext)
+        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR)
+            ((VkPhysicalDevicePushDescriptorPropertiesKHR *)(void *)s)->maxPushDescriptors = MAX_PUSH_DESCRIPTORS;
+}
 VK(vkGetPhysicalDeviceFeatures, void, VkPhysicalDevice pd, VkPhysicalDeviceFeatures *f) { (void)pd; pdev_feats(f); }
 static void pdev_feats_ext(void *pn) {
     for (VkBaseOutStructure *s = pn; s; s = s->pNext) {
@@ -547,7 +606,8 @@ VK(vkGetPhysicalDeviceMemoryProperties2, void, VkPhysicalDevice pd, VkPhysicalDe
 VK(vkGetPhysicalDeviceQueueFamilyProperties, void, VkPhysicalDevice pd, uint32_t *n, VkQueueFamilyProperties *p) {
     (void)pd; if (!p) { *n = 1; return; }
     if (!*n) return;
-    *n = 1; p[0] = (VkQueueFamilyProperties){VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, 16, 64, {1, 1, 1}};   // every VkQueue is the same serial Metal queue
+    dev_init();
+    *n = 1; p[0] = (VkQueueFamilyProperties){VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, 16, g_ts_ok ? 64u : 0u, {1, 1, 1}};   // every VkQueue is the same serial Metal queue
 }
 // Apple Metal's read-write texture format tiers: tier 1 supports R32 float/uint/sint, and tier 2 adds the formats below.
 // https://developer.apple.com/documentation/metal/mtlreadwritetexturetier/tier1
@@ -656,7 +716,9 @@ VK(vkGetPhysicalDeviceSurfacePresentModesKHR, VkResult, VkPhysicalDevice pd, VkS
 VK(vkEnumerateDeviceLayerProperties, VkResult, VkPhysicalDevice pd, uint32_t *n, VkLayerProperties *p) { (void)pd; (void)p; *n = 0; return VK_SUCCESS; }
 VK(vkEnumerateDeviceExtensionProperties, VkResult, VkPhysicalDevice pd, const char *layer, uint32_t *n, VkExtensionProperties *p) {
     (void)pd; if (layer) { *n = 0; return VK_ERROR_LAYER_NOT_PRESENT; }
-    return fill_names(g_dev_ext, sizeof g_dev_ext / sizeof *g_dev_ext, n, p);
+    VkResult r = fill_names(g_dev_ext, sizeof g_dev_ext / sizeof *g_dev_ext, n, p);
+    if (p && *n == sizeof g_dev_ext / sizeof *g_dev_ext) p[*n - 1].specVersion = VK_KHR_PUSH_DESCRIPTOR_SPEC_VERSION;
+    return r;
 }
 VKB(vkCreateDevice, VkResult, VkPhysicalDevice pd, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *a, VkDevice *out) {
     (void)pd; (void)a; dev_init();
@@ -976,11 +1038,16 @@ VKB(vkDestroySampler, void, VkDevice d, VkSampler s, const VkAllocationCallbacks
 }
 
 // ---------- Descriptor sets ----------
+static uint64_t layout_hash(uint64_t h, uint64_t word) {
+    // Fold fixed-width fields and finish each word before using the key as a prefix for the next set.
+    h ^= word + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+    return h ? h : 1;   // zero means no layout has been bound
+}
 static int is_dyn(VkDescriptorType t) { return t == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC || t == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC; }
 VK(vkCreateDescriptorSetLayout, VkResult, VkDevice d, const VkDescriptorSetLayoutCreateInfo *ci, const VkAllocationCallbacks *a, VkDescriptorSetLayout *out) {
     (void)d; (void)a;
     if (ci->bindingCount > MAXB) { LOG("[vk] [RED] descriptor set layout with %u bindings, over %d", ci->bindingCount, MAXB); return VK_ERROR_OUT_OF_HOST_MEMORY; }
-    VkDescriptorSetLayout L = zalloc(sizeof *L); memset(L->idx, -1, sizeof L->idx); L->refs = 1;
+    VkDescriptorSetLayout L = zalloc(sizeof *L); memset(L->idx, -1, sizeof L->idx); L->refs = 1; L->flags = ci->flags;
     const VkDescriptorSetLayoutBinding *src[MAXB];
     for (uint32_t i = 0; i < ci->bindingCount; i++) {   // sorted by binding number: the order dynamic offsets are consumed in
         uint32_t j = i; src[i] = &ci->pBindings[i];
@@ -990,11 +1057,14 @@ VK(vkCreateDescriptorSetLayout, VkResult, VkDevice d, const VkDescriptorSetLayou
     for (uint32_t i = 0; i < ci->bindingCount; i++) {
         const VkDescriptorSetLayoutBinding *b = src[i]; lbind *o = &L->b[L->n];
         if (b->binding >= 128) { LOG("[vk] [RED] binding number %u over 127", b->binding); continue; }
-        o->binding = b->binding; o->count = b->descriptorCount; o->type = b->descriptorType; o->base = L->total; o->dyn = -1;
+        o->binding = b->binding; o->count = b->descriptorCount; o->type = b->descriptorType; o->stages = b->stageFlags; o->base = L->total; o->dyn = -1;
         if (is_dyn(b->descriptorType)) { o->dyn = (int)L->ndyn; L->ndyn += b->descriptorCount; }
         o->imm = b->pImmutableSamplers && (b->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER || b->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
         nimm += o->imm;
         L->idx[b->binding] = (int8_t)L->n++; L->total += b->descriptorCount;
+    }
+    if ((L->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR) && (L->total > MAX_PUSH_DESCRIPTORS || L->ndyn)) {
+        free(L); return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (nimm) {
         L->imm = (__strong VkSamplerMetal **)zalloc(umax(1, L->total) * sizeof *L->imm);
@@ -1004,6 +1074,17 @@ VK(vkCreateDescriptorSetLayout, VkResult, VkDevice d, const VkDescriptorSetLayou
                 L->imm[L->b[k].base + j] = b->pImmutableSamplers[j] ? b->pImmutableSamplers[j]->ref : nil;
             k++;
         }
+    }
+    L->key = layout_hash(L->flags, L->n);
+    for (uint32_t i = 0; i < L->n; i++) {
+        const lbind *b = &L->b[i];
+        L->key = layout_hash(L->key, b->binding);
+        L->key = layout_hash(L->key, b->count);
+        L->key = layout_hash(L->key, b->type);
+        L->key = layout_hash(L->key, b->stages);
+        L->key = layout_hash(L->key, b->imm);
+        if (b->imm) for (uint32_t j = 0; j < b->count; j++)
+            L->key = layout_hash(L->key, (uintptr_t)(__bridge void *)L->imm[b->base + j]);
     }
     if (L->ndyn > 16) LOG("[vk] [RED] %u dynamic offsets in one set, over 16", L->ndyn);
     *out = L; return VK_SUCCESS;
@@ -1027,12 +1108,15 @@ static void set_live(VkDescriptorSet s, int on) {
     pthread_mutex_unlock(&g_sets_mu);
 }
 static int set_is_live(VkDescriptorSet s) { pthread_mutex_lock(&g_sets_mu); int r = g_sets && CFSetContainsValue(g_sets, s); pthread_mutex_unlock(&g_sets_mu); return r; }
+static void set_release_contents(VkDescriptorSet s) {
+    for (uint32_t k = 0; k < s->L->total; k++) s->d[k] = (desc_t){0};
+    dsl_put(s->L); free(s->d);
+}
 static void set_free(VkDescriptorSet s) {
     VkDescriptorPool p = s->pool; set_live(s, 0);
     if (s->prev) s->prev->next = s->next; else p->sets = s->next;
     if (s->next) s->next->prev = s->prev;
-    for (uint32_t k = 0; k < s->L->total; k++) s->d[k] = (desc_t){0};   // releases what the descriptors hold
-    dsl_put(s->L); free(s->d); free(s);
+    set_release_contents(s); free(s);
 }
 VK(vkResetDescriptorPool, VkResult, VkDevice d, VkDescriptorPool p, VkDescriptorPoolResetFlags f) { (void)d; (void)f; while (p->sets) set_free(p->sets); return VK_SUCCESS; }
 VK(vkDestroyDescriptorPool, void, VkDevice d, VkDescriptorPool p, const VkAllocationCallbacks *a) { (void)a; if (p) { h_vkResetDescriptorPool(d, p, 0); free(p); } }
@@ -1058,14 +1142,14 @@ static desc_t *set_elem(VkDescriptorSet s, uint32_t binding, uint32_t elem, cons
     while (elem >= L->b[i].count) { elem -= L->b[i].count; if (++i >= (int)L->n) { RED1("write descriptor past the end of the layout (binding %u)", binding); return NULL; } }
     *lb = &L->b[i]; return &s->d[L->b[i].base + elem];
 }
-static void desc_write(desc_t *e, const lbind *lb, VkDescriptorType t, const VkDescriptorImageInfo *ii, const VkDescriptorBufferInfo *bi, const VkBufferView *bv) {
+static void desc_write(desc_t *e, const lbind *lb, VkDescriptorType t, const VkDescriptorImageInfo *ii, const VkDescriptorBufferInfo *bi, const VkBufferView *bv, uint32_t i) {
     switch (t) {
-        case VK_DESCRIPTOR_TYPE_SAMPLER: if (!lb->imm) e->smp = ii->sampler ? ii->sampler->ref : nil; break;
-        case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: e->tex = ii->imageView ? ii->imageView->tex : nil; if (!lb->imm) e->smp = ii->sampler ? ii->sampler->ref : nil; break;
-        case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: e->tex = ii->imageView ? ii->imageView->tex : nil; break;
-        case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER: case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: e->tex = *bv ? bview_tex(*bv) : nil; break;
+        case VK_DESCRIPTOR_TYPE_SAMPLER: if (!lb->imm) e->smp = ii[i].sampler ? ii[i].sampler->ref : nil; break;
+        case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: e->tex = ii[i].imageView ? ii[i].imageView->tex : nil; if (!lb->imm) e->smp = ii[i].sampler ? ii[i].sampler->ref : nil; break;
+        case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT: e->tex = ii[i].imageView ? ii[i].imageView->tex : nil; break;
+        case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER: case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: e->tex = bv[i] ? bview_tex(bv[i]) : nil; break;
         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC: case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: {
-            VkBuffer b = bi->buffer; e->buf = b && b->mem ? mem_buf(b->mem) : nil; e->off = b ? b->off + bi->offset : 0; break;   // a buffer is bound to its memory before it is written
+            VkBuffer b = bi[i].buffer; e->buf = b && b->mem ? mem_buf(b->mem) : nil; e->off = b ? b->off + bi[i].offset : 0; break;   // bound before the descriptor is written
         }
         default: RED1("descriptor type %d not implemented", t); break;
     }
@@ -1077,14 +1161,16 @@ static void desc_copy(desc_t *e, const lbind *lb, const desc_t *s) {
     *e = *s;
     if (lb->imm) e->smp = keep;
 }
+static void write_descriptors(VkDescriptorSet s, const VkWriteDescriptorSet *w) {
+    for (uint32_t j = 0; j < w->descriptorCount; j++) {
+        const lbind *lb; desc_t *e = set_elem(s, w->dstBinding, w->dstArrayElement + j, &lb); if (!e) break;
+        if (lb->imm) e->smp = s->L->imm[e - s->d];
+        desc_write(e, lb, w->descriptorType, w->pImageInfo, w->pBufferInfo, w->pTexelBufferView, j);
+    }
+}
 VK(vkUpdateDescriptorSets, void, VkDevice d, uint32_t nw, const VkWriteDescriptorSet *w, uint32_t nc, const VkCopyDescriptorSet *c) {
     (void)d;
-    for (uint32_t i = 0; i < nw; i++)
-        for (uint32_t j = 0; j < w[i].descriptorCount; j++) {
-            const lbind *lb; desc_t *e = set_elem(w[i].dstSet, w[i].dstBinding, w[i].dstArrayElement + j, &lb); if (!e) break;
-            desc_write(e, lb, w[i].descriptorType, w[i].pImageInfo ? &w[i].pImageInfo[j] : NULL, w[i].pBufferInfo ? &w[i].pBufferInfo[j] : NULL,
-                       w[i].pTexelBufferView ? &w[i].pTexelBufferView[j] : NULL);
-        }
+    for (uint32_t i = 0; i < nw; i++) write_descriptors(w[i].dstSet, &w[i]);
     for (uint32_t i = 0; i < nc; i++)
         for (uint32_t j = 0; j < c[i].descriptorCount; j++) {
             const lbind *la, *lb; desc_t *s = set_elem(c[i].srcSet, c[i].srcBinding, c[i].srcArrayElement + j, &la), *t = set_elem(c[i].dstSet, c[i].dstBinding, c[i].dstArrayElement + j, &lb);
@@ -1095,33 +1181,52 @@ VK(vkUpdateDescriptorSets, void, VkDevice d, uint32_t nw, const VkWriteDescripto
 }
 VK(vkCreateDescriptorUpdateTemplate, VkResult, VkDevice d, const VkDescriptorUpdateTemplateCreateInfo *ci, const VkAllocationCallbacks *a, VkDescriptorUpdateTemplate *out) {
     (void)d; (void)a;
-    if (ci->templateType != VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET) RED1("descriptor update template type %d not implemented", ci->templateType);
     VkDescriptorUpdateTemplate t = zalloc(sizeof *t + ci->descriptorUpdateEntryCount * sizeof(VkDescriptorUpdateTemplateEntry));
-    t->n = ci->descriptorUpdateEntryCount; memcpy(t->e, ci->pDescriptorUpdateEntries, t->n * sizeof *t->e);
+    t->n = ci->descriptorUpdateEntryCount;
+    if (ci->templateType == VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR) t->bp = ci->pipelineBindPoint;
+    memcpy(t->e, ci->pDescriptorUpdateEntries, t->n * sizeof *t->e);
     *out = t; return VK_SUCCESS;
 }
 VK(vkDestroyDescriptorUpdateTemplate, void, VkDevice d, VkDescriptorUpdateTemplate t, const VkAllocationCallbacks *a) { (void)d; (void)a; free(t); }
-VK(vkUpdateDescriptorSetWithTemplate, void, VkDevice d, VkDescriptorSet s, VkDescriptorUpdateTemplate t, const void *data) {
-    (void)d;
+static void write_template(VkDescriptorSet s, VkDescriptorUpdateTemplate t, const void *data) {
     for (uint32_t i = 0; i < t->n; i++) {
         const VkDescriptorUpdateTemplateEntry *en = &t->e[i];
         for (uint32_t j = 0; j < en->descriptorCount; j++) {
             const uint8_t *p = (const uint8_t *)data + en->offset + j * en->stride;
             const lbind *lb; desc_t *e = set_elem(s, en->dstBinding, en->dstArrayElement + j, &lb); if (!e) break;
-            desc_write(e, lb, en->descriptorType, (const VkDescriptorImageInfo *)p, (const VkDescriptorBufferInfo *)p, (const VkBufferView *)p);
+            if (lb->imm) e->smp = s->L->imm[e - s->d];
+            desc_write(e, lb, en->descriptorType, (const VkDescriptorImageInfo *)p, (const VkDescriptorBufferInfo *)p, (const VkBufferView *)p, 0);
         }
     }
-    s->gen = ++g_set_gen;
+}
+VK(vkUpdateDescriptorSetWithTemplate, void, VkDevice d, VkDescriptorSet s, VkDescriptorUpdateTemplate t, const void *data) {
+    (void)d; write_template(s, t, data); s->gen = ++g_set_gen;
 }
 VK(vkCreatePipelineLayout, VkResult, VkDevice d, const VkPipelineLayoutCreateInfo *ci, const VkAllocationCallbacks *a, VkPipelineLayout *out) {
     (void)d; (void)a; VkPipelineLayout l = zalloc(sizeof *l);
     if (ci->setLayoutCount > 8) LOG("[vk] [RED] pipeline layout with %u sets, over 8", ci->setLayoutCount);
     l->nset = umin(ci->setLayoutCount, 8); memcpy(l->set, ci->pSetLayouts, l->nset * sizeof *l->set);
-    for (uint32_t i = 0; i < ci->pushConstantRangeCount; i++) l->pc_size = umax(l->pc_size, ci->pPushConstantRanges[i].offset + ci->pPushConstantRanges[i].size);
+    uint64_t ranges = 0;
+    for (uint32_t i = 0; i < ci->pushConstantRangeCount; i++) {
+        const VkPushConstantRange *r = &ci->pPushConstantRanges[i];
+        l->pc_size = umax(l->pc_size, r->offset + r->size);
+        ranges ^= layout_hash(layout_hash(r->stageFlags, r->offset), r->size);
+    }
+    uint64_t key = layout_hash(layout_hash(ci->flags, ci->pushConstantRangeCount), ranges);
+    for (uint32_t i = 0; i < l->nset; i++) {
+        VkDescriptorSetLayout set = l->set[i];
+        if (set) atomic_fetch_add(&set->refs, 1);
+        l->compat[i] = key = layout_hash(key, set ? set->key : 0);
+    }
     if (l->pc_size > 256) { LOG("[vk] [RED] push constant range %u bytes, over 256", l->pc_size); l->pc_size = 256; }
     *out = l; return VK_SUCCESS;
 }
-VK(vkDestroyPipelineLayout, void, VkDevice d, VkPipelineLayout l, const VkAllocationCallbacks *a) { (void)d; (void)a; free(l); }   // pipelines copied what they use; commands ignore the layout
+VK(vkDestroyPipelineLayout, void, VkDevice d, VkPipelineLayout l, const VkAllocationCallbacks *a) {
+    (void)d; (void)a;
+    if (!l) return;
+    for (uint32_t i = 0; i < l->nset; i++) dsl_put(l->set[i]);
+    free(l);
+}
 
 // ---------- Render passes, framebuffers ----------
 VK(vkCreateRenderPass, VkResult, VkDevice d, const VkRenderPassCreateInfo *ci, const VkAllocationCallbacks *a, VkRenderPass *out) {
@@ -1176,11 +1281,11 @@ VKB(vkCreateShaderModule, VkResult, VkDevice d, const VkShaderModuleCreateInfo *
     sh_capture(m->key, ci->pCode, ci->codeSize);
     m->si = sh_find(m->key);
     @autoreleasepool {
-        if (m->si && !m->si->geom_vp && g_lib) {
+        if (m->si && !m->si->entry[0] && !m->si->geom_vp && g_lib) {
             m->fn = [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s", m->key]];
         }
     }
-    if (!m->fn && !(m->si && m->si->geom_vp)) LOG("[vk] [RED] shader %s (%zu bytes of SPIR-V) is not in the library", m->key, ci->codeSize);
+    if (!m->fn && !(m->si && (m->si->geom_vp || m->si->entry[0]))) LOG("[vk] [RED] shader %s (%zu bytes of SPIR-V) is not in the library", m->key, ci->codeSize);
     else OLOG("CreateShaderModule %s", m->key);
     *out = m; return VK_SUCCESS;
 }
@@ -1242,6 +1347,7 @@ static id<MTLFunction> spec_fn(id<MTLFunction> fn, const VkSpecializationInfo *s
 static void pipe_layout_hold(VkPipeline p, VkPipelineLayout layout) {
     if (!layout) return;
     p->pc_size = layout->pc_size; p->nset = layout->nset;
+    memcpy(p->compat, layout->compat, sizeof p->compat);
     for (uint32_t i = 0; i < p->nset; i++) if ((p->set[i] = layout->set[i])) atomic_fetch_add(&p->set[i]->refs, 1);
 }
 static MTLCullMode cull_mtl(VkCullModeFlags m) {
@@ -1289,27 +1395,36 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
         int geom_vp = 0;
         for (uint32_t s = 0; s < ci->stageCount; s++) {
             const VkPipelineShaderStageCreateInfo *st = &ci->pStages[s];
-            if (st->stage == VK_SHADER_STAGE_GEOMETRY_BIT && st->module->si) geom_vp = st->module->si->geom_vp;
+            if (st->stage == VK_SHADER_STAGE_GEOMETRY_BIT) {
+                const shinfo *si = shader_entry(st->module, st);
+                if (si) geom_vp = si->geom_vp;
+            }
         }
         VkPrimitiveTopology topology = ci->pInputAssemblyState ? ci->pInputAssemblyState->topology : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
         for (uint32_t s = 0; s < ci->stageCount; s++) {
             const VkPipelineShaderStageCreateInfo *st = &ci->pStages[s]; VkShaderModule m = st->module;
             if (st->stage == VK_SHADER_STAGE_VERTEX_BIT) {
-                id<MTLFunction> fn = m->fn;
+                const shinfo *si = shader_entry(m, st);
+                id<MTLFunction> fn = shader_function(m, si);
                 if (geom_vp) {
                     fn = fn && topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && max_viewports() > 1
-                        ? [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s_vp%d", m->key, geom_vp - 1]] : nil;
+                        ? [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s_vp%d", shader_metal_key(m, si), geom_vp - 1]] : nil;
                     if (!fn) LOG("[vk] [RED] geometry viewport lowering unavailable for vertex shader %s at location %d (topology %d)", m->key, geom_vp - 1, topology);
                 }
-                pd.vertexFunction = spec_fn(fn, st->pSpecializationInfo); p->vs = m->si;
+                pd.vertexFunction = spec_fn(fn, st->pSpecializationInfo); p->vs = si;
             }
             else if (st->stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
-                if (dual && m->fn) {   // pipelines may be built on several threads
+                const shinfo *si = shader_entry(m, st);
+                id<MTLFunction> fn = shader_function(m, si), variant = nil;
+                if (dual && si && si->entry[0])
+                    variant = [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s_d", si->metal]];
+                else if (dual && fn) {   // pipelines may be built on several threads
                     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; pthread_mutex_lock(&mu);
                     if (!m->tried_d) { m->tried_d = 1; m->fn_d = [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s_d", m->key]]; }
+                    variant = m->fn_d;
                     pthread_mutex_unlock(&mu);
                 }
-                pd.fragmentFunction = spec_fn(dual && m->fn_d ? m->fn_d : m->fn, st->pSpecializationInfo); p->fs = m->si;
+                pd.fragmentFunction = spec_fn(variant ?: fn, st->pSpecializationInfo); p->fs = si;
                 lacking |= !pd.fragmentFunction;
             }
             else if (st->stage != VK_SHADER_STAGE_GEOMETRY_BIT || !geom_vp) RED1("shader stage %#x not implemented", st->stage);
@@ -1478,16 +1593,18 @@ static VkPipeline cpipe_make(const VkComputePipelineCreateInfo *ci) {
     VkPipeline p = zalloc(sizeof *p); pipe_layout_hold(p, ci->layout);
     const VkPipelineShaderStageCreateInfo *st = &ci->stage; VkShaderModule m = st->module;
     strlcpy(p->keys, m->key, sizeof p->keys);
-    if (st->stage != VK_SHADER_STAGE_COMPUTE_BIT || !m->fn || !m->si || !m->si->comp) {
+    const shinfo *si = shader_entry(m, st);
+    id<MTLFunction> stage_fn = shader_function(m, si);
+    if (st->stage != VK_SHADER_STAGE_COMPUTE_BIT || !stage_fn || !si || !si->comp) {
         LOG("[vk] [RED] compute pipeline: shader %s is not a compute shader of the library", m->key); return p;
     }
-    p->cs = m->si; p->wg = MTLSizeMake(m->si->wg[0], m->si->wg[1], m->si->wg[2]);
+    p->cs = si; p->wg = MTLSizeMake(si->wg[0], si->wg[1], si->wg[2]);
     if (!argbuf_ok(p->cs)) {
         LOG("[vk] [RED] compute pipeline %s refused: argument buffers require Metal Tier2 (device %s)", m->key,
             g_ab_tier == MTLArgumentBuffersTier2 ? "Tier2" : "Tier1"); return p;
     }
     @autoreleasepool {
-        id<MTLFunction> fn = spec_fn(m->fn, st->pSpecializationInfo); NSError *err = nil;
+        id<MTLFunction> fn = spec_fn(stage_fn, st->pSpecializationInfo); NSError *err = nil;
         if (fn) p->cpso = [g_dev newComputePipelineStateWithFunction:fn error:&err];
         if (!p->cpso) { LOG("[vk] [RED] cannot build the compute pipeline (%s): %s", m->key, err ? err.localizedDescription.UTF8String : "no function"); return p; }
         NSUInteger n = p->wg.width * p->wg.height * p->wg.depth;
@@ -1521,7 +1638,7 @@ enum { C_BRP = 1, C_ERP, C_PIPE, C_SETS, C_VB, C_IB, C_VP, C_SC, C_DRAWI, C_COPY
 typedef struct { uint32_t op, size; } chdr;
 typedef struct { VkRenderPass rp; VkFramebuffer fb; VkRect2D area; uint32_t nclear; VkClearValue clear[]; } c_brp;
 typedef struct { VkPipeline p; int compute; } c_pipe;
-typedef struct { uint32_t first, n, ndyn; int compute; VkDescriptorSet s[8]; uint32_t dyn[]; } c_sets;
+typedef struct { uint32_t first, n, ndyn; int compute; VkDescriptorSet s[8]; uint64_t compat[8]; uint32_t dyn[]; } c_sets;
 typedef struct { uint32_t first, n; VkBuffer b[14]; VkDeviceSize o[14]; VkDeviceSize s[14]; uint32_t smask; } c_vb;   // s/smask: strides from vkCmdBindVertexBuffers2EXT
 typedef struct { VkBuffer b; VkDeviceSize o; VkIndexType t; } c_ib;
 typedef struct { uint32_t first, n; VkViewport v[]; } c_vp;
@@ -1534,7 +1651,7 @@ typedef struct { uint32_t count, inst, first, first_inst; } c_draw;
 typedef struct { uint32_t off, size; VkShaderStageFlags stages; uint8_t data[]; } c_push;
 typedef struct { VkImage src, dst; uint32_t n; VkImageCopy r[]; } c_copyi;
 typedef struct { VkImage src; VkBuffer dst; uint32_t n; VkBufferImageCopy r[]; } c_copyi2b;
-typedef struct { VkQueryPool q; uint32_t first, n; } c_query;
+typedef struct { VkQueryPool q; uint32_t first, n; VkPipelineStageFlagBits stage; } c_query;
 typedef struct { int what; VkStencilFaceFlags faces; uint32_t v; } c_stencil;   // what: 0 compare mask, 1 write mask, 2 reference
 typedef struct { VkImage im; int ds; VkClearValue v; uint32_t n; VkImageSubresourceRange r[]; } c_cleari;   // vkCmdClearColorImage / vkCmdClearDepthStencilImage
 typedef struct { int what; float v[4]; } c_dyn;   // what: 0 blend constants, 1 depth bias (constant factor, clamp, slope factor)
@@ -1560,14 +1677,33 @@ static void *rec(VkCommandBuffer cb, uint32_t op, size_t sz) {
 VK(vkCreateCommandPool, VkResult, VkDevice d, const VkCommandPoolCreateInfo *ci, const VkAllocationCallbacks *a, VkCommandPool *out) {
     (void)d; (void)ci; (void)a; *out = zalloc(sizeof **out); return VK_SUCCESS;
 }
+static void cb_reset(VkCommandBuffer cb) {
+    while (cb->pushes) {
+        push_set *push = cb->pushes; cb->pushes = push->next;
+        set_release_contents(&push->set); free(push);
+    }
+    memset(cb->sets, 0, sizeof cb->sets);
+    cb->n = 0;
+}
+static void cb_dispose(VkCommandBuffer cb) {
+    cb_reset(cb); free(cb->buf); free(cb);
+}
 static void cb_free(VkCommandBuffer cb) {
     VkCommandPool p = cb->pool;
     if (cb->prev) cb->prev->next = cb->next; else p->cbs = cb->next;
     if (cb->next) cb->next->prev = cb->prev;
-    free(cb->buf); free(cb);
+    cb_dispose(cb);
 }
-VK(vkDestroyCommandPool, void, VkDevice d, VkCommandPool p, const VkAllocationCallbacks *a) { (void)d; (void)a; if (p) { while (p->cbs) cb_free(p->cbs); free(p); } }
-VK(vkResetCommandPool, VkResult, VkDevice d, VkCommandPool p, VkCommandPoolResetFlags f) { (void)d; (void)f; for (VkCommandBuffer c = p->cbs; c; c = c->next) c->n = 0; return VK_SUCCESS; }
+VK(vkDestroyCommandPool, void, VkDevice d, VkCommandPool p, const VkAllocationCallbacks *a) {
+    (void)d; (void)a;
+    if (!p) return;
+    for (VkCommandBuffer cb = p->cbs, next; cb; cb = next) {
+        next = cb->next;
+        cb_dispose(cb);
+    }
+    free(p);
+}
+VK(vkResetCommandPool, VkResult, VkDevice d, VkCommandPool p, VkCommandPoolResetFlags f) { (void)d; (void)f; for (VkCommandBuffer c = p->cbs; c; c = c->next) cb_reset(c); return VK_SUCCESS; }
 VK(vkAllocateCommandBuffers, VkResult, VkDevice d, const VkCommandBufferAllocateInfo *ai, VkCommandBuffer *out) {
     (void)d;
     (void)ai->level;   // secondary command buffers are recorded alike and replayed where vkCmdExecuteCommands names them
@@ -1579,9 +1715,9 @@ VK(vkAllocateCommandBuffers, VkResult, VkDevice d, const VkCommandBufferAllocate
     return VK_SUCCESS;
 }
 VK(vkFreeCommandBuffers, void, VkDevice d, VkCommandPool p, uint32_t n, const VkCommandBuffer *cbs) { (void)d; (void)p; for (uint32_t i = 0; i < n; i++) if (cbs[i]) cb_free(cbs[i]); }
-VK(vkBeginCommandBuffer, VkResult, VkCommandBuffer cb, const VkCommandBufferBeginInfo *bi) { (void)bi; cb->n = 0; return VK_SUCCESS; }
+VK(vkBeginCommandBuffer, VkResult, VkCommandBuffer cb, const VkCommandBufferBeginInfo *bi) { (void)bi; cb_reset(cb); return VK_SUCCESS; }
 VK(vkEndCommandBuffer, VkResult, VkCommandBuffer cb) { (void)cb; return VK_SUCCESS; }
-VK(vkResetCommandBuffer, VkResult, VkCommandBuffer cb, VkCommandBufferResetFlags f) { (void)f; cb->n = 0; return VK_SUCCESS; }
+VK(vkResetCommandBuffer, VkResult, VkCommandBuffer cb, VkCommandBufferResetFlags f) { (void)f; cb_reset(cb); return VK_SUCCESS; }
 VK(vkCmdBeginRenderPass, void, VkCommandBuffer cb, const VkRenderPassBeginInfo *bi, VkSubpassContents sc) {
     (void)sc; uint32_t nc = umin(bi->clearValueCount, 16);
     c_brp *c = rec(cb, C_BRP, sizeof *c + nc * sizeof(VkClearValue));
@@ -1598,10 +1734,54 @@ VK(vkCmdBindPipeline, void, VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeli
     int k = bind_point(bp); if (k < 0) return;
     c_pipe *c = rec(cb, C_PIPE, sizeof *c); c->p = p; c->compute = k;
 }
-VK(vkCmdBindDescriptorSets, void, VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout l, uint32_t first, uint32_t n, const VkDescriptorSet *s, uint32_t ndyn, const uint32_t *dyn) {
-    (void)l; int k = bind_point(bp); if (k < 0) return;
+static void record_sets(VkCommandBuffer cb, int k, VkPipelineLayout l, uint32_t first, uint32_t n, const VkDescriptorSet *s, uint32_t ndyn, const uint32_t *dyn) {
+    if (!n || first >= 8) return;
+    n = umin(n, 8 - first);
     c_sets *c = rec(cb, C_SETS, sizeof *c + ndyn * sizeof(uint32_t));
-    c->first = first; c->n = umin(n, 8); c->ndyn = ndyn; c->compute = k; memcpy(c->s, s, c->n * sizeof *s); if (ndyn) memcpy(c->dyn, dyn, ndyn * sizeof *dyn);
+    c->first = first; c->n = n; c->ndyn = ndyn; c->compute = k;
+    memcpy(c->s, s, n * sizeof *s); if (ndyn) memcpy(c->dyn, dyn, ndyn * sizeof *dyn);
+    if (l) memcpy(c->compat, l->compat, sizeof c->compat); else memset(c->compat, 0, sizeof c->compat);
+    recorded_set *sets = cb->sets[k];
+    for (uint32_t i = 0; i < first; i++)
+        if (sets[i].compat != c->compat[i]) sets[i] = (recorded_set){.compat = c->compat[i]};
+    for (uint32_t i = first; i < first + n; i++) {
+        if (sets[i].compat && sets[i].compat != c->compat[i])
+            for (uint32_t j = i + 1; j < 8; j++) sets[j] = (recorded_set){.compat = c->compat[j]};
+        VkDescriptorSet ds = s[i - first];
+        sets[i] = (recorded_set){c->compat[i], ds && !ds->pool ? ds : NULL};
+    }
+}
+VK(vkCmdBindDescriptorSets, void, VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout l, uint32_t first, uint32_t n, const VkDescriptorSet *s, uint32_t ndyn, const uint32_t *dyn) {
+    int k = bind_point(bp);
+    if (k >= 0) record_sets(cb, k, l, first, n, s, ndyn, dyn);
+}
+// Every push records a snapshot. Later writes, and reuse of the guest's VkWriteDescriptorSet storage,
+// cannot change what an earlier draw saw. The command buffer owns the snapshots until reset or free.
+static VkDescriptorSet record_push_set(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout l, uint32_t i) {
+    int k = bind_point(bp);
+    if (k < 0 || !l || i >= l->nset) return NULL;
+    VkDescriptorSetLayout layout = l->set[i];
+    if (!layout || !(layout->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR)) {
+        RED1("push descriptor: set %u has no push descriptor layout", i); return NULL;
+    }
+    push_set *push = zalloc(sizeof *push);
+    VkDescriptorSet ds = &push->set;
+    atomic_fetch_add(&layout->refs, 1);
+    ds->L = layout; ds->d = zalloc(umax(1, layout->total) * sizeof *ds->d); ds->gen = ++g_set_gen;
+    const recorded_set *prev = &cb->sets[k][i];
+    if (prev->pushed && prev->compat == l->compat[i])
+        for (uint32_t j = 0; j < layout->total; j++) ds->d[j] = prev->pushed->d[j];
+    push->next = cb->pushes; cb->pushes = push;
+    record_sets(cb, k, l, i, 1, &ds, 0, NULL);
+    return ds;
+}
+VK(vkCmdPushDescriptorSetKHR, void, VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout l, uint32_t i, uint32_t n, const VkWriteDescriptorSet *writes) {
+    VkDescriptorSet ds = record_push_set(cb, bp, l, i);
+    if (ds) for (uint32_t j = 0; j < n; j++) write_descriptors(ds, &writes[j]);
+}
+VK(vkCmdPushDescriptorSetWithTemplateKHR, void, VkCommandBuffer cb, VkDescriptorUpdateTemplate t, VkPipelineLayout l, uint32_t i, const void *data) {
+    VkDescriptorSet ds = record_push_set(cb, t->bp, l, i);
+    if (ds) write_template(ds, t, data);
 }
 static void rec_vb(VkCommandBuffer cb, uint32_t first, uint32_t n, const VkBuffer *b, const VkDeviceSize *o, const VkDeviceSize *strides) {
     if (!n || first >= 14) return;
@@ -1730,7 +1910,10 @@ VK(vkCmdWaitEvents, void, VkCommandBuffer cb, uint32_t n, const VkEvent *e, VkPi
    uint32_t nb, const VkBufferMemoryBarrier *b, uint32_t ni, const VkImageMemoryBarrier *i) {
     (void)cb; (void)n; (void)e; (void)s; (void)d; (void)nm; (void)m; (void)nb; (void)b; (void)ni; (void)i;
 }
-VK(vkCmdExecuteCommands, void, VkCommandBuffer cb, uint32_t n, const VkCommandBuffer *cbs) { c_exec *c = rec(cb, C_EXEC, sizeof *c + n * sizeof *cbs); c->n = n; memcpy(c->cb, cbs, n * sizeof *cbs); }
+VK(vkCmdExecuteCommands, void, VkCommandBuffer cb, uint32_t n, const VkCommandBuffer *cbs) {
+    c_exec *c = rec(cb, C_EXEC, sizeof *c + n * sizeof *cbs); c->n = n; memcpy(c->cb, cbs, n * sizeof *cbs);
+    memset(cb->sets, 0, sizeof cb->sets);   // a secondary has independent descriptor state
+}
 // Query results copied into a buffer are written when the submit completes (the pools' results are the CPU's): the CPU sees them after the submit's fence, a later GPU command
 // of the same submit does not
 VK(vkCmdCopyQueryPoolResults, void, VkCommandBuffer cb, VkQueryPool q, uint32_t first, uint32_t n, VkBuffer dst, VkDeviceSize off, VkDeviceSize stride, VkQueryResultFlags fl) {
@@ -1767,10 +1950,10 @@ VK(vkCmdClearDepthStencilImage, void, VkCommandBuffer cb, VkImage im, VkImageLay
 VK(vkCmdCopyImageToBuffer, void, VkCommandBuffer cb, VkImage src, VkImageLayout lay, VkBuffer dst, uint32_t n, const VkBufferImageCopy *r) {
     (void)lay; c_copyi2b *c = rec(cb, C_COPYI2B, sizeof *c + n * sizeof *r); c->src = src; c->dst = dst; c->n = n; memcpy(c->r, r, n * sizeof *r);
 }
-VK(vkCmdResetQueryPool, void, VkCommandBuffer cb, VkQueryPool q, uint32_t first, uint32_t n) { *(c_query *)rec(cb, C_QRESET, sizeof(c_query)) = (c_query){q, first, n}; }
-VK(vkCmdWriteTimestamp, void, VkCommandBuffer cb, VkPipelineStageFlagBits st, VkQueryPool q, uint32_t i) { (void)st; *(c_query *)rec(cb, C_QTS, sizeof(c_query)) = (c_query){q, i, 1}; }
-VK(vkCmdBeginQuery, void, VkCommandBuffer cb, VkQueryPool q, uint32_t i, VkQueryControlFlags f) { (void)f; *(c_query *)rec(cb, C_QBEGIN, sizeof(c_query)) = (c_query){q, i, 1}; }
-VK(vkCmdEndQuery, void, VkCommandBuffer cb, VkQueryPool q, uint32_t i) { *(c_query *)rec(cb, C_QEND, sizeof(c_query)) = (c_query){q, i, 1}; }
+VK(vkCmdResetQueryPool, void, VkCommandBuffer cb, VkQueryPool q, uint32_t first, uint32_t n) { *(c_query *)rec(cb, C_QRESET, sizeof(c_query)) = (c_query){q, first, n, 0}; }
+VK(vkCmdWriteTimestamp, void, VkCommandBuffer cb, VkPipelineStageFlagBits st, VkQueryPool q, uint32_t i) { *(c_query *)rec(cb, C_QTS, sizeof(c_query)) = (c_query){q, i, 1, st}; }
+VK(vkCmdBeginQuery, void, VkCommandBuffer cb, VkQueryPool q, uint32_t i, VkQueryControlFlags f) { (void)f; *(c_query *)rec(cb, C_QBEGIN, sizeof(c_query)) = (c_query){q, i, 1, 0}; }
+VK(vkCmdEndQuery, void, VkCommandBuffer cb, VkQueryPool q, uint32_t i) { *(c_query *)rec(cb, C_QEND, sizeof(c_query)) = (c_query){q, i, 1, 0}; }
 // Barriers order nothing here: one serial queue, and Metal tracks hazards between the passes and blits it encodes
 VK(vkCmdPipelineBarrier, void, VkCommandBuffer cb, VkPipelineStageFlags s, VkPipelineStageFlags d, VkDependencyFlags f, uint32_t nm, const VkMemoryBarrier *m,
    uint32_t nb, const VkBufferMemoryBarrier *b, uint32_t ni, const VkImageMemoryBarrier *i) {
@@ -1783,11 +1966,17 @@ VK(vkCmdPipelineBarrier2, void, VkCommandBuffer cb, const VkDependencyInfo *i) {
 }
 
 // ---------- Command buffers: replay at submit ----------
-// Each render encoder counting an occlusion query gets a slot in the submit's visibility buffer.
+// Each render encoder counting an occlusion query gets a slot in the submit's visibility buffer,
+// and each timestamp marker gets a slot in the submit's MTLCounterSampleBuffer.
 // Apply the writes in replay order on Metal completion, including starts and timestamps.
-enum { QUERY_START = -1, QUERY_TIMESTAMP = -2 };
-typedef struct { VkQueryPool q; uint32_t idx; int64_t slot; } query_write;
-typedef struct { uint64_t v; id<MTLBuffer> vis; uint32_t nvis, cap, nwrites, write_cap; query_write *writes; } subq_t;
+enum { QW_OCC = 0, QW_START = 1, QW_TS = 2, QW_TS_FALLBACK = 3 };
+typedef struct { VkQueryPool q; uint32_t idx; uint32_t slot; uint8_t kind; } query_write;
+typedef struct {
+    uint64_t v;
+    id<MTLBuffer> vis; uint32_t nvis, cap;
+    id<MTLCounterSampleBuffer> ts_buf; uint32_t nts, ts_cap, ts_seg_start;
+    uint32_t nwrites, write_cap; query_write *writes;
+} subq_t;
 typedef struct { uint64_t offset; uint32_t count, isz, restart, inst; int32_t base; uint32_t first_inst; } fan_p;   // vk_fan.metal's Fan
 typedef struct { const void *cmd; uint64_t at; VkBuffer ib; fan_p p; } fan_job;   // an indexed fan converted ahead (fan_prepare): its arguments at s->fan_out + at, its indices 32 bytes on
 typedef struct {
@@ -1796,7 +1985,7 @@ typedef struct {
     id<MTLBuffer> fan_out; fan_job *fj; uint32_t nfj, fjcap, fji; const void *fan_from, *fan_to;   // the indexed fans of the current stretch of the pass, and the commands its scan covered
     VkPipeline pipe, applied, cpipe; uint32_t rt_w, rt_h, rt_layers;   // cpipe: the compute pipeline bound
     id<MTLDepthStencilState> cur_dss;
-    struct { VkDescriptorSet s; uint32_t dyn[16]; } set[8], cset[8];   // graphics and compute bind points have separate sets
+    struct { VkDescriptorSet s; uint64_t compat; uint32_t dyn[16]; } set[8], cset[8];   // graphics and compute bind points have separate sets
     VkBuffer vb[14]; VkDeviceSize vbo[14]; VkDeviceSize vbs[14]; uint32_t vb_smask;
     VkBuffer ib; VkDeviceSize ibo; MTLIndexType it; uint32_t isz;
     VkViewport vp[MAX_VIEWPORTS]; VkRect2D sc[MAX_VIEWPORTS]; uint32_t have_vp, have_sc, vp_n, sc_n; int vp_dirty, sc_dirty;
@@ -1886,19 +2075,19 @@ static id<MTLBlitCommandEncoder> blit(rs_t *s, uint32_t op) {
 }
 // The occlusion query running counts the render encoder there is, each from a slot of its own in the submit's visibility buffer. It may have begun outside a render pass (Vulkan lets a query span
 // from before a pass to after it: Super Mario 3D All-Stars' Sunshine, Hagi's GX) and a pass's encoder may be split for a copy: every encoder started while it runs gets a slot
-static void query_record(subq_t *s, VkQueryPool pool, uint32_t idx, int64_t slot) {
+static void query_record(subq_t *s, VkQueryPool pool, uint32_t idx, uint32_t slot, uint8_t kind) {
     if (s->nwrites == s->write_cap) {
         uint32_t cap = s->write_cap ? 2 * s->write_cap : 16;
         query_write *next = realloc(s->writes, cap * sizeof *next);
         if (!next) die("[vk] out of memory for query writes");
         s->writes = next; s->write_cap = cap;
     }
-    s->writes[s->nwrites++] = (query_write){pool, idx, slot};
+    s->writes[s->nwrites++] = (query_write){pool, idx, slot, kind};
 }
 static void occ_start(rs_t *s) {
     subq_t *q = s->sq; if (!s->aq || !s->re) return;
     if (q->nvis == q->cap) { RED1("occlusion query: more encoders than the visibility buffer has slots"); return; }
-    query_record(q, s->aq, s->aq_first, q->nvis);
+    query_record(q, s->aq, s->aq_first, q->nvis, QW_OCC);
     [s->re setVisibilityResultMode:MTLVisibilityResultModeCounting offset:q->nvis * 8]; q->nvis++;
 }
 static void load_rp(rs_t *s) {
@@ -2013,13 +2202,20 @@ static void put_tex(rs_t *s, int st, id<MTLTexture> t, NSUInteger i) {
 static void put_smp(rs_t *s, int st, id<MTLSamplerState> m, NSUInteger i) {
     if (st == ST_COMP) [s->ce setSamplerState:m atIndex:i]; else if (st == ST_FRAG) [s->re setFragmentSamplerState:m atIndex:i]; else [s->re setVertexSamplerState:m atIndex:i];
 }
+typedef __typeof__(((rs_t *)0)->set[0]) replay_set;
+static VkDescriptorSet shader_set(const replay_set *sets, VkPipeline p, uint32_t i) {
+    if (i >= 8) return NULL;
+    VkDescriptorSet ds = sets[i].s;
+    if (ds && !ds->pool && (!p || sets[i].compat != p->compat[i])) return NULL;
+    return ds;
+}
 static void bind_res(rs_t *s, VkPipeline p, const shinfo *si, int st) {
     if (!si) return;
     __typeof__(s->set[0]) *sets = st == ST_COMP ? s->cset : s->set;
     for (int i = 0; i < si->nres; i++) {
         const shres *r = &si->res[i];
         if (!strchr("ubtcs", r->kind) || !r->kind) continue;   // p: bind_push; argument buffers (upper case, o, q): bind_args
-        VkDescriptorSet ds = r->set < 8 ? sets[r->set].s : NULL;
+        VkDescriptorSet ds = shader_set(sets, p, r->set);
         if (!ds) { RED1("shader %s: set %u is not bound", si->key, r->set); continue; }
         const VkDescriptorSetLayout L = ds->L; int bi = r->binding < 128 ? L->idx[r->binding] : -1;
         if (bi < 0 || !L->b[bi].count) {
@@ -2102,7 +2298,7 @@ static int bind_args(rs_t *s, VkPipeline p, const shinfo *si, int st) {   // a s
     if (!si || !p->nab[st]) return 1;
     __typeof__(s->set[0]) *sets = st == ST_COMP ? s->cset : s->set;
     for (int k = 0; k < p->nab[st]; k++) {
-        abuf_t *a = &p->ab[st][k]; VkDescriptorSet ds = a->set < 8 ? sets[a->set].s : NULL;
+        abuf_t *a = &p->ab[st][k]; VkDescriptorSet ds = shader_set(sets, p, a->set);
         if (!ds) { RED1("shader %s: set %u (an argument buffer) is not bound", si->key, a->set); return 0; }
         // Use the same generation for the cache lookup and re-encoding. A new generation invalidates the cached
         // argument buffer when descriptors change or an allocation reuses a set address.
@@ -2304,7 +2500,7 @@ static void fan_arrays(rs_t *s, const c_draw *x) {
 static int fan_scan_passes(uint32_t op) {   // commands that never end a render encoder; any other ends the scan
     switch (op) {
         case C_PIPE: case C_SETS: case C_VB: case C_IB: case C_VP: case C_SC: case C_VPC: case C_SCC: case C_DRAWI: case C_DRAW: case C_PUSH:
-        case C_QRESET: case C_QTS: case C_QBEGIN: case C_QEND: case C_STENCIL: case C_DYN: case C_EDS: return 1;
+        case C_QRESET: case C_QBEGIN: case C_QEND: case C_STENCIL: case C_DYN: case C_EDS: return 1;
     }
     return 0;
 }
@@ -2476,13 +2672,15 @@ static const char transfer_msl[] =
     "uint2 pixel_coord(float2 uv, uint2 size) { return min(uint2(max(uv,0.0)*float2(size)),size-1); }\n"
     "fragment uint4 blit_uint(V v [[stage_in]], texture2d<uint> t [[texture(0)]]) { return t.read(pixel_coord(v.uv,uint2(t.get_width(),t.get_height()))); }\n"
     "fragment int4 blit_int(V v [[stage_in]], texture2d<int> t [[texture(0)]]) { return t.read(pixel_coord(v.uv,uint2(t.get_width(),t.get_height()))); }\n"
+    "struct D { float z [[depth(any)]]; };\n"
+    "fragment D blit_depth(V v [[stage_in]], depth2d<float> t [[texture(0)]]) { return {t.read(pixel_coord(v.uv,uint2(t.get_width(),t.get_height())))}; }\n"
     "fragment uint4 resolve_uint(V v [[stage_in]], texture2d_ms<uint> t [[texture(0)]]) { return t.read(pixel_coord(v.uv,uint2(t.get_width(),t.get_height())),0u); }\n"
     "fragment int4 resolve_int(V v [[stage_in]], texture2d_ms<int> t [[texture(0)]]) { return t.read(pixel_coord(v.uv,uint2(t.get_width(),t.get_height())),0u); }\n";
-enum { BLIT_FLOAT, BLIT_UINT, BLIT_INT, RESOLVE_UINT, RESOLVE_INT };
+enum { BLIT_FLOAT, BLIT_UINT, BLIT_INT, RESOLVE_UINT, RESOLVE_INT, BLIT_DEPTH };
 static id<MTLRenderPipelineState> transfer_pso(MTLPixelFormat format, int variant) {
     static id<MTLLibrary> lib;
     static NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *psos;
-    static NSString *const fn[] = {@"blit_float", @"blit_uint", @"blit_int", @"resolve_uint", @"resolve_int"};
+    static NSString *const fn[] = {@"blit_float", @"blit_uint", @"blit_int", @"resolve_uint", @"resolve_int", @"blit_depth"};
     NSNumber *key = @((NSUInteger)format * 8 + variant);
     id<MTLRenderPipelineState> p = psos[key];   // replay is serial under g_qmu
     if (p) return p;
@@ -2492,7 +2690,8 @@ static id<MTLRenderPipelineState> transfer_pso(MTLPixelFormat format, int varian
         MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
         d.vertexFunction = [lib newFunctionWithName:@"blit_vs"];
         d.fragmentFunction = [lib newFunctionWithName:fn[variant]];
-        d.colorAttachments[0].pixelFormat = format;
+        if (variant == BLIT_DEPTH) d.depthAttachmentPixelFormat = format;
+        else d.colorAttachments[0].pixelFormat = format;
         p = [g_dev newRenderPipelineStateWithDescriptor:d error:&err];
     }
     if (!p) { LOG("[vk] [RED] image transfer pipeline for format %lu: %s", (unsigned long)format, err.localizedDescription.UTF8String); return nil; }
@@ -2512,12 +2711,21 @@ static void draw_transfer(rs_t *s, id<MTLTexture> src, id<MTLTexture> dst, uint3
     split_for_transfer(s);
     float uv[4] = {(float)a.x / src.width, (float)a.y / src.height, (float)b.x / src.width, (float)b.y / src.height};
     MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
-    MTLRenderPassColorAttachmentDescriptor *color = d.colorAttachments[0];
-    color.texture = dst; color.level = mip; color.slice = layer;
-    color.loadAction = MTLLoadActionLoad; color.storeAction = MTLStoreActionStore;
+    MTLRenderPassAttachmentDescriptor *attachment = d.colorAttachments[0];
+    if (variant == BLIT_DEPTH) attachment = d.depthAttachment;
+    attachment.texture = dst; attachment.level = mip; attachment.slice = layer;
+    attachment.loadAction = MTLLoadActionLoad; attachment.storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> e = [s->cb renderCommandEncoderWithDescriptor:d];
     [e setRenderPipelineState:pso]; [e setViewport:vp]; [e setVertexBytes:uv length:sizeof uv atIndex:0]; [e setFragmentTexture:src atIndex:0];
-    if (variant == BLIT_FLOAT) {
+    if (variant == BLIT_DEPTH) {
+        static id<MTLDepthStencilState> write_depth;
+        if (!write_depth) {
+            MTLDepthStencilDescriptor *ds = [MTLDepthStencilDescriptor new];
+            ds.depthCompareFunction = MTLCompareFunctionAlways; ds.depthWriteEnabled = YES;
+            write_depth = [g_dev newDepthStencilStateWithDescriptor:ds];
+        }
+        [e setDepthStencilState:write_depth];
+    } else if (variant == BLIT_FLOAT) {
         static id<MTLSamplerState> samplers[2];
         int linear = filter == VK_FILTER_LINEAR;
         if (!samplers[linear]) {
@@ -2551,10 +2759,13 @@ static void blit_image(rs_t *s, const c_blit *x) {
         int copy = exact_aspect && a->fmt == b->fmt && a->type == b->type && dx > 0 && dy > 0 && dz > 0 &&
                    dx == a1.x - a0.x && dy == a1.y - a0.y && dz == a1.z - a0.z &&
                    (x->filter == VK_FILTER_NEAREST || (sk != K_INT && sk != K_DEPTH && sk != K_STENCIL));
-        if (!copy && (volume || !color || a0.z || b0.z || a1.z != 1 || b1.z != 1 ||
-            (sk != K_COLOR && sk != K_INT && sk != K_BLOCK) || (dk != K_COLOR && dk != K_INT) ||
-            (sk == K_INT) != (dk == K_INT) || (sk == K_INT && (sign != fmt_is_signed_int(b->f) || x->filter != VK_FILTER_NEAREST)))) {
-            RED1("unsupported vkCmdBlitImage format or region"); continue;
+        int depth = aspect == VK_IMAGE_ASPECT_DEPTH_BIT && fmt_has_depth(a->f) && a->fmt == b->fmt && x->filter == VK_FILTER_NEAREST;
+        int color_transfer = color && (sk == K_COLOR || sk == K_INT || sk == K_BLOCK) && (dk == K_COLOR || dk == K_INT) &&
+                             ((sk == K_INT) == (dk == K_INT)) && (sk != K_INT || (sign == fmt_is_signed_int(b->f) && x->filter == VK_FILTER_NEAREST));
+        if (!copy && (volume || a0.z || b0.z || a1.z != 1 || b1.z != 1 || (!depth && !color_transfer))) {
+            RED1("unsupported vkCmdBlitImage format or region: format %d type %d (%d,%d,%d)-(%d,%d,%d) to %d type %d (%d,%d,%d)-(%d,%d,%d), aspect %#x filter %d",
+                 a->fmt, a->type, a0.x, a0.y, a0.z, a1.x, a1.y, a1.z, b->fmt, b->type, b0.x, b0.y, b0.z, b1.x, b1.y, b1.z, aspect, x->filter);
+            continue;
         }
         for (uint32_t l = 0; l < src.layerCount; l++) {
             uint32_t sl = src.baseArrayLayer + l, dl = dst.baseArrayLayer + l;
@@ -2568,7 +2779,9 @@ static void blit_image(rs_t *s, const c_blit *x) {
             if (!view) { RED1("vkCmdBlitImage source view unavailable"); continue; }
             VkOffset3D start = {dx < 0 ? a1.x : a0.x, dy < 0 ? a1.y : a0.y}, end = {dx < 0 ? a0.x : a1.x, dy < 0 ? a0.y : a1.y};
             MTLViewport vp = {umin(b0.x,b1.x), umin(b0.y,b1.y), abs(dx), abs(dy), 0, 1};
-            draw_transfer(s, view, b->tex, dst.mipLevel, dl, start, end, vp, sk != K_INT ? BLIT_FLOAT : sign ? BLIT_INT : BLIT_UINT, x->filter);
+            int variant = sk == K_INT ? (sign ? BLIT_INT : BLIT_UINT) : BLIT_FLOAT;
+            if (depth) variant = BLIT_DEPTH;
+            draw_transfer(s, view, b->tex, dst.mipLevel, dl, start, end, vp, variant, x->filter);
         }
     }
 }
@@ -2903,6 +3116,60 @@ static void conv_i2b(rs_t *s, VkImage im, id<MTLBuffer> db, uint64_t dst_off, co
     }
     conv_copy_dispatch(s, pso, tb, db, &p);
 }
+// Aspect-aware buffer pitch and Metal blit option shared by C_COPYB2I and C_COPYI2B.
+// For combined depth/stencil formats, Vulkan packs a single aspect tightly (1-byte stencil or 4-byte float depth), matching Metal's per-aspect blit options.
+static void buf_img_layout(const fmt_t *f, const VkBufferImageCopy *r, NSUInteger *bpr_out, NSUInteger *bpi_out, MTLBlitOption *opt_out) {
+    uint32_t rl = r->bufferRowLength ? r->bufferRowLength : r->imageExtent.width;
+    uint32_t ih = r->bufferImageHeight ? r->bufferImageHeight : r->imageExtent.height;
+    MTLBlitOption opt = MTLBlitOptionNone;
+    NSUInteger tb = f->bytes;
+    if (f->kind == K_DS) {
+        int st = (r->imageSubresource.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+        opt = st ? MTLBlitOptionStencilFromDepthStencil : MTLBlitOptionDepthFromDepthStencil;
+        tb = st ? 1 : 4;
+    }
+    NSUInteger bpr = (NSUInteger)((rl + f->bw - 1) / f->bw) * tb;
+    *bpr_out = bpr;
+    *bpi_out = bpr * ((ih + f->bh - 1) / f->bh);
+    *opt_out = opt;
+}
+static void write_timestamp(rs_t *s, const c_query *x) {
+    if (x->first >= x->q->n) return;
+    subq_t *q = s->sq;
+    x->q->ticket[x->first] = q->v;
+    if (g_ts_ok && q->ts_buf && q->nts < q->ts_cap) {
+        split_for_transfer(s);
+        uint32_t slot = q->nts++;
+        // Classic Metal on Apple Silicon only samples at stage boundaries and may overlap independent encoders across pipes.
+        // Bracket a minimal scratch blit encoder with device-local MTLEvent barriers to capture an ordered GPU point per marker.
+        uint64_t ev0 = ++g_ts_ev_val;
+        [s->cb encodeSignalEvent:g_ts_ev value:ev0];
+        [s->cb encodeWaitForEvent:g_ts_ev value:ev0];
+        MTLBlitPassDescriptor *bpd = [MTLBlitPassDescriptor blitPassDescriptor];
+        MTLBlitPassSampleBufferAttachmentDescriptor *sa = bpd.sampleBufferAttachments[0];
+        sa.sampleBuffer = q->ts_buf;
+        if (x->stage == VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT) {
+            sa.startOfEncoderSampleIndex = slot;
+            sa.endOfEncoderSampleIndex = MTLCounterDontSample;
+        } else {
+            sa.startOfEncoderSampleIndex = MTLCounterDontSample;
+            sa.endOfEncoderSampleIndex = slot;
+        }
+        id<MTLBlitCommandEncoder> be = [s->cb blitCommandEncoderWithDescriptor:bpd];
+        [be fillBuffer:g_ts_scratch range:NSMakeRange(0, 4) value:0];
+        [be endEncoding];
+        uint64_t ev1 = ++g_ts_ev_val;
+        [s->cb encodeSignalEvent:g_ts_ev value:ev1];
+        [s->cb encodeWaitForEvent:g_ts_ev value:ev1];
+        query_record(q, x->q, x->first, slot, QW_TS);
+    } else {
+        query_record(q, x->q, x->first, 0, QW_TS_FALLBACK);
+    }
+}
+static void clear_replayed_pushes(replay_set *sets) {
+    for (uint32_t i = 0; i < 8; i++)
+        if (sets[i].s && !sets[i].s->pool) sets[i] = (replay_set){0};
+}
 static void replay_ops(rs_t *s, VkCommandBuffer cb) {
     const chdr *prev_cmd = s->cmd; const uint8_t *prev_end = s->cmd_end;
     s->cmd_end = cb->buf + cb->n;
@@ -2913,9 +3180,22 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
             case C_ERP: end_rp(s, 1); s->cut = 0; s->rpd = nil; break;
             case C_PIPE: { const c_pipe *x = c; if (x->compute) s->cpipe = x->p; else s->pipe = x->p; break; }
             case C_SETS: {
-                const c_sets *x = c; uint32_t k = 0; __typeof__(s->set[0]) *sets = x->compute ? s->cset : s->set;
+                const c_sets *x = c; uint32_t k = 0; replay_set *sets = x->compute ? s->cset : s->set;
+                int push = x->s[0] && !x->s[0]->pool;
+                for (uint32_t i = 0; i < x->first; i++) {
+                    VkDescriptorSet old = sets[i].s;
+                    if (sets[i].compat != x->compat[i] && (!old || push || !old->pool)) {
+                        sets[i].s = NULL; sets[i].compat = x->compat[i];
+                    }
+                }
                 for (uint32_t i = 0; i < x->n && x->first + i < 8; i++) {
-                    uint32_t si = x->first + i; VkDescriptorSet ds = x->s[i]; sets[si].s = ds;
+                    uint32_t si = x->first + i;
+                    if (sets[si].compat && sets[si].compat != x->compat[si])
+                        for (uint32_t j = si + 1; j < 8; j++) {
+                            VkDescriptorSet old = sets[j].s;
+                            if (!old || push || !old->pool) { sets[j].s = NULL; sets[j].compat = x->compat[j]; }
+                        }
+                    VkDescriptorSet ds = x->s[i]; sets[si].s = ds; sets[si].compat = x->compat[si];
                     for (uint32_t j = 0; ds && j < ds->L->ndyn; j++, k++) if (j < 16) sets[si].dyn[j] = k < x->ndyn ? x->dyn[k] : 0;
                 }
                 break;
@@ -2995,7 +3275,15 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
             case C_CLEARA: clear_attachments(s, c); break;
             case C_BARRIER: split_for_transfer(s); break;
             case C_EV: { const c_ev *x = c; atomic_store(&x->e->val, x->set ? s->sq->v : FENCE_NONE); break; }
-            case C_EXEC: { const c_exec *x = c; for (uint32_t i = 0; i < x->n; i++) if (x->cb[i]) replay_ops(s, x->cb[i]); break; }   // inside the primary's render pass, if it is in one
+            case C_EXEC: {   // inside the primary's render pass, if it is in one
+                const c_exec *x = c;
+                clear_replayed_pushes(s->set); clear_replayed_pushes(s->cset);
+                for (uint32_t i = 0; i < x->n; i++) if (x->cb[i]) {
+                    replay_ops(s, x->cb[i]);
+                    clear_replayed_pushes(s->set); clear_replayed_pushes(s->cset);
+                }
+                break;
+            }
             case C_QCOPY: copy_queries(s, c); break;
             case C_VB: {
                 const c_vb *x = c;
@@ -3070,12 +3358,11 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
                 id<MTLBuffer> sb = mem_buf(x->src->mem);
                 for (uint32_t i = 0; i < x->n; i++) {
                     const VkBufferImageCopy *r = &x->r[i];
-                    uint32_t rl = r->bufferRowLength ? r->bufferRowLength : r->imageExtent.width, ih = r->bufferImageHeight ? r->bufferImageHeight : r->imageExtent.height;
-                    NSUInteger bpr = (NSUInteger)((rl + f->bw - 1) / f->bw) * f->bytes, bpi = bpr * ((ih + f->bh - 1) / f->bh);
+                    NSUInteger bpr, bpi; MTLBlitOption opt;
+                    buf_img_layout(f, r, &bpr, &bpi, &opt);
                     if (f->conv) { conv_b2i(s, sb, x->src->off + r->bufferOffset, im, r, bpr, bpi); continue; }
                     id<MTLBlitCommandEncoder> be = blit(s, h->op);
                     int is3d = im->type == VK_IMAGE_TYPE_3D;
-                    MTLBlitOption opt = f->kind == K_DS ? (r->imageSubresource.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT ? MTLBlitOptionStencilFromDepthStencil : MTLBlitOptionDepthFromDepthStencil) : MTLBlitOptionNone;
                     for (uint32_t l = 0; l < (is3d ? 1 : r->imageSubresource.layerCount); l++)
                         [be copyFromBuffer:sb sourceOffset:x->src->off + r->bufferOffset + l * bpi sourceBytesPerRow:bpr sourceBytesPerImage:is3d || im->layers > 1 ? bpi : 0
                                 sourceSize:MTLSizeMake(r->imageExtent.width, r->imageExtent.height, is3d ? r->imageExtent.depth : 1) toTexture:im->tex
@@ -3124,13 +3411,8 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
                 id<MTLBuffer> db = mem_buf(x->dst->mem);
                 for (uint32_t i = 0; i < x->n; i++) {
                     const VkBufferImageCopy *r = &x->r[i]; int is3d = im->type == VK_IMAGE_TYPE_3D;
-                    uint32_t rl = r->bufferRowLength ? r->bufferRowLength : r->imageExtent.width, ih = r->bufferImageHeight ? r->bufferImageHeight : r->imageExtent.height;
-                    MTLBlitOption opt = MTLBlitOptionNone; NSUInteger tb = f->bytes;
-                    if (f->kind == K_DS) {   // one aspect: Metal writes 4-byte depth or 1-byte stencil, as Vulkan's buffer layout for that aspect
-                        int st = r->imageSubresource.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT;
-                        opt = st ? MTLBlitOptionStencilFromDepthStencil : MTLBlitOptionDepthFromDepthStencil; tb = st ? 1 : 4;
-                    }
-                    NSUInteger bpr = f->kind == K_BLOCK ? (NSUInteger)((rl + f->bw - 1) / f->bw) * f->bytes : rl * tb, bpi = bpr * ((ih + f->bh - 1) / f->bh);
+                    NSUInteger bpr, bpi; MTLBlitOption opt;
+                    buf_img_layout(f, r, &bpr, &bpi, &opt);
                     if (f->conv) { conv_i2b(s, im, db, x->dst->off + r->bufferOffset, r, bpr, bpi); continue; }
                     id<MTLBlitCommandEncoder> be = blit(s, h->op);
                     for (uint32_t l = 0; l < (is3d ? 1 : r->imageSubresource.layerCount); l++)
@@ -3143,21 +3425,14 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
                 break;
             }
             case C_QRESET: { const c_query *x = c; for (uint32_t i = 0; i < x->n && x->first + i < x->q->n; i++) x->q->ticket[x->first + i] = FENCE_NONE; break; }
-            case C_QTS: {
-                const c_query *x = c;
-                if (x->first < x->q->n) {
-                    x->q->ticket[x->first] = s->sq->v;
-                    query_record(s->sq, x->q, x->first, QUERY_TIMESTAMP);
-                }
-                break;
-            }
+            case C_QTS: write_timestamp(s, c); break;
             case C_QBEGIN: {
                 const c_query *x = c; subq_t *q = s->sq;
                 if (!s->re && s->cut) resume_rp(s);
                 if (x->q->type != VK_QUERY_TYPE_OCCLUSION) { RED1("query type %d not implemented", x->q->type); break; }
                 if (!q->vis || x->first >= x->q->n) { RED1("occlusion query past its pool"); break; }
                 s->aq = x->q; s->aq_first = x->first; x->q->ticket[x->first] = FENCE_NONE;
-                query_record(q, x->q, x->first, QUERY_START);
+                query_record(q, x->q, x->first, 0, QW_START);
                 occ_start(s);
                 break;
             }
@@ -3212,14 +3487,15 @@ static void replay(rs_t *s, VkCommandBuffer cb) {
     end_blit(s); end_comp(s);
     free(s->fj); s->fj = NULL; s->nfj = s->fjcap = 0; s->fan_out = nil;
 }
-// Per command buffer, before it is replayed: occlusion queries begun and the encoders a query may span (a pass, or what splits a pass's encoder), secondary buffers included
-static void count_ops(VkCommandBuffer c, uint32_t *cap, uint32_t *nsplit, int depth) {
+// Per command buffer, before it is replayed: occlusion queries begun, encoders a query may span (a pass, or what splits a pass's encoder), and timestamp markers, secondary buffers included
+static void count_ops(VkCommandBuffer c, uint32_t *cap, uint32_t *nsplit, uint32_t *nts, int depth) {
     for (size_t o = 0; o < c->n; o += ((const chdr *)(c->buf + o))->size) {
         const chdr *h = (const chdr *)(c->buf + o); uint32_t op = h->op;
         *cap += op == C_QBEGIN;
+        *nts += op == C_QTS;
         *nsplit += op == C_BRP || op == C_COPYB || op == C_COPYB2I || op == C_COPYI || op == C_COPYI2B || op == C_CLEARI || op == C_DISPATCH ||
-                   op == C_FILL || op == C_UPDATE || op == C_RESOLVE || op == C_BLIT || op == C_QCOPY || op == C_DRAWIND || op == C_EXEC || op == C_BARRIER || op == C_CLEARA;
-        if (op == C_EXEC && depth < 2) { const c_exec *x = (const void *)(h + 1); for (uint32_t i = 0; i < x->n; i++) if (x->cb[i]) count_ops(x->cb[i], cap, nsplit, depth + 1); }
+                   op == C_FILL || op == C_UPDATE || op == C_RESOLVE || op == C_BLIT || op == C_QCOPY || op == C_QTS || op == C_DRAWIND || op == C_EXEC || op == C_BARRIER || op == C_CLEARA;
+        if (op == C_EXEC && depth < 2) { const c_exec *x = (const void *)(h + 1); for (uint32_t i = 0; i < x->n; i++) if (x->cb[i]) count_ops(x->cb[i], cap, nsplit, nts, depth + 1); }
     }
 }
 
@@ -3233,19 +3509,28 @@ static void done_advance(uint64_t v) {
 }
 static uint64_t submit_segment(id<MTLCommandBuffer> cb, subq_t *q, VkFence fence, int last) {
     uint64_t v = ++g_ev_val;
+    uint32_t ts_from = q->ts_seg_start, ts_count = q->nts - ts_from;
+    q->ts_seg_start = q->nts;
     [cb encodeSignalEvent:g_ev value:v];
     if (fence) atomic_store(&fence->val, v);
     [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
         if (c.error) { static int k; if (k++ < 20) LOG("[vk] [RED] command buffer error (submission %llu): %s", (unsigned long long)v, c.error.localizedDescription.UTF8String); }
-        uint64_t at = now_ns();
+        uint64_t at = c.GPUEndTime > 0 ? (uint64_t)(c.GPUEndTime * 1e9) : now_ns();
         const uint64_t *visibility = q->vis.contents;
+        NSData *tsd = (q->ts_buf && ts_count) ? [q->ts_buf resolveCounterRange:NSMakeRange(ts_from, ts_count)] : nil;
+        const MTLCounterResultTimestamp *tsr = tsd.bytes;
+        size_t tsn = tsd.length / sizeof *tsr;
         for (uint32_t i = 0; i < q->nwrites; i++) {
             const query_write *w = &q->writes[i];
-            if (w->slot == QUERY_TIMESTAMP) w->q->val[w->idx] = at;
-            else if (w->slot == QUERY_START) w->q->val[w->idx] = 0;
+            if (w->kind == QW_TS) {
+                uint32_t k = w->slot - ts_from;
+                uint64_t raw = (tsr && k < tsn) ? tsr[k].timestamp : MTLCounterErrorValue;
+                w->q->val[w->idx] = (raw != MTLCounterErrorValue && raw != 0) ? raw : at;
+            } else if (w->kind == QW_TS_FALLBACK) w->q->val[w->idx] = at;
+            else if (w->kind == QW_START) w->q->val[w->idx] = 0;
             else w->q->val[w->idx] += visibility[w->slot];
         }
-        if (last) { q->vis = nil; free(q->writes); free(q); }
+        if (last) { q->vis = nil; q->ts_buf = nil; free(q->writes); free(q); }
         done_advance(v);   // publish completion only after the query writes
     }];
     [cb commit];
@@ -3266,12 +3551,22 @@ VKB(vkQueueSubmit, VkResult, VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFe
         conv_sync();
         pthread_mutex_lock(&g_qmu);
         id<MTLCommandBuffer> cb = [g_q commandBuffer];
-        subq_t *sq = zalloc(sizeof *sq); sq->v = g_ev_val + 1; uint32_t nsplit = 0;
-        for (uint32_t i = 0; i < n; i++)   // occlusion queries need a visibility buffer before the first render pass is encoded
-            for (uint32_t j = 0; j < si[i].commandBufferCount; j++) count_ops(si[i].pCommandBuffers[j], &sq->cap, &nsplit, 0);
+        subq_t *sq = zalloc(sizeof *sq); sq->v = g_ev_val + 1; uint32_t nsplit = 0, nts = 0;
+        for (uint32_t i = 0; i < n; i++)   // occlusion and timestamp queries need their buffers before the first encoder
+            for (uint32_t j = 0; j < si[i].commandBufferCount; j++) count_ops(si[i].pCommandBuffers[j], &sq->cap, &nsplit, &nts, 0);
         if (sq->cap) {
             sq->cap += nsplit;
             sq->vis = [g_dev newBufferWithLength:sq->cap * 8 options:MTLResourceStorageModeShared]; memset(sq->vis.contents, 0, sq->cap * 8);
+        }
+        if (nts && g_ts_ok) {
+            MTLCounterSampleBufferDescriptor *csd = [MTLCounterSampleBufferDescriptor new];
+            csd.counterSet = g_ts_set;
+            csd.storageMode = MTLStorageModeShared;
+            csd.sampleCount = nts;
+            NSError *cerr = nil;
+            sq->ts_buf = [g_dev newCounterSampleBufferWithDescriptor:csd error:&cerr];
+            if (sq->ts_buf) sq->ts_cap = nts;
+            else RED1("cannot create timestamp counter sample buffer (%u samples): %s", nts, cerr ? cerr.localizedDescription.UTF8String : "unknown");
         }
         for (uint32_t i = 0; i < n; i++)
             for (uint32_t j = 0; j < si[i].commandBufferCount; j++) {
@@ -3529,7 +3824,7 @@ VKB(vkQueuePresentKHR, VkResult, VkQueue q, const VkPresentInfoKHR *pi) {
         VkSwapchainKHR sc = pi->pSwapchains[i]; uint32_t k = pi->pImageIndices[i];
         int fit = crop[2] > 0 && crop[3] > 0 && k < sc->n && (uint32_t)(crop[0] + crop[2]) <= sc->img[k]->w && (uint32_t)(crop[1] + crop[3]) <= sc->img[k]->h;
         if (k < sc->n) {
-            uint64_t tk = mtl_present_ext(sc->img[k]->serial, 1.0 / mtl_fps_target(), (__bridge void *)g_ev, v, fit ? crop : NULL);
+            uint64_t tk = mtl_present_ext(sc->img[k]->serial, 1.0 / mtl_fps_target(), (__bridge void *)g_ev, v, fit ? crop : NULL, 0);   // top row first
             pthread_mutex_lock(&sc->mu);
             sc->ticket[k] = tk;
             sc->held[k] = 0;

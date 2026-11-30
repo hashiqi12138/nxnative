@@ -1,10 +1,11 @@
 # The rewriter's engine-wide function patches: fixes of middleware code (Unity, Unreal, ...) that hold for every game shipping that engine code, matched by function
 # (dm/tools/nso_match.py) in every game's module of the named kind, whatever the profile and with no build ID. dm/tools/patch_nso.py applies them as it does
-# sdk_patches.py's MATCH_CUTS: to a module whose build has no CUTS, with a plain line (no red) where nothing matches, as most games ship other engines. A game's own
+# sdk_patches.py's MATCH_CUTS (and engine-wide MATCH_STUBS): with a plain line (no red) where nothing matches, as most games ship other engines. A game's own
 # patches.py holds what only that game needs; sdk_patches.py holds Nintendo's SDK. Profiles can also import a shared rule to opt in.
 
 import struct
 
+import nso_asm
 from loader_census import adrp, got_values, ldr64
 from nso_match import MatchError
 
@@ -89,6 +90,85 @@ lets_go_frame_period_binding = [{
 }]
 
 
+# Both METAL GEAR SOLID: Peace Walker - Master Collection Version Program 1 profiles (Western 010099801C4FA001 and Japanese 0100C6F01C4F8001)
+# import this rule through their MATCH_STUBS.
+#
+# The renderer manager drives a dedicated RenderThread (core 2, priority 58) with two manual-clear nn::os events:
+#   +0x470 (kick): initialized 0; kick_render (main+0x8ba40 on 1.3.0) signals it; RenderThread (main+0x8bca0) waits and clears it.
+#   +0x480 (done): initialized 1; RenderThread signals it after EndFrame (main+0x8bd04); wait_render (main+0x8bbe4) waits and clears it.
+#
+# Two data races in kick_render / wait_render break on Apple Silicon:
+# 1. Premature kick before set_resolve: kick_render signals +0x470 at +0x1c..+0x20, then takes ~90 instructions before calling set_resolve
+#    (main+0x9dcc1c at +0x18c) to populate the non-double-buffered MSAA resolve target at [renderer + 0x1210..0x1224], which EndFrame (main+0x9dc694)
+#    clears to NULL after every frame. When RenderThread on another core reaches main+0x9d9f08 before set_resolve runs, it dereferences NULL
+#    in main+0xf28c (SIGSEGV at addr=0x20). Core preemption does not prevent this because producer (core 0) and RenderThread (core 2) run on different cores.
+# 2. Stale done event at boot: +0x480 starts signaled (1), and startup calls kick_render twice without an intervening wait_render (main+0x1f4ae8,
+#    then main+0x1f4858). The first wait_render (main+0x1f4864) consumes the stale signal immediately, shifting +0x480 one frame ahead of RenderThread
+#    so main+0x1f5e28 returns while RenderThread is still inside frame 4; main thread then enters BeginFrame/EndFrame (main+0x1f863c..+0x1f866c)
+#    concurrently with RenderThread, hitting NVN command-buffer re-entry ([RED] BeginRecording re-entered) and concurrent WindowAcquireTexture.
+#
+# Root-cause synchronization fix (three sites, all position-independent):
+# Maintain the invariant "+0x480 == 1 iff RenderThread is idle":
+# - wait_render (+0x60..+0x68): return after WaitEvent(+0x480) without clearing +0x480, so repeated waits stay idempotent and +0x480 reflects idle state.
+# - kick_render (+0x18): wait for +0x480 (RenderThread idle), clear +0x480 (RenderThread busy), store the do_render flag ([mgr + 0x454]),
+#   and skip the premature SignalEvent(+0x470) at +0x1c..+0x20.
+# - kick_render (+0x190, after set_resolve and the cbz bypass): signal +0x470 through callee-saved x23 (mgr + 0x180, so [x23, #0x2f0] == mgr + 0x470)
+#   so RenderThread only wakes after set_resolve has published [renderer + 0x1210..0x1224].
+def peace_walker_render_thread_sync_stub(ctx):
+    wait_fn = ctx.others.get('wait_render')
+    render_fn = ctx.others.get('render_thread')
+    sig_ev = ctx.others.get('nn_signal_event')
+    wait_ev = ctx.others.get('nn_wait_event')
+    clr_ev = ctx.others.get('nn_clear_event')
+    if None in (wait_fn, render_fn, sig_ev, wait_ev, clr_ev):
+        return
+    kick = ctx.base
+    ctx.site(kick + 0x18, '01501139')                       # strb w1, [x0, #0x454]
+    ctx.site(kick + 0x190, 'f44f43a9')                      # ldp x20, x19, [sp, #0x30]
+    ctx.site(wait_fn + 0x60, 'e00313aaf44f41a9fd7bc2a8')    # mov x0, x19; ldp x20, x19, [sp, #0x10]; ldp x29, x30, [sp], #0x20
+
+    begin = ctx.here()
+    ctx.emit(nso_asm.MOVX(20, 1))                                   # save do_render flag (x20 is callee-saved, dead until kick + 0x2c)
+    ctx.emit(nso_asm.LDRX(0, 19, 0x480 // 8))                       # ldr x0, [x19, #0x480] (done EventType*)
+    ctx.emit(nso_asm.BL(ctx.here(), wait_ev))                       # wait until RenderThread is idle (+0x480 == 1)
+    ctx.emit(nso_asm.LDRX(0, 19, 0x480 // 8))                       # ldr x0, [x19, #0x480]
+    ctx.emit(nso_asm.BL(ctx.here(), clr_ev))                        # mark RenderThread busy (+0x480 = 0)
+    ctx.emit(0x39115274)                                            # strb w20, [x19, #0x454] (original instruction while RenderThread is idle)
+    ctx.emit(nso_asm.B(ctx.here(), kick + 0x24))                    # skip original add x0, x0, #0x470; bl SignalEvent
+
+    end = ctx.here()
+    ctx.emit(nso_asm.LDRX(0, 23, 0x2f0 // 8))                       # ldr x0, [x23, #0x2f0] (x23 == mgr + 0x180 -> kick EventType* at +0x470)
+    ctx.emit(nso_asm.BL(ctx.here(), sig_ev))                        # wake RenderThread after set_resolve has published resolve target
+    ctx.emit(nso_asm.LDP(20, 19, 31, 0x30))                         # ldp x20, x19, [sp, #0x30] (original instruction)
+    ctx.emit(nso_asm.B(ctx.here(), kick + 0x194))
+
+    ctx.put(kick + 0x18, [nso_asm.B(kick + 0x18, begin)], 'kick_render: wait+clear done event (+0x480) before writing frame state, defer kick (+0x470)')
+    ctx.put(kick + 0x190, [nso_asm.B(kick + 0x190, end)], 'kick_render: signal RenderThread (+0x470) after set_resolve')
+    ctx.put(wait_fn + 0x60, [nso_asm.LDP(20, 19, 31, 0x10), nso_asm.LDP_POST(29, 30, 31, 0x20), 0xD65F03C0],
+            'wait_render: keep done event (+0x480) signaled while RenderThread is idle')
+
+
+peace_walker_render_thread_sync = {
+    'name': 'render-thread synchronization',
+    'size': 0x1a4,
+    'fingerprints': ['2784f9a010822523817f5275051321a25e2c39726a8eb29234607c718a4ad0bf'],
+    'stub': peace_walker_render_thread_sync_stub,
+    'others': {
+        'wait_render': {'size': 0x70, 'fingerprints': ['056a63c16f229c5deb43f2d94e33129a54436e7c7caed748206575279030bc08']},
+        'render_thread': {'size': 0xa4, 'fingerprints': ['25ba2e18e9ae036f75d547cd9c5abdbff1b808f9fd1f1b18ab733112274587a2']},
+        'nn_signal_event': {'size': 0x4, 'fingerprints': ['bfe9eaa0c2306b5d6587fd01d26d9973b0ea716c9d567f46c5a561bebe4b4556']},
+        'nn_wait_event': {'size': 0x4, 'fingerprints': ['31dfee1fbfc85e7c39007e4fe42e9f5421efbf4f37a1bf5afcac7902077e04fd']},
+        'nn_clear_event': {'size': 0x4, 'fingerprints': ['955a92d0347d4ef7fc50ddcf472976c4985cc68888fee32c659c0a11f15f8cde']},
+    },
+}
+
+peace_walker_render_thread_sync_binding = [{
+    'what': 'render-thread synchronization (defer kick past set_resolve, track idle state in done event)', 'now': 'game', 'goal': 'game', 'purpose': 'race',
+    'checked': '1.3.0 (v131072) main bca1a793…: complete kick_render/wait_render/RenderThread disassembly, DM_PROBE happens-before trace, 10/10 Western CPU-loaded Mac runs (2026-11-23), and 6/6 JP Mac runs plus campaign and A17 Pro validation (2026-11-24)',
+    'why': "two data races in the game's own render-thread handshake (premature SignalEvent before set_resolve and unwaited startup kick leaving the done event stale), not a host or SDK bug; function-matched (MATCH_STUBS) across updates",
+}]
+
+
 MATCH_CUTS = {'main': [
     # Unity 2018's ThreadedStreamBuffer, the ring buffer every Unity worker thread is fed through (UnityGfxDeviceWorker, BatchDeleteObjects, ...), wakes a sleeping side with a Dekker
     # handshake on two words. The reader that finds nothing to read sets its "reader sleeping" flag (+0x118) with a store-release and loads the write position (+0x80) again before
@@ -151,4 +231,84 @@ MATCH_CUTS = {'main': [
             (0x14, 'e9035fb2', '0900a3d2', 'REDengine 3 small-block VA range: mov x9,#0x200000000 (8 GiB) → #0x18000000 (384 MiB)'),
             (0x40, 'e8035db2', '0800b2d2', 'REDengine 3 TLSF heap VA range: mov x8,#0x800000000 (32 GiB) → #0x90000000 (2.25 GiB)')]},
     ]},
+]}
+
+
+# REDengine 3 (The Witcher 3: Wild Hunt) clears its 256-bin (1,024-byte) luminance histogram SSBO with a compute shader and immediately dispatches the atomic fill into
+# the same SSBO with no nvnCommandBufferBarrier between them (it only records barrier 0x21 = ORDER_PRIMITIVES | INVALIDATE_SHADER between fill and reduce). Under NVN's
+# barrier model, Metal 4's concurrent compute encoder can overlap clear and fill, dropping histogram counts until the reducer writes NaN and eye adaptation latches max
+# exposure permanently (GitHub issue #3048, docs/reference/rendering.md#compute-histogram-clear-races-its-atomic-fill).
+# - 4.04 (0100E67012924000 v262144): ClearBuffer (0xf58c9c, size 0xbc) is a standalone void helper whose sole caller is eye adaptation (0xfe1880), and Barrier0x21
+#   (0x864d80, size 0x28) is a 0-arg void tail-call wrapper for nvnCommandBufferBarrier(cmd, 0x21). Replacing ClearBuffer's final ret (+0xb8) with b Barrier0x21 emits the
+#   missing barrier right after the compute clear with zero trampoline overhead.
+# - 3.7 (0100E67012924000 v0 main+0x1c46e70; 0100BFE00E9CA000 3.7 main+0x1c50800): ClearBuffer and the barrier call are inlined into the 0xd42c-byte eye-adaptation
+#   function. The trampoline calls nvnCommandBufferBarrier(cmd, 0x21) before dispatching the fill at +0x6f4 using the same command-buffer lookup the game uses at +0x798..+0x7cc.
+def redengine_histogram_clear_barrier_404(ctx):
+    barrier = ctx.others.get('barrier')
+    if barrier is None:
+        return
+    ctx.site(ctx.base + 0xac, 'f44f43a9fe5742a9ff030191c0035fd6')
+    ctx.site(barrier + 0x0c, '2104805200010191')
+    ctx.site(barrier + 0x1c, '020140f9fe0741f840001fd6')
+    ret_off = ctx.base + 0xb8
+    ctx.put(ret_off, [nso_asm.B(ret_off, barrier)],
+            'REDengine 3 ClearBuffer: tail-call nvnCommandBufferBarrier(0x21) after compute clear')
+
+
+def redengine_histogram_clear_barrier_37(ctx):
+    base = ctx.base
+    fill_call = base + 0x6f4
+    ctx.site(base + 0x6dc, '00555af9080040f9083540f9e1031b2ae2030032e303003200013fd6')
+    ctx.site(base + 0x798, '09e386522900a0720a5e8452096969b8290500512821aa9b096c9e52c90ea072086969f800010191')
+    ctx.site(base + 0x7c8, '2104805200013fd6')
+    device_state = ctx.address(base + 0x708)
+    barrier = ctx.address(base + 0x7c0)
+    start = ctx.here()
+    emit = ctx.emit
+
+    emit(nso_asm.STP_PRE(0, 1, 31, -0x30))
+    emit(nso_asm.STP(2, 3, 31, 0x10))
+    emit(nso_asm.STP(8, 30, 31, 0x20))
+
+    # The same current-command-buffer lookup the game uses after the fill.
+    emit(nso_asm.ADRP(8, ctx.here(), device_state))
+    emit(nso_asm.LDRX(8, 8, (device_state & 0xFFF) // 8))
+    for word in (
+        0x5286E309,  # mov w9, #0x3718
+        0x72A00029,  # movk w9, #1, lsl #16
+        0x52845E0A,  # mov w10, #0x22f0
+        0xB8696909,  # ldr w9, [x8, x9]
+        0x51000529,  # sub w9, w9, #1
+        0x9BAA2128,  # umaddl x8, w9, w10, x8
+        0x529E6C09,  # mov w9, #0xf360
+        0x72A00EC9,  # movk w9, #0x76, lsl #16
+        0xF8696908,  # ldr x8, [x8, x9]
+    ):
+        emit(word)
+    emit(nso_asm.ADDI(0, 8, 0x40))
+    emit(nso_asm.ADRP(8, ctx.here(), barrier))
+    emit(nso_asm.LDRX(8, 8, (barrier & 0xFFF) // 8))
+    emit(0x52800421)  # mov w1, #0x21
+    emit(nso_asm.BLR(8))
+
+    emit(nso_asm.LDP(8, 30, 31, 0x20))
+    emit(nso_asm.LDP(2, 3, 31, 0x10))
+    emit(nso_asm.LDP_POST(0, 1, 31, 0x30))
+    emit(nso_asm.BR(8))  # Original fill call with its arguments and return address.
+    ctx.put(fill_call, [nso_asm.BL(fill_call, start)],
+            'REDengine 3 histogram: wait for luminance histogram clear before dispatching fill')
+
+
+MATCH_STUBS = {'main': [
+    {'name': 'REDengine 3 luminance histogram clear barrier',
+     'size': 0xbc,
+     'fingerprints': ['2180401065dc03ef72323e0503097ece2383ccd168dea21ab0a6c351805b5fa6'],
+     'stub': redengine_histogram_clear_barrier_404,
+     'others': {
+         'barrier': {'size': 0x28, 'fingerprints': ['5e351f6eddbbb4a8f79ce2033578d4321cbe59fe3e156f2132a456a27528fb7e']},
+     }},
+    {'name': 'REDengine 3 luminance histogram clear barrier',
+     'size': 0xd42c,
+     'fingerprints': ['fa6f9beb157e4152707c57e81bc38ae38085a05b465fc36b1e2dea1176a8155a'],
+     'stub': redengine_histogram_clear_barrier_37},
 ]}

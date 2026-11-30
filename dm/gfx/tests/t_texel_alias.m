@@ -500,9 +500,12 @@ int main(void) { @autoreleasepool {
     CHECK(g_enc == enc14, "14 ua_prepare_prog does not split open render pass for active RT in g_ua_bdirty");
     CHECK(g_ua_copies == c0, "14 ua_prepare_prog performs zero alias copies while target is active RT");
     rp_end();
-    // Subsequent compute dispatch (even while R.has_rt still holds act_rt) must sync the final blue pixels once.
+    // Subsequent compute dispatch before a cache-invalidating barrier defers; after a barrier it syncs the final blue pixels once.
     ua_prepare_shader(cs_bindless14, 5);
-    CHECK(g_ua_copies == c0 + 1, "14 subsequent compute dispatch syncs act_rt to bindless alias once");
+    CHECK(g_ua_copies == c0, "14 bindless compute dispatch without barrier defers GPU write sync");
+    g_fb_bar++;
+    ua_prepare_shader(cs_bindless14, 5);
+    CHECK(g_ua_copies == c0 + 1, "14 subsequent compute dispatch after barrier syncs act_rt to bindless alias once");
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "14 submission completes");
     {
         id<MTLBuffer> got14 = bytes_of(mact_al);
@@ -544,7 +547,10 @@ int main(void) { @autoreleasepool {
     CHECK(g_ua_copies == c0, "14b mid-pass recycled bindless alias performs zero copies while scene RT is active");
     rp_end();
     ua_prepare_shader(cs_bindless_f, 5);
-    CHECK(g_ua_copies == c0 + 1, "14b post-pass compute dispatch syncs active scene RT to recycled bindless alias once");
+    CHECK(g_ua_copies == c0, "14b post-pass compute dispatch without barrier defers recycled bindless alias sync");
+    g_fb_bar++;
+    ua_prepare_shader(cs_bindless_f, 5);
+    CHECK(g_ua_copies == c0 + 1, "14b post-pass compute dispatch after barrier syncs active scene RT to recycled bindless alias once");
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "14b second pass completes");
     R.has_rt = 0; R.rt.n = 0; R.rt.color[0] = NULL; R.clear_c[0] = 0;
 
@@ -587,6 +593,158 @@ int main(void) { @autoreleasepool {
     rp_end();
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "15 submission completes");
     R.has_rt = 0; R.rt.n = 0; R.rt.color[0] = NULL;
+
+    // 16. Partial-rect all-zero clear_tex uses zero_buf blit (0 render passes) and preserves pixels outside the rect.
+    static uint8_t s16[STOR];
+    tex_t z16 = tex2d(NVN_FORMAT_RGBA8, W, H, s16);
+    mtl_tex_init(&z16);
+    mtl_sub_begin();
+    id<MTLTexture> mz16 = base_of(&z16);
+    enc_b_copy_buffer_texture(blit(), p1, 0, ROW, SIZE, MTLSizeMake(W, H, 1), mz16, 0, 0, MTLOriginMake(0, 0, 0));
+    fam_mark_valid(mz16);
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "16 initial fill completes");
+    p_clear_tex ct16 = {.tex = &z16, .r = {2, 2, 0, 4, 4, 1}, .mask = 0xf, .c.f = {0, 0, 0, 0}};
+    uint64_t p0_16 = g_stat_pass;
+    mtl_sub_begin(); clear_tex(&ct16);
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "16 partial zero clear_tex completes");
+    CHECK(g_stat_pass == p0_16, "16 partial all-zero clear_tex opens zero render passes");
+    {
+        id<MTLBuffer> got16 = bytes_of(base_of(&z16));
+        const uint32_t *gpx = (const uint32_t *)got16.contents;
+        const uint32_t *epx = (const uint32_t *)p1.contents;
+        int ok16 = 1;
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+            int inside = x >= 2 && x < 6 && y >= 2 && y < 6;
+            ok16 &= gpx[y * W + x] == (inside ? 0u : epx[y * W + x]);
+        }
+        CHECK(ok16, "16 partial all-zero clear_tex zeros inside rect and preserves outside pixels");
+    }
+
+    // 17. Incompatible-format COMPRESSIBLE <-> COMPRESSIBLE pairs are transient render-graph aliases (0 copies),
+    //     while COMPRESSIBLE <-> non-COMPRESSIBLE still syncs.
+    {
+        static uint8_t s17[STOR];
+        tex_t c17a = tex2d(NVN_FORMAT_RGB10A2, W, H, s17); c17a.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
+        tex_t c17b = tex2d(NVN_FORMAT_R11G11B10F, W, H, s17); c17b.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
+        tex_t u17  = tex2d(NVN_FORMAT_R32UI, W, H, s17);
+        CHECK(!ua_compat_desc(&c17a.d, 4, &c17b.d, 4), "17 COMPRESSIBLE <-> COMPRESSIBLE different formats are not uncompressed aliases");
+        CHECK(ua_compat_desc(&c17a.d, 4, &u17.d, 4), "17 COMPRESSIBLE <-> non-COMPRESSIBLE still qualifies");
+        mtl_tex_init(&c17a); mtl_tex_init(&c17b); mtl_tex_init(&u17);
+        mtl_reg_tex(80, &c17a, NULL); mtl_reg_tex(81, &c17b, NULL); mtl_reg_tex(82, &u17, NULL);
+        uint64_t c0_17 = g_ua_copies;
+        store_img(pr_w, 80, &c17a, p1, 0);
+        sample_tex(cs_r, 81);
+        CHECK(g_ua_copies == c0_17, "17 reading COMPRESSIBLE alias of COMPRESSIBLE writer performs 0 copies");
+        sample_tex(cs_r, 82);
+        CHECK(g_ua_copies == c0_17 + 1, "17 reading non-COMPRESSIBLE alias of COMPRESSIBLE writer still syncs once");
+    }
+
+    // 18. A cache-invalidating barrier arriving while a render pass is still open (OP_BARRIER with g_pass_swrite=0)
+    //     or while a colour clear is waiting in R.clear_c / g_lc must not be hidden when rp_end() / lc_land()
+    //     flushes ua_note_write later: the writer keeps its pre-barrier g_fb_bar so ua_prepare_bindless syncs once.
+    {
+        static uint8_t s18a[STOR], s18b[STOR], s18c[STOR];
+        tex_t rt18a = tex2d(NVN_FORMAT_RGBA8, W, H, s18a), al18a = tex2d(NVN_FORMAT_R32UI, W, H, s18a);
+        tex_t rt18b = tex2d(NVN_FORMAT_RGBA8, W, H, s18b), al18b = tex2d(NVN_FORMAT_R32UI, W, H, s18b);
+        tex_t rt18c = tex2d(NVN_FORMAT_RGBA8, W, H, s18c), al18c = tex2d(NVN_FORMAT_R32UI, W, H, s18c);
+        mtl_tex_init(&rt18a); mtl_tex_init(&al18a);
+        mtl_tex_init(&rt18b); mtl_tex_init(&al18b);
+        mtl_tex_init(&rt18c); mtl_tex_init(&al18c);
+        mtl_reg_tex(83, &rt18a, NULL); mtl_reg_tex(84, &al18a, NULL);
+        mtl_reg_tex(85, &rt18b, NULL); mtl_reg_tex(86, &al18b, NULL);
+        mtl_reg_tex(87, &rt18c, NULL); mtl_reg_tex(88, &al18c, NULL);
+        id<MTLTexture> mal18a = base_of(&al18a), mal18b = base_of(&al18b), mal18c = base_of(&al18c);
+        os_unfair_lock_lock(&g_rmu);
+        g_seen_typed[seen_sec((int)MTLTextureType2D)][84 >> 5] |= 1u << (84 & 31);
+        g_seen_typed[seen_sec((int)MTLTextureType2D)][86 >> 5] |= 1u << (86 & 31);
+        g_seen_typed[seen_sec((int)MTLTextureType2D)][88 >> 5] |= 1u << (88 & 31);
+        os_unfair_lock_unlock(&g_rmu);
+
+        // 18a. Draw in open pass, then cache-invalidating barrier before rp_end() (as OP_BARRIER -> OP_DISPATCH / OP_SET_RT).
+        R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &rt18a;
+        R.clear_c[0] = 1; R.clear_c_bar[0] = g_fb_bar + 1; R.cc[0] = MTLClearColorMake(1.0, 0.0, 1.0, 1.0);
+        mtl_sub_begin();
+        CHECK(rp_begin() != nil, "18a render pass opens");
+        g_stat_draw++; g_ua_rp_bar = g_fb_bar;
+        g_fb_bar++;   // OP_BARRIER(INVALIDATE_TEXTURE) arrives while g_enc is still open
+        rp_end();     // triggered by subsequent OP_DISPATCH / OP_SET_RT
+        uint64_t c18 = g_ua_copies;
+        ua_prepare_shader(cs_bindless14, 5);
+        CHECK(g_ua_copies == c18 + 1, "18a bindless dispatch syncs pass written before in-pass OP_BARRIER");
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "18a first submission completes");
+        {
+            id<MTLBuffer> got = bytes_of(mal18a);
+            const uint32_t *px = (const uint32_t *)got.contents;
+            CHECK(px[0] == 0xffff00ffu && px[W * H - 1] == 0xffff00ffu, "18a bindless alias receives magenta pass pixels");
+        }
+        // Negative control: a draw AFTER the barrier updates g_ua_rp_bar, so a bindless dispatch without another barrier still defers.
+        R.clear_c[0] = 1; R.clear_c_bar[0] = g_fb_bar + 1; R.cc[0] = MTLClearColorMake(0.0, 1.0, 1.0, 1.0);
+        mtl_sub_begin();
+        CHECK(rp_begin() != nil, "18a second pass opens");
+        g_stat_draw++; g_ua_rp_bar = g_fb_bar;
+        g_fb_bar++;
+        g_stat_draw++; g_ua_rp_bar = g_fb_bar;   // draw after barrier
+        rp_end();
+        c18 = g_ua_copies;
+        ua_prepare_shader(cs_bindless14, 5);
+        CHECK(g_ua_copies == c18, "18a draw after barrier still defers bindless sync until a subsequent barrier");
+        g_fb_bar++;
+        ua_prepare_shader(cs_bindless14, 5);
+        CHECK(g_ua_copies == c18 + 1, "18a subsequent barrier syncs post-barrier draw once");
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "18a second submission completes");
+
+        // 18b. Lazy clear queued via lc_push(), then barrier before lc_land() -> bindless dispatch syncs immediately.
+        R.rt.color[0] = &rt18b;
+        R.clear_c[0] = 1; R.clear_c_bar[0] = g_fb_bar + 1; R.cc[0] = MTLClearColorMake(0.0, 1.0, 0.0, 1.0);
+        mtl_sub_begin();
+        lc_push();
+        g_fb_bar++;   // OP_BARRIER(INVALIDATE_TEXTURE) arrives while clear waits in g_lc
+        lc_land();
+        c18 = g_ua_copies;
+        ua_prepare_shader(cs_bindless14, 5);
+        CHECK(g_ua_copies == c18 + 1, "18b bindless dispatch syncs lazy clear that preceded barrier before lc_land");
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "18b submission completes");
+        {
+            id<MTLBuffer> got = bytes_of(mal18b);
+            const uint32_t *px = (const uint32_t *)got.contents;
+            CHECK(px[0] == 0xff00ff00u && px[W * H - 1] == 0xff00ff00u, "18b bindless alias receives green lazy-clear pixels");
+        }
+
+        // 18c. Pending R.clear_c followed by barrier before lc_push() preserves pre-barrier bar in g_lc and lc_land().
+        R.rt.color[0] = &rt18c;
+        R.clear_c[0] = 1; R.clear_c_bar[0] = g_fb_bar + 1; R.cc[0] = MTLClearColorMake(1.0, 0.0, 0.0, 1.0);
+        mtl_sub_begin();
+        g_fb_bar++;   // OP_BARRIER before OP_SET_RT triggers lc_push()
+        lc_push();
+        CHECK(g_nlc == 1 && g_lc[0].bar != g_fb_bar, "18c lc_push preserves pre-barrier clear bar for lc_sampled");
+        lc_land();
+        c18 = g_ua_copies;
+        ua_prepare_shader(cs_bindless14, 5);
+        CHECK(g_ua_copies == c18 + 1, "18c bindless dispatch syncs clear whose barrier arrived before lc_push");
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "18c submission completes");
+        {
+            id<MTLBuffer> got = bytes_of(mal18c);
+            const uint32_t *px = (const uint32_t *)got.contents;
+            CHECK(px[0] == 0xff0000ffu && px[W * H - 1] == 0xff0000ffu, "18c bindless alias receives red clear pixels");
+        }
+
+        // Also check non-lazy rp_flush() after OP_CLEAR_COLOR -> OP_BARRIER -> OP_DISPATCH.
+        R.rt.color[0] = &rt18c;
+        R.clear_c[0] = 1; R.clear_c_bar[0] = g_fb_bar + 1; R.cc[0] = MTLClearColorMake(0.0, 0.0, 1.0, 1.0);
+        mtl_sub_begin();
+        g_fb_bar++;
+        rp_flush();
+        c18 = g_ua_copies;
+        ua_prepare_shader(cs_bindless14, 5);
+        CHECK(g_ua_copies == c18 + 1, "18c bindless dispatch syncs non-lazy clear flushed by rp_flush after barrier");
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "18c rp_flush submission completes");
+        {
+            id<MTLBuffer> got = bytes_of(mal18c);
+            const uint32_t *px = (const uint32_t *)got.contents;
+            CHECK(px[0] == 0xffff0000u && px[W * H - 1] == 0xffff0000u, "18c bindless alias receives blue rp_flush clear pixels");
+        }
+        R.has_rt = 0; R.rt.n = 0; R.rt.color[0] = NULL; R.clear_c[0] = 0; R.clear_c_bar[0] = 0;
+    }
 
     printf("t_texel_alias: %d checks, %d failed (ua_copies=%llu, zero_fills=%llu)\n", checks, failed, (unsigned long long)g_ua_copies, (unsigned long long)g_ua_zero_fills);
     return failed != 0;

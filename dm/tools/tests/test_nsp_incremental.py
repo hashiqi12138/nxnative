@@ -504,6 +504,41 @@ class DeriveProfile(Base):
             g = nsp.region_check(REPO, self.ex, patched, self.tmp / 'work', {}, logs, game.Game(self.pdir))
         self.assertEqual(g.get('stdalloc_cap'), '0x40000000')
 
+    def test_region_check_reads_unreal_region_site_from_fixups(self):
+        with (self.src / 'game.tsv').open('a') as f: f.write('mem_alias\t0xC8000000\n')
+        self.derive(); patched = self.tmp / 'work/patched_v65536'; key = patched.with_name(patched.name + '.key')
+        patched.mkdir(parents=True); key.write_text('a' * 64 + '\n')
+        (patched / 'main.fixups.tsv').write_text('# PATCH_OFF\t0x1000\n# UE_REGION_RET\t0x14394\n# BUILD_ID\t' + 'a' * 32 + '\n')
+        logs = self.tmp / 'logs'; logs.mkdir()
+        row = ['# alias region 0x1000000000; offset\tsize\twho\tmapped\tfirst opened\tend\tvia\n'
+               '0x4000000\t0xf80000000\tmain+0x14394\t0xfe0f000\t0\t0x565c4000\t0\n']
+        def boot(*args): (logs / 'region_check.log').write_text('>>> nnMain\n'); (logs / 'regions.tsv').write_text(row[0]); return 0
+        def run():
+            said, ok = [], []
+            with mock.patch.object(nsp, 'build_mac_host'), mock.patch.object(nsp, 'boot_mac', side_effect=boot), \
+                 mock.patch.object(nsp, 'say', side_effect=said.append), mock.patch.object(nsp.PROG, 'end', side_effect=lambda *a, **kw: ok.append(kw.get('ok', True))):
+                nsp.region_check(REPO, self.ex, patched, self.tmp / 'work', {}, logs, game.Game(self.pdir))
+            return said, ok[-1]
+        said, ok = run()
+        self.assertTrue(ok, said)
+        self.assertFalse(any(m.startswith('[RED]') for m in said), said)
+        self.assertTrue(any("only by Unreal's engine region, which the host makes fit" in m for m in said), said)
+
+        # opened past the 2.81 GB the host gives it on the 3.12 GB alias region: stays red
+        row[0] = ('# alias region 0x1000000000; offset\tsize\twho\tmapped\tfirst opened\tend\tvia\n'
+                  '0x4000000\t0xf80000000\tmain+0x14394\t0xfe0f000\t0\t0xc0000000\t0\n')
+        said, ok = run()
+        self.assertFalse(ok, said)
+        self.assertTrue(any(m.startswith('[RED]') and 'more than the 2.81 GB the host gives it' in m for m in said), said)
+
+        # without UE_REGION_RET in main.fixups.tsv, the 62 GB request stays red
+        (patched / 'main.fixups.tsv').write_text('# PATCH_OFF\t0x1000\n# BUILD_ID\t' + 'a' * 32 + '\n')
+        row[0] = ('# alias region 0x1000000000; offset\tsize\twho\tmapped\tfirst opened\tend\tvia\n'
+                  '0x4000000\t0xf80000000\tmain+0x14394\t0xfe0f000\t0\t0x565c4000\t0\n')
+        said, ok = run()
+        self.assertFalse(ok, said)
+        self.assertTrue(any(m.startswith('[RED]') and 'takes 62.00 GB' in m for m in said), said)
+
     def test_provisional_run_invalidates_derivation(self):
         self.derive()
         key = nsp.derived_key(self.pdir)
@@ -1596,6 +1631,99 @@ class LayerShaders(Base):
             self.assertIn(key2, tsv); self.assertNotIn(key1, tsv)
             nsp.build_vk_shaders(sys.executable, REPO, [nsp.rfs.Path(img)], sh, env, logs, g, mac=True, provisional=False)
             self.assertEqual(len(calls), 2)   # unchanged run reuses
+
+    def test_vk_and_gl_fingerprints_exclude_profile_and_unrelated_tools_and_track_min_os(self):
+        # Verify exact resolved tool sets against the real repo first.
+        vk_rels = [str(p.relative_to(REPO)) for p in nsp.layer_tool_files(REPO, 'vk')]
+        gl_rels = [str(p.relative_to(REPO)) for p in nsp.layer_tool_files(REPO, 'gl')]
+        self.assertIn('dm/mac/min_os.mk', vk_rels)
+        self.assertIn('dm/mac/min_os.mk', gl_rels)
+        self.assertIn('dm/gfx/tools/mvgl.py', gl_rels)
+        self.assertNotIn('dm/gfx/tools/mvgl.py', vk_rels)
+        for rel in ('dm/gfx/tools/dmsh_build.py', 'dm/gfx/tools/dmsh_chain.lock', 'dm/games/game.py'):
+            self.assertNotIn(rel, vk_rels)
+            self.assertNotIn(rel, gl_rels)
+
+        # Build a miniature editable repo copy to test warm hits and invalidations end-to-end.
+        fake_repo = self.tmp / 'repo'
+        for rel in set(vk_rels) | set(gl_rels) | {'dm/gfx/tools/dmsh_build.py', 'dm/gfx/tools/dmsh_chain.lock', 'dm/games/game.py'}:
+            dst = fake_repo / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes((REPO / rel).read_bytes())
+
+        self.derive(); g = game.Game(self.pdir)
+        logs = self.tmp / 'logs'; logs.mkdir()
+        runs = []
+        env = {'WORK': str(self.tmp), 'PATH': ''}
+        roots = [self.ex / 'RomFS']
+        def translate(cmd, log, **kw):
+            api = Path(cmd[1]).stem.split('_')[0]
+            ios_out = Path(cmd[cmd.index('--ios') + 1]) if '--ios' in cmd else None
+            mac_out = Path(cmd[2 + len(roots)])
+            for target_root in [mac_out] + ([ios_out] if ios_out else []):
+                out = target_root / api
+                out.mkdir(parents=True, exist_ok=True)
+                (out / f'{api}_shaders.metallib').write_bytes(b'library')
+                (out / f'{api}_shaders.tsv').write_text('# table\n')
+            Path(log).write_text('macosx: 1\niphoneos: 1\n')
+            runs.append((api, '--fixed-function' in cmd, '--ios' in cmd))
+
+        with mock.patch.object(nsp, 'run', side_effect=translate), mock.patch.object(nsp, 'toolchain', return_value=()), \
+             mock.patch.object(nsp.shutil, 'which', return_value='/glslangValidator'), \
+             mock.patch.object(nsp.subprocess, 'run', return_value=mock.Mock(stdout='compiler', stderr='')):
+            for mac in (True, False):
+                sh_vk = self.tmp / f'sh-vk-{mac}'
+                sh_gl = self.tmp / f'sh-gl-{mac}'
+                go_vk = partial(nsp.build_vk_shaders, sys.executable, fake_repo, roots, sh_vk, env, logs, g, mac=mac, provisional=False)
+                go_gl = partial(nsp.build_gl_shaders, sys.executable, fake_repo, roots, sh_gl, env, logs, g, mac=mac, provisional=False)
+                runs.clear()
+                go_vk(); go_gl()
+                self.assertEqual(len(runs), 2)
+
+                # Editing profile files or unrelated NVN tools must keep both VK and GL warm.
+                (g.dir / 'README.md').write_text('# changed note\n')
+                (g.dir / 'usage.tsv').write_text('x\t1\n')
+                (g.dir / 'game.tsv').write_text((g.dir / 'game.tsv').read_text() + '# comment\n')
+                (fake_repo / 'dm/gfx/tools/dmsh_build.py').write_text('# unrelated edit\n')
+                (fake_repo / 'dm/gfx/tools/dmsh_chain.lock').write_text('changed\n')
+                (fake_repo / 'dm/games/game.py').write_text('# unrelated edit\n')
+                go_vk(); go_gl()
+                self.assertEqual(len(runs), 2)
+
+                # Editing mvgl.py invalidates GL only; VK stays warm.
+                mvgl = fake_repo / 'dm/gfx/tools/mvgl.py'
+                mvgl.write_text(mvgl.read_text() + '\n# edit\n')
+                go_vk(); self.assertEqual(len(runs), 2)
+                go_gl(); self.assertEqual(len(runs), 3)
+
+                # Editing dm/mac/min_os.mk invalidates both VK and GL.
+                min_os = fake_repo / 'dm/mac/min_os.mk'
+                min_os.write_text(min_os.read_text() + '\n# bump\n')
+                go_vk(); go_gl()
+                self.assertEqual(len(runs), 5)
+
+                # Editing shared imported helper ios_metal.py invalidates both VK and GL.
+                ios_metal = fake_repo / 'dm/ios/tools/ios_metal.py'
+                ios_metal.write_text(ios_metal.read_text() + '\n# edit\n')
+                go_vk(); go_gl()
+                self.assertEqual(len(runs), 7)
+
+                # Deleting an expected output forces a rebuild despite a matching stamp.
+                missing = (sh_vk / 'vk/vk_shaders.tsv') if mac else (sh_vk / 'ios/vk/vk_shaders.metallib')
+                missing.unlink()
+                go_vk()
+                self.assertEqual(len(runs), 8)
+
+            # GL fixed-function toggle invalidates and reuses independently.
+            sh_fx = self.tmp / 'sh-gl-fixed'
+            runs.clear()
+            nsp.build_gl_shaders(sys.executable, fake_repo, roots, sh_fx, env, logs, g, mac=True, provisional=False, fixed=False)
+            nsp.build_gl_shaders(sys.executable, fake_repo, roots, sh_fx, env, logs, g, mac=True, provisional=False, fixed=False)
+            self.assertEqual(len(runs), 1)
+            nsp.build_gl_shaders(sys.executable, fake_repo, roots, sh_fx, env, logs, g, mac=True, provisional=False, fixed=True)
+            nsp.build_gl_shaders(sys.executable, fake_repo, roots, sh_fx, env, logs, g, mac=True, provisional=False, fixed=True)
+            self.assertEqual(len(runs), 2)
+            self.assertEqual([r[1] for r in runs], [False, True])
 
 
 class MacApp(Base):

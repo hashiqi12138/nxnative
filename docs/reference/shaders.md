@@ -4,6 +4,30 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 
 ## Containers by engine
 
+### Super Evil Megacorp PAK2 shader resources
+
+- **Symptom:** the intro and HUD draw. The 3D scene is black, and the host reports `shader … is not in the shader map` when it starts drawing the world. The split finds only shaders in `main`.
+- **Cause:** PAK2 v1.1 has a trailing index of stored and zlib-compressed entries. The shaders are `RSC0` resources whose payload is a whole GLSLC output, compressed again with zlib. Each compression layer hides its shader data from a scan of the stored archive.
+- **Fix:** the splitter recognizes the archive by its magic and version, checks its index and entry ranges, and reads the resource headers. It checks the two decoded lengths and passes each whole GLSLC output to the existing stage reader, which retains the original keys and program pairs.
+- **Check:** synthetic archive tests cover both compression layers, stored entries, stage pairing and malformed lengths and ranges. The reader recovered all 165 missing keys captured in the opening scene.
+- **Found on:** [Teenage Mutant Ninja Turtles: Splintered Fate](../../dm/games/01005CF01E784000/README.md).
+
+### KT Engine PFX shaders in PPKG archives
+
+- **Symptom:** the split finds no shaders. The host reports missing shader keys from the first draw.
+- **Cause:** KT Engine PPKG version 2 archives index their assets by name. The NVN stages are in PFX effects, framed with a PKGB marker and usually compressed with LZ4. Each stage stores its code immediately before its control section. The engine's records have no outer GLSLC header.
+- **Fix:** the splitter follows the archive index and reads the PFX members from base chunks and their patches. It validates each member's length and uses the control section's code length and the code header to recover the NVN stage. Vertex stages use the existing pixel-input cover.
+- **Check:** synthetic archives exercise raw and compressed members, graphics and compute stages, and rejection of truncated records. The full WRC Generations split found all 51 shaders requested in the diagnostic boot.
+- **Found on:** [WRC Generations](../../dm/games/0100041018810000/README.md).
+
+### Creation Engine FXP shaders in BSA archives
+
+- **Symptom:** the split finds only shaders embedded in the executable. The host reports missing vertex and pixel keys when the game opens its menu.
+- **Cause:** BSA version 105 indexes the engine's `.fxp` packs alongside other assets. These packs store graphics groups as vertex and pixel counts followed by separate stage records. Compute groups have a single count. Each record's stage-specific header precedes a descriptor with the NVN control and code ranges.
+- **Fix:** `bsa_shaders` follows the archive index and reads only `.fxp` members. `fxp_shaders` walks the counted groups, checks each record's bounds and stage, and passes the original sections to the normal shader pipeline. Vertex stages use the existing pixel-input cover.
+- **Check:** `test_split_bsa.py` exercises stored and LZ4-compressed members, the three stages, and rejection of a truncated record. The full split and boot coverage are recorded in the game note.
+- **Found on:** [The Elder Scrolls V: Skyrim](../../dm/games/01000A10041EA000/README.md).
+
 ### EA BIG4, EASF and NXSHADER archives
 
 - **Symptom:** the shader splitter cannot reach an EA title's shader programs inside its BIG4 archives. A reader that imports PyCryptodome only on encountering EASF instead fails late in a clean tool environment.
@@ -26,6 +50,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Cause:** RenderDragon places bgfx vertex and fragment v5 and compute v3 shader records in `renderer/materials/*.material.bin`. Its built-in graphics shader records are in the main NSO. Each record has a uniform table and a length-prefixed SPIR-V payload.
 - **Fix:** `vk_shaders.py` checks the material and bgfx headers, bounds-checks the uniform records and shader length, and requires the SPIR-V instruction stream to occupy that length exactly. It deduplicates by the same hash of the payload that the runtime uses. Compute rows include their workgroup size. Fragment shaders with three or more color outputs keep their normal MRT layout, which Metal cannot compile as dual-source blending.
 - **Found on:** [Minecraft for Nintendo Switch](../../dm/games/0100D71004694000/README.md) 1.26.62, with 1,784 unique graphics and 44 compute modules, including 11 built-in modules in `main`.
+
+### RenderDragon NVN material shaders
+
+- **Symptom:** the split finds the built-in shaders in `main` and misses the vertex and fragment stages in RenderDragon's NVN materials. The boot log reports missing shader keys as the game starts drawing.
+- **Cause:** the materials contain size-prefixed bgfx v5 graphics entries. An entry's reflection data ends in two little-endian sizes followed by the NVN control section and GPU code. The stored control section can include padding that its internal length omits.
+- **Fix:** `renderdragon_nvn_material` checks the entry bounds, the control and code sizes and the SPH stage. It passes the original sections and adjacent vertex and fragment records that share an I/O hash to the shader split. The built-in stages use the existing raw shader reader.
+- **Check:** the same material files yield 0 stages with the old splitter and 1,940 with the reader, including 20 of the 22 keys requested during the 15-second startup probe. The other two keys come from `main`. Synthetic inputs cover control padding, tag bytes inside a payload, a truncated entry and a Vulkan payload.
+- **Found on:** [Minecraft Legends](../../dm/games/01007C6012CC8000/README.md).
 
 ### L.A. Noire WAD and VFP shader arrays
 
@@ -337,6 +369,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** `shader_split.py` reads zip archives member by member in parallel ranges (`zip_jobs` / `zip_shaders`; `zipfile`), each member scanned like a loose file, whole GLSLC outputs included. `profile_guess.py` `shader_sources` asks for the run-time GLSLC capture when an NRO the game loads imports `glslcCompile` and a subsdk defines it (`glslc_capture`). Portal's map: 242 keys from the `.nvsb` files and 13 from the capture, 229 vertex and pixel pairs.
 - **Found on:** [Portal](../../dm/games/01007BB017812000/README.md). No other profile's RomFS has a zip archive holding shaders.
 
+### Visual Concepts ZIP shader records
+
+- **Symptom:** A regular ZIP directory read misses the shader libraries in numbered RomFS files and in the main NSO. A legacy LZNA shader aborts the decoder with Oodle's fuzz-safe mode enabled.
+- **Cause:** The shaders are ZIP local entries named by stage and a 16-digit hex identifier. The engine places multiple ZIP streams and other data in one numbered store. Method 8 is raw DEFLATE. Method 27 uses the Oodle library linked into the game, with legacy LZNA blocks (`8c 05`) running with `fuzzSafe=0` in the game's decoder call. In NBA 2K26 1.10, `main+0x2f77108` calls `OodleLZ_Decompress` at `main+0x3256468` with that argument.
+- **Fix:** `visual_concepts.py` scans bounded ranges of each numbered store and the decompressed main for local shader records. It checks each decoded size and CRC, then reads the stage and section lengths from the `0xc69e1ce8` wrapper and verifies the control and code area. Only LZNA requests from this reader select the legacy mode of the offline Mac decoder. The `VS.2d02b4029169d2b3.shader` sample from `0C` decodes to 4,585 bytes with CRC `5400cc94`.
+- **Found on:** [NBA 2K26](../../dm/games/0100CBF022E18000/README.md), Switch 1.10. The [1.00 prototype](../reports/nba-2k26-player-lighting.md) used the same container and decoder.
+
 ### PMAP records in phx's PDAT archives
 
 - **Symptom:** a Switch 2 game whose split finds no shader: the RomFS holds `Asset/assets_a000.dat` (magic `PDAT`, 16.6 GB) and `Asset/assets.cat` (magic `PARC`, a table of 64-bit ID hashes), and the first boot stops on `cannot read the shader map`.
@@ -553,6 +592,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** `shader_split.py` `needle_shaders` uses the container's big-endian whole length at +8, then the little-endian NVN section descriptors: 0x90 bytes immediately before each control section, with control offset, code offset, code length and control length at +0x30. Both regions must fit within that container, and the control/code headers and lengths must agree. Graphics stages come from SPH; headerless compute stages from the control's thread-group dimensions. Each program is paired with the single-stage cover, since its draw-time partner is not recorded by this wrapper. Synthetic fixtures check embedded variants, compute, length mismatches and container boundaries.
 - **Found on:** [Persona 5 Royal](../../dm/games/01005CA01580E000/README.md#shaders), with 0x850-byte control sections. The game note records counts and runtime coverage.
 
+### Needle NVN1 control spans with trailing data
+
+- **Symptom:** the shader split rejects a Needle archive member with `invalid control offset or control length` and leaves out its shaders.
+- **Cause:** the Needle descriptor's +0x3c field gives the stored control span. An NVN1 control header gives its own length at +0x20. The span can include trailing data beyond that section.
+- **Fix:** `needle_shaders` checks that the declared NVN1 control section fits inside the span and that the whole span ends before the separately located code. It passes only the declared control bytes to shader validation and keeps the existing code length and container bounds checks.
+- **Found on:** [SONIC FORCES](../../dm/games/0100111004460000/README.md#shaders). The record at `0x2178` in `wars_patch.cpk/NeedleShader.pac.000` declares a `0x2888`-byte control section and stores it in a `0x2908`-byte span. The code starts at the descriptor's `0x2998` and its length agrees with the control header.
+
 ### Needle containers with NVN2 records
 
 - **Symptom:** `[RED] main NEEDLE @<addr>: invalid control offset or control length at <addr>`, and the split stops on `main`.
@@ -583,6 +629,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Cause:** the movie player (Bink 2's Unity plugin) builds its programs from 32 control sections and code areas in `main`'s read-only segment that are in no GLSLC output and no BNSH file. 26 are 0x20-byte records in two tables in `.data` (`{code area pointer, control section pointer, u32 code length, u32 control length}`, both pointers relative relocations); the code takes the other 6 by address (`adrp` + `add` to the control section and, a few instructions away, to the code area it copies with `memcpy`), the code area right after the control section's own length (+0x20, 16-byte aligned) or right before it, and two control sections share one code area. The 8 compute shaders' code areas have no header (SDK 10).
 - **Fix:** the reader (`raw_shaders`) takes them. Both neighbours can pass the header and length checks, so it takes only a code area the code builds the address of, the nearest one to the control section's.
 - **Found on:** [Advance Wars 1+2: Re-Boot Camp](../../dm/games/0100300012F2A000/README.md) (Unity 2020.2 with Bink 2's Unity plugin). Of 25 `main`s on hand no other has such control sections.
+
+### Control-first shader descriptors in main
+
+- **Symptom:** The shader split prints `[RED] main control section @…: no code area` and the extracted compute shader `c5ff159bbb4de612` fails in `Decoder.FillBlock` with `IndexOutOfRangeException`.
+- **Cause:** The 0x28-byte descriptor stores relocated pointers to the control section and headed code area, followed by a zero u64 and the control and code lengths as u64s. The older descriptor reader expected the code pointer before the control pointer. For the control at `main+0x2680978`, adjacency took nearby shifted bytes at `main+0x2680778`. The descriptor at `main+0x3007108` points to the correct code at `main+0x2669d74`.
+- **Fix:** `raw_shaders` follows the two relocations when the code has a shader header and both descriptor lengths agree with the control section. The reader checks that the code fits and matches its stage before exporting it.
+- **Found on:** [Tomodachi Life: Living the Dream](../../dm/games/010051F0207B2000/README.md) 1.0.2. The reader corrects one compute record and recovers 14 skipped records. The before-and-after comparison returned identical records and diagnostics on 33 other local module images.
+- **Check:** `test_split_adjacent.py` exercises the relocated descriptor with a plausible neighbouring compute stream and verifies that a descriptor with a mismatched length leaves the adjacency fallback in effect.
 
 ### SNVN program records in Retro Studios' RFRM forms
 
@@ -619,6 +673,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Type trees:** the player's files have no type trees; they borrow the bundles' `Shader` tree with the same type hash (same Unity build, same layout). Type-tree strings with the high bit set index Unity's common string table, which `unityfs.common_strings` reads from the game's own `main` (`AABB\0AnimationClip\0…`).
 - **Program code:** on Switch every subprogram is one whole NVN program. Its code is a 0x60-byte header of four `i32 ×6` arrays indexed by NVN stage (0 vertex, 1 fragment, 2 geometry, 3 tess control, 4 tess evaluation, 5 compute): an unused / scratch size, the block offset from +0x60 (−1 = no stage), the control size and the code size. Each block is the control section followed by the code area. The vertex and fragment stages of one program form a pair.
 - **Found on:** [Fire Emblem Engage](../../dm/games/0100A6301214E000/README.md): 209 `Shader` objects in 188 bundles plus the engine files, 9,269 stage shaders (4,634 vertex / pixel pairs and one geometry shader), no compute shaders.
+
+### Stripped Unity 2020.1 shader types
+
+- **Symptom:** The shader split stops with `[RED] Data/Resources/unity default resources: Unity serialized file without type trees, and no bundle has a Shader type tree of the same hash to borrow`.
+- **Cause:** The stripped Unity 2020.1.17f1 objects have type hashes `31c1d774d30883c78dfe966a3fc76e7e` (Shader) and `3560e48193e55f4b8f8a36657cb38b7f` (ComputeShader). No bundle supplies those trees.
+- **Fix:** Register the layouts by class and type hash in `unityfs.py`. The Shader layout adds conservative raster state and buffer binding array sizes to the 2019.4 layout. The ComputeShader layout has one `validKeywords` list per kernel parent in place of the two keyword lists in 2020.3. The hashes, all 1,499 Shader nodes and all 136 ComputeShader nodes match the release dump, including alignment flags. [AssetRipper's Unity 2020.1.17f1 release tree](https://github.com/AssetRipper/TypeTreeDumps/blob/main/StructsDump/release/2020.1.17f1.dump)
+- **Found on:** [Danganronpa: Trigger Happy Havoc Anniversary Edition](../../dm/games/0100812014172000/README.md). All 179 stripped Shader objects and four ComputeShader objects read to their exact ends.
 
 ### Unity compute kernels with no code
 
@@ -686,6 +747,7 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Unity 2021.3:** `COMPUTE_2021_3` covers stripped class 72 hash `abd9135b8ce83d043fef4e9ec7f53366`, matching all 144 nodes and alignment flags in [AssetRipper's 2021.3.18f1 release tree](https://github.com/AssetRipper/TypeTreeDumps/blob/main/StructsDump/release/2021.3.18f1.dump). Kernel parents use `variantMap`, global and local keywords; each kernel holds byte-vector code, a `staticvector` thread group size and signed 64-bit requirements. Unlike 2022.3 there are no `uniqueVariants`, `variantIndices` or dynamic keywords; both versions store code as bytes. `resourcesResolved` aligns after every platform variant, including when another platform follows. The synthetic tests cover two platforms, multiple keyword variants, byte-code padding, exact object consumption and shader provenance. Found on Shin chan: Shiro and the Coal Town (Unity 2021.3.18f1): [PR #440](https://github.com/seedds/nxnative/pull/440) reports recovered GPU skinning kernels and correctly rendered characters on the iPhone; that gameplay result has not been independently repeated here.
 - **Unity 2020.3:** `COMPUTE_2020_3` covers stripped class 72 hash `d0171b849bb064b2424893e7d4809be5`. It is the 2021.3 layout without the kernel's trailing `SInt64 requirements`: kernel parents use `variantMap` (not aligned) with global and local keywords, code is a byte vector and `threadGroupSize` a staticvector (not aligned). All 143 nodes and alignment flags match [AssetRipper's 2020.3.27f1 release tree](https://github.com/AssetRipper/TypeTreeDumps/blob/main/StructsDump/release/2020.3.27f1.dump); the synthetic tests cover the 2021.3 fixture without `requirements`. Found on MADiSON (`0100C3F0181C8000`, 1.1, Unity 2020.3.27f1, SDK 13, provisional profile): `unity default resources` and `sharedassets0.assets` skipped their ComputeShader objects, the split had 1 compute shader, and the run logged 6 `shader … is not in the shader map` and one `the dispatched program has no compute shader`. The 3D scene was black on an iPhone 16 while the crosshair, menus and sound worked. With the layout the split takes 91 compute shaders (8,795 in all), the Mac run logs no red line and the scene draws; those results are the author's, and the fixed build has not run on the iPhone. The hash is not MADiSON's alone: Unity's type hash (MD4 over each node's type, name, byte size, array flag, version and align flag) recomputed from the release trees of 2020.3.0f1, 18f1, 27f1, 30f1 and 48f1 gives it each time, and the same formula gives 2021.3.18f1's `abd9135b…`. So the layout can also reach the registered 2020.3 games. [AI: THE SOMNIUM FILES - nirvanA Initiative](../../dm/games/0100713016CCC000/README.md) already has its compute kernels, since its bundles carry type trees. The tables of [Fire Emblem Engage](../../dm/games/0100A6301214E000/README.md) and [Patrick's Parabox](../../dm/games/0100E44016C22000/README.md) have no Unity compute kernels: if their stripped files hold ComputeShader objects, their next NSP pack adds them through the shader-only derived profile (below). Neither game's files were available to check this.
 - **Unity 2017.4:** [Return of the Obra Dinn](../../dm/games/010032E00E6E2000/README.md) needs hash `20291e02…` for stripped `internalskinning` objects. `COMPUTE_2017_4` restores the nested buffer-counter fields; all 120 nodes and alignment flags match the release dump. The game note records the object census and exact-end checks.
+- **Unity 5.5:** [Overcooked! Special Edition](../../dm/games/01009B900401E000/README.md) ships a stripped `EyeHistogram` object with hash `781bfaa64a7e305b5de35905f0292fca`. `COMPUTE_5_5` matches all 131 nodes and alignment flags of [AssetRipper's 5.5.0f3 release tree](https://github.com/AssetRipper/TypeTreeDumps/blob/main/StructsDump/release/5.5.0f3.dump) and reads the object to its exact end. Unity wraps its names in `FastPropertyName`. The object carries both Switch and Direct3D 11 code. The split selects the Switch and Switch 2 renderer variants by Unity's `GraphicsDeviceType` values (22 and 29) before decoding any kernels. The synthetic fixture covers both renderers in one stripped object.
 - **Unity 6000.3:** `COMPUTE_6000_3` covers stripped class 72 hash `43a0948a3f403068c0b31bff90ba0c9a`: the 2022.3 layout with an `int resType` after each resource's `texDimension` and `threadGroupSize` a `staticvector` again. All 159 nodes and alignment flags match [AssetRipper's 6000.3.11f1 release tree](https://github.com/AssetRipper/TypeTreeDumps/blob/main/StructsDump/release/6000.3.11f1.dump) and its 6000.3.0b4, 6000.3.0f1 and 6000.3.20f1 trees; a synthetic test reads a fixture to its exact end and into the split. Found on Hello Kitty Party Land (Unity 6000.3.11f1, provisional profile): its characters drew as huge stretched triangles, with `[RED] … unity default resources: ComputeShader objects that no bundle lends a type tree to and unityfs.py has no layout for` in the split and `the dispatched program has no compute shader` in the run, since the built-in `Internal-Skinning` kernels were left out. [PR #857](https://github.com/seedds/nxnative/pull/857) reports that all 11 objects read to their exact ends (`Internal-Skinning` 40 kernels, `Internal-BlendShape` 9), the split finds 92 compute shaders instead of 1, and the Mac app draws the characters right; [PR #791](https://github.com/seedds/nxnative/pull/791) reports the same hash on another game. Neither result has been repeated here, since no game with this hash is available. [Silver Pines](../../dm/games/0100D5B026844000/README.md) (6000.3.15f1) already has these kernels in its table without this layout.
 - **Registered tables after a reader update:** a newly supported layout can add kernels to an existing game's shader map. For registered module builds, the NSP script permits a shader-only derived profile only when every original shader's package, stage and source, every original fact and every evidence pair remain unchanged (package indices may move), and every added shader is compute with matching key/source evidence from `unity_compute`. Each added kernel must also have its fact row. Registered settings, build rows and cuts are retained; the repository tables are not edited. A cached comparison pins the registered tables, split inputs and comparison code. Deleted or changed original rows, graphics additions and additions without reader evidence still stop the build. The incremental-build tests cover acceptance, rejection and cache invalidation.
 - **Note:** a file whose `ComputeShader` has no tree still goes to the second pass; if it has none there either, the split prints a `[RED]` line and leaves its kernels out instead of stopping. The original bring-up omitted stripped objects in [Cuphead](../../dm/games/0100A5C00D162000/README.md) (2), [Fire Emblem Engage](../../dm/games/0100A6301214E000/README.md) (4) and [Raging Loop](../../dm/games/010020400E1C2000/README.md) (2 built-ins; no compute dispatched). Their type hashes were not recorded, so their compatibility with the newer layouts remains unchecked. Unity 2017.4.9f1, 2017.4.17f1 and 2017.4.28f1's published class 72 release dumps are identical, but that does not establish the hashes in Cuphead or AI: THE SOMNIUM FILES.
@@ -743,9 +805,23 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 
 ### Unreal Engine 4.18 shaders inline in cooked packages
 
-- **How it is stored:** legacy version 4 paks with LZ5-compressed blocks ([01](../agents/01-extract.md)) and no shader code archive. Each material's shader map is serialized in its `.uexp` (38 to 87 shaders in the ones looked at) and the engine's global shaders in `Engine/GlobalShaderCache-GLSL_SWITCH.bin` (945: 597 pixel, 104 vertex, 241 compute, 3 geometry). Each shader's code is a byte array (`i32` length, then the bytes) holding one zlib stream that inflates to the same `LSLG` record as Unreal Engine 5's.
-- **Reader:** `shader_split.py` (`ue_legacy_jobs`, `ue_inline_shaders`) decodes every file of the newest copy of each path with the game's own LZ5 and takes each zlib stream that inflates whole from exactly the length in front of it and starts with `LSLG` (every such stream in the files looked at). Records stored uncompressed are taken too, but none were seen.
-- **Found on:** [DRAGON QUEST XI S](../../dm/games/01006C300E9F0000/README.md): 38,892 unique shaders (4,654 vertex, 33,981 pixel, 234 compute, 23 geometry) from 1,740 files; vertex and pixel shaders are paired as single-stage programs, as for Octopath Traveler 0.
+- **How it is stored:** legacy version 4 paks with Zlib or LZ5 blocks ([01](../agents/01-extract.md)). Each material's shader map is serialized in its `.uexp` and the engine's global shaders in `Engine/GlobalShaderCache-GLSL_SWITCH.bin`. Each shader's code is a byte array with a 32-bit length followed by a zlib stream that inflates to the same `LSLG` record as Unreal Engine 5's.
+- **Reader:** `shader_split.py` (`ue_legacy_jobs`, `ue_inline_shaders`) scans the newest copy of each file, using Python for Zlib pak blocks and the game's decoder for LZ5. It takes zlib streams starting with `LSLG` that consume exactly their declared length. It also accepts uncompressed records.
+- **Found on:** [DRAGON QUEST XI S](../../dm/games/01006C300E9F0000/README.md) uses LZ5 pak blocks and has 38,892 unique shaders (4,654 vertex, 33,981 pixel, 234 compute and 23 geometry) from 1,740 files. Its global cache holds 945 shader records (597 pixel, 104 vertex, 241 compute and 3 geometry), and the materials examined hold 38 to 87 each. [ACE COMBAT 7](../../dm/games/0100E3401D660000/README.md) uses Zlib pak blocks. Both Unreal renderers bind vertex and pixel shaders as single-stage programs, as in Octopath Traveler 0.
+
+### Unreal inline shader scan stalls on large pak entries
+
+- **Symptom:** the shader split stalls with workers spending CPU time and memory on copies inside zlib. In ACE COMBAT 7, the scan sat at 56 of 158 jobs for over three minutes before it was stopped.
+- **Cause:** the inline scanner treated a zlib signature preceded by a plausible length as a compressed shader candidate. On large entries such as Wwise audio packs, incidental matches caused it to copy large slices into zlib before it checked the decoded `LSLG` signature.
+- **Fix:** `ue_inline_shaders` checks the first four decoded bytes using small input chunks, then validates the full stream and declared length for matches. On an Apple M6, the scan of the 703 MB Japanese voice entry, measured after reading it from the pak, took 1.86 s with the fix and had exceeded a 15 s timeout before it. The global shader cache produced byte-identical shader data.
+- **Found on:** [ACE COMBAT 7](../../dm/games/0100E3401D660000/README.md).
+
+### Standalone GLSLC outputs inside Unreal paks
+
+- **Symptom:** the shader map omits GLSLC outputs in a pak even though the split finds the engine's inline shaders.
+- **Cause:** the Unreal entry reader looked for `LSLG` records and shader maps. A shader plugin can ship an entire GLSLC output as its own pak entry.
+- **Fix:** when the entry starts with GLSLC's magic and the declared output fills the entry, `ue_inline_shaders` passes it to the existing `glslc_shaders` reader at offset zero. The reader validates the GPU code sections and keeps any stages compiled together paired.
+- **Found on:** [ACE COMBAT 7](../../dm/games/0100E3401D660000/README.md), whose trueSKY plugin ships 68 `.nvn` entries in the same pak as the Unreal shader maps.
 
 ### Unreal Engine 4.27 shaders inline in cooked packages (LZ4)
 
@@ -969,7 +1045,7 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Symptom:** shader extraction prints `[RED] /…/launcher.pkdswitch: member 90 (bd7144e6) is no zlib stream: Error -5 while decompressing data: incomplete or truncated stream (its shaders are left out)`, and none of the pack's shaders reach the map (leaving the game black with audio and missing runtime shader keys).
 - **Cause:** in Double Eleven's `.pkiswitch` version 3 index, `stored == 0` marks an uncompressed member whose `size` raw bytes sit in `.pkdswitch` at `offset` (member 90: `size = 8`, `stored = 0`, `off = 0x885b87`, followed by member 91 at `0x885b8f`, so `off[91] - off[90] == 8 == size[90]`, with no `stored == size > 0` entries in the 158-member archive). `d11_pack_shaders` treated every `stored != size` entry as a zlib stream, so it fed 0 bytes to `zlib.decompress`; its `red()` exit made `scan_file` drop the whole pack, including the members before 90.
 - **Fix:** `d11_pack_shaders` treats `stored == 0` as `size` raw bytes at `offset`, validates that each raw member's span `[off, off + size)` fits within `.pkdswitch` and does not overlap another non-identical member, inflates only when `stored > 0` and `stored != size`, and scans every member's bytes for shaders. `dm/gfx/tests/test_d11_pack.py` covers compressed, raw (`stored == 0`), plain (`stored == size`), trailing/empty/deduplicated/unsorted entries, `scan_file` preservation, overlapping/truncated raw layouts, and damaged zlib streams.
-- **Found on:** LEGO Harry Potter Collection (`010052A00B5D2000`, no profile; [issue #3382](https://github.com/seedds/nxnative/issues/3382)): metadata and scan verification by the reporter confirmed `off[91] - off[90] == 8` and recovered all four missing runtime shader keys (`0b8fec26b00893ce`, `60bfa7e1d7b49ea9`, `f347c67ac94ac096`, `b856359ce5d39dbe`) in members 68, 69, 77, and 78 with zero scan errors; repacked Mac retest on M3 Pro confirmed all four launcher shaders and opening-screen rendering.
+- **Found on:** [LEGO Harry Potter Collection](../../dm/games/010052A00B5D2000/README.md) ([issue #3382](https://github.com/seedds/nxnative/issues/3382)). Metadata and scan verification by the reporter confirmed `off[91] - off[90] == 8` and recovered all four missing runtime shader keys (`0b8fec26b00893ce`, `60bfa7e1d7b49ea9`, `f347c67ac94ac096`, `b856359ce5d39dbe`) in members 68, 69, 77, and 78 with zero scan errors. The repacked Mac retest on an M3 Pro confirmed all four launcher shaders and opening-screen rendering.
 
 ### REDengine 3 shader caches
 
@@ -1702,7 +1778,7 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Cause:** NVN2 compute places texture handles in a per-shader c0 layout. Fixed reads already pass through `AMapC0` into the canonical c2 driver tables, but an indexed LDC keeps its native bank and byte offset. `BindlessToArray` turned that read into an array of a game's uniform-buffer handles instead; native c0 has no such uniform slot.
 - **Fix:** when the texture-array pass finds an indexed native compute c0 sampled-texture handle, it uses the control section's existing `QueryAmpereComputeC0Layout` metadata to map the recovered index into the canonical c2 combined or separate-texture table. A fixed separate sampler keeps its own c2 word. Reflection and replay then use their existing driver-table array path. Storage images, other constant-buffer banks and shaders without an NVN2 compute layout retain their previous lowering.
 - **Check:** `test_dmsh_nvn2_buffers.py` covers indexed combined handles and separate textures ORed with a fixed sampler; both declare c2 resources and retain no c0 read. The before/after shader-source comparison and rendered result are in the game's note.
-- **Found on:** [Fast Fusion](../../dm/games/040041E0212AE000/README.md).
+- **Found on:** [Fast Fusion](../../dm/games/040041E0212AE000/README.md); also resolves `3032440e5027bbe5` (`cp_t2d_cb0_0`, `shader/audience/audience_compute`) in [Mario Tennis Fever](../../dm/games/0400D4201C6EA000/README.md) ([issue #1246](https://github.com/seedds/nxnative/issues/1246)).
 
 ### Threadgroup stores in warp-synchronous code
 
@@ -1739,6 +1815,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Check:** `make -C dm/gfx/tests GAME=<id> check_t_tess`: `test_dmsh_tess.py` checks that the expansion kernel and the domain prologue share `TESS_MSL`, and `t_tess` runs the layout and the expansion kernel on the GPU from that text in all 12 modes (2 domains, 3 spacings, 2 windings): about 36,700 patches of curated and random factors against an independent reference (entry counts, each side's points for its spacing, winding, area 1 or 1/2, no fold or overlap), 72 meshes (10 x 10 quads in all 8 orientations and 10 x 10 squares of two triangles in all 6, every spacing; no crack), the expansion kernel's counts, culling, budget and fixed level, game-like factor patterns in every mode, and `dm_tess_geo`'s counts and dispatches.
 - **Hull shaders that write into the circular buffer:** some games' hull shaders write their control points with global stores instead of attributes, which the translator turns into outputs ([A hull shader's control points written into the stage's circular buffer](#a-hull-shaders-control-points-written-into-the-stages-circular-buffer)).
 - **Note:** the vertex shaders that feed a hull or geometry shader can be found from the shader headers (SPH): the generic attribute map at +0x18 of the consumer's header (inputs) equals the one at +0x36 of the vertex shader's (outputs). In Luigi's Mansion 3, 40 vertex shaders match a hull shader and 49 a geometry shader.
+
+### Domain shaders without patch inputs
+
+- **Symptom:** the host skips a tessellated draw even though the hull and domain shaders compiled. The domain shader's reflection reports `tessellation: domain without main0_patchIn`.
+- **Cause:** SPIRV-Cross leaves out the stage input struct when the domain shader consumes no patch attributes. The replay rewrite required it even for a shader that builds its vertices from tessellation coordinates and uniforms.
+- **Fix:** the rewrite derives tessellation coordinates from the generated patch list. It loads patch and control-point data only when there is a stage input struct.
+- **Found on:** [WRC Generations](../../dm/games/0100041018810000/README.md), domain shader `2841793b262e235a` in the cascaded shadow effect used by Rally Estonia.
 
 ### A hull shader's control points written into the stage's circular buffer
 
@@ -1810,6 +1893,30 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Found on:** [Sid Meier's Civilization VI](../../dm/games/010044500C182000/README.md#rendering-and-shaders): all 382 deleted accesses in four compute shaders restored. Their later gameplay use has not been exercised.
 - **Check:** `DMSH_TEST_XLATE=<translator> DMSH_TEST_GPU=1 python3 dm/gfx/tests/test_dmsh_compute_uniform_handles.py`; synthetic Maxwell checks both handle orders and descriptor/offset boundaries, and executes a translated fetch on Metal. `t_tbuf_handle` checks production binding of both uniform words.
 
+### Buffer-texture handles spilled to thread-local memory
+
+- **Symptom:** `Failed to find handle source for bindless access of type "textureBuffer".` The build counts the deleted fetches, which return zero.
+- **Cause:** the shader ORs two descriptor words from `c[2]` and spills the handle through one or more thread-local memory words. A reload obscures the handle's constant-buffer origin before bindless lowering. The compiler can reuse the same local word for unrelated values elsewhere in the shader.
+- **Fix:** `BindlessLocalMemory` walks back from a fixed-word reload to the stores that reach it, following predecessor blocks and earlier reloads. It restores the original descriptor words at the buffer fetch when every path supplies the same handle. Conflicting stores, unknown aliasing, calls and paths without a store leave the handle unresolved. Other uses of the same reload keep the original memory operation.
+- **Found on:** [Hogwarts Legacy](../../dm/games/0100F7E00C70E000/README.md#memory-and-graphics).
+- **Check:** `dotnet run --project dm/gfx/tests/bindless_local_memory` exercises spill chains and joins, including an aliasing store, a call, a different handle and an uninitialized path. `DMSH_TEST_XLATE=<translator> DMSH_TEST_GPU=1 python3 dm/gfx/tests/test_dmsh_compute_uniform_handles.py` executes a translated two-spill fetch on Metal.
+
+### Embedded shader constants treated as storage-buffer addresses
+
+- **Symptom:** `reflection conversion failed: B binding cp_s4 has no resolved slot number` for a compute shader. Its reflection identifies `c[1]` as the base of a storage buffer.
+- **Cause:** the storage address analysis accepted any aligned constant-buffer word. Embedded `c[1]` holds shader literals. The shader added a literal to an integer hash and spilled the result into local memory. A later pointer reload from a reused slot inherited the false address.
+- **Fix:** `GlobalToStorage` rules out the embedded constant bank as a storage-buffer base. Addresses that still have no recognized buffer go through the existing GPU memory pool lookup with the original address, including individual paths of a merged address.
+- **Found on:** [Hogwarts Legacy](../../dm/games/0100F7E00C70E000/README.md#memory-and-graphics).
+- **Check:** `DMSH_TEST_XLATE=<translator> python3 dm/gfx/tests/test_dmsh_storage_offset.py` checks a reload from a spill containing arithmetic with an embedded literal.
+
+### Zero-gradient cube comparisons between SAM and RAM
+
+- **Symptom:** a cube shadow comparison can return zero when lane zero of the quad is inactive. The translated shader shuffles the sample result from that lane. The build reported unimplemented `SAM` and `RAM` instructions.
+- **Cause:** the Maxwell compiler brackets the synthetic sampling quad with `SAM` and `RAM`. In a cube comparison with zero gradients, the coordinate adjustment adds zero in every lane. Metal runs only the participating lanes, so shuffling the result from inactive lane zero can lose the comparison.
+- **Fix:** `SampleMask` matches a zero-gradient cube comparison in the bracketed region and samples at explicit LOD zero. When there is a result shuffle, it proves the coordinates, handle and comparison reference agree within the quad before replacing that shuffle with the local result. It diagnoses unrecognized regions, including nonzero gradients.
+- **Found on:** [Hogwarts Legacy](../../dm/games/0100F7E00C70E000/README.md#memory-and-graphics).
+- **Check:** `DMSH_TEST_XLATE=<translator> python3 dm/gfx/tests/test_dmsh_cube_compare_gradient.py` checks both a zero-gradient sequence and a nonzero-gradient sequence outside the lowering's scope.
+
 ### A store only a dispatch's first invocation makes
 
 - **Symptom:** objects from a compute-built list flicker: each is in one of two states, on and off irregularly and independently of the others, while the draws are the same frame to frame and the camera is still. Whole groups may vanish or appear in one frame and stay that way until the list's next rebuild. Shots of consecutive frames show the change per frame jumping between two levels.
@@ -1866,6 +1973,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** `Block.Split` points the moved successors' predecessor entries at the right half, for both decoders: the Maxwell decoder's walk from a BRX (`FindBrxTargetRange`) reads the same lists. No other code reads them except for their count.
 - **Found on:** [Pokémon Pokopia](../../dm/games/0400A3A01EE4C000/README.md): 16 pixel shaders (an `LDC c[0x1][R20+0x790]`, then a conditional BRA to the BRX).
 - **Check:** `DMSH_TEST_XLATE=<translator> python3 dm/gfx/tests/test_dmsh_control_flow.py` (`test_table_loaded_in_a_block_split_later`).
+
+### Maxwell jump tables bounded by a register
+
+- **Symptom:** `Failed to find targets for BRX instruction` in a Maxwell shader whose table index is capped by an unsigned minimum.
+- **Cause:** The decoder looked for an immediate as the second operand of `IMNMX`. The compiler can instead put the limit in the first operand's register and read the other value from a uniform. The failed match left the indirect branch and its destinations out of the translation.
+- **Fix:** `FindBrxTargetRange` recognizes the unsigned minimum, shift and table load in the branch's block. It proves a register bound by tracing unconditional immediate writes on every incoming path. The bound must fit in the embedded constant buffer. The emitted branch still uses the runtime value.
+- **Found on:** Two pixel shaders in [Clubhouse Games: 51 Worldwide Classics](../../dm/games/010047700D540000/README.md#found-on-this-game).
+- **Check:** `test_dmsh_control_flow.py` checks that a code-looking constant beyond the proven bound stays out of the jump table and that overwriting the register on one path prevents recovery.
 
 ### MUFU.F16
 
@@ -2643,6 +2758,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Open:** Ocarina of Time's earlier index-only walk had frame time p95 `19 → 26 ms` under 8 GB of swap and differing end positions (unsettled). Keeping the range in registers was originally neutral on Ocarina's foliage mesh shader before 128-bit raw vector loads landed (when it was bottlenecked on unmerged word loads), whereas on shaders with dozens of raw loads per pixel (53–69 in Cyberpunk's G-buffer materials, 3,567 of 6,755 shaders using `gmem_map`) eliminating the 5 table loads per hit saves ~3–4 ms/frame.
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md); the diagnosis, the cache and the first measurements in [PR 1464](https://github.com/seedds/nxnative/pull/1464) and [PR 1405](https://github.com/seedds/nxnative/pull/1405#issuecomment-6678379920).
 
+### Raw global memory writes in another shader function
+
+- **Symptom:** `dmsh_xlate` throws `IndexOutOfRangeException` in `GlobalToStorage.TryGenerateRawStorageOp` when it lowers a raw global store or atomic in a shader subroutine.
+- **Cause:** The optimizer chose the cache layout separately for each function, but the shader shares the cache. A function with only loads allocated five words. A later function that writes tried to use the sixth word for the pool index needed by the write log. A load that filled the cache without that index could also leave a stale index for a later write.
+- **Fix:** The translator checks for global writes across all functions before lowering any of them. Every helper in a shader that writes then keeps the pool index with the cached range. Read-only shaders keep the five-word layout.
+- **Check:** `test_dmsh_storage_bounds.py` translates a Maxwell shader with a raw load in its entry point and a raw store in a subroutine. It checks that the load saves the pool index and the store has a write log binding.
+- **Found on:** Two pixel shaders in [Clubhouse Games: 51 Worldwide Classics](../../dm/games/010047700D540000/README.md#found-on-this-game).
+
 ### Raw global lookups built once for every call
 
 - **Symptom:** a pipeline whose shader reads memory through loaded addresses takes seconds to compile on a cold Metal cache, and the GPU waits at its first draw ([Native mesh pipelines compiled at their first draw](#native-mesh-pipelines-compiled-at-their-first-draw)); its library is large for its MSL. Ocarina of Time's foliage mesh shader `3439aaa071d868ae` makes 141 raw accesses; its pipeline took 1.9 s on an M2 Air, and the route's 54 task / mesh pipelines 25 s at the first start.
@@ -3097,8 +3220,16 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Symptom:** `[RED] depth mode changed after N vertex shaders were loaded: they keep the old convention` logged twice when a multi-NRO collection transitions from its launcher to a game (first at `nvnDeviceInitialize`, then immediately at `nvnDeviceSetDepthMode`).
 - **Cause:** `nvnDeviceInitialize` (`dm/gfx/nvn/hle_nvn.c`) reset NVN's default depth mode by calling `mtl_set_depth_zero(0)` while `g_vs_loaded` still held the previous finalized device's vertex-shader count, so resetting to GL and then restoring `near=0` both fired `[RED]`. In addition, `g_shcache` keyed cached `NvShader` objects solely by shader key without the depth convention, so a second device using the other depth mode could receive a cached vertex, domain, or mesh shader compiled for the wrong depth entry point.
 - **Fix:** `nvnDeviceInitialize` calls `mtl_device_reset_depth()` (`dm/gfx/nvn/nvn_mtl.m`), which advances a per-device generation (`g_depth_dev_gen`), resets `g_vs_loaded` to zero, and resets `g_depth_zero` to `0` without `[RED]`. Depth-dependent stages (vertex, domain, mesh, and vertex layer variants) are cached per depth convention (`#z` / `#lz` when `near=0`) across `shader_get`, `shader_get_layer`, `warm_shader`, `shader_prefetch_rest`, and `mtl_prog_prefetch`; cache hits still count toward the current device's `g_vs_loaded`, while stale-generation async loads do not, so a genuine mid-device `nvnDeviceSetDepthMode` change still logs `[RED]`.
-- **Found on:** LEGO Harry Potter Collection (`010052A00B5D2000`, no profile; [issue #3084](https://github.com/seedds/nxnative/issues/3084) runtime log and [issue #3382](https://github.com/seedds/nxnative/issues/3382) gameplay retest): launcher (`nro2`) loaded vertex shaders under `near=0`, finalized its device, and `nro0` (`libharry2.nro`) re-initialized NVN and set `near=0`, triggering two `[RED] depth mode changed after 518 vertex shaders were loaded` lines.
+- **Found on:** [LEGO Harry Potter Collection](../../dm/games/010052A00B5D2000/README.md) ([issue #3084](https://github.com/seedds/nxnative/issues/3084) runtime log and [issue #3382](https://github.com/seedds/nxnative/issues/3382) gameplay retest). The launcher (`nro2`) loaded vertex shaders under `near=0` and finalized its device. Years 5–7 (`nro0`) re-initialized NVN and set `near=0`, triggering two `[RED] depth mode changed after 518 vertex shaders were loaded` lines.
 - **Check:** `dm/gfx/tests/t_depth_mode.m` exercises real Metal shader fixtures across `nvnDeviceInitialize` / `nvnDeviceSetDepthMode` / `nvnDeviceFinalize` transitions (same-mode reuse, stale-generation async load, cross-mode cache isolation for vertex/layer/mesh stages, and genuine mid-device change warnings).
+
+### Depth mode belongs to the program's device
+
+- **Symptom:** a vertex shader on a device configured for `near=0` uses the GL depth entry after a second NVN device initializes.
+- **Cause:** the shader cache distinguishes the two entry points, but the runtime chose between them using the process-wide default last set by any device.
+- **Fix:** take the depth mode from the program's creating device at `nvnProgramSetShaders`. The immutable descriptor carries that mode through demand loading, both prefetch paths and command capture. The geometry reader uses its geometry shader's mode. Older captures use their original header depth mode.
+- **Check:** `t_depth_mode` attaches the same vertex shader to two live devices after the second device initializes. Each selects its own Metal entry point. The test repeats shader assignment on a copy after the original program is finalized.
+- **Found on:** [Danganronpa V3: Killing Harmony Anniversary Edition](../../dm/games/010063F014176000/README.md). See also [Window origin belongs to the presented frame](rendering.md#window-origin-belongs-to-the-presented-frame).
 
 ### Offline pipeline archive made for another major version
 

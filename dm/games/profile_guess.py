@@ -282,7 +282,7 @@ def modules_supplying(exefs, want, modules, hooks=None):   # the modules left ou
 
 
 # ---- Shader sources: decided from the game files at every build, not kept in the profile (scripts/build_ipa_from_nsp.py; shader_split.py reads what those steps write) ----
-def shader_sources(imports, glsl_src, glslc_mods, spirv, unreal_paks, trinity_packs=0, legacy_paks=0, gl_names=0, gl_src=0, gl_files=0, oodle_pkz=0, nro_imports=frozenset(), oodle_gfpak=0, oodle_ue3=0, frostbite=False, romfs_glsl=0, oodle_ttdat=0, gl_fixed_calls=False, vk_named=False, anvil_forges=0):
+def shader_sources(imports, glsl_src, glslc_mods, spirv, unreal_paks, trinity_packs=0, legacy_paks=0, gl_names=0, gl_src=0, gl_files=0, oodle_pkz=0, nro_imports=frozenset(), oodle_gfpak=0, oodle_ue3=0, frostbite=False, romfs_glsl=0, oodle_ttdat=0, gl_fixed_calls=False, vk_named=False, anvil_forges=0, visual_concepts=False):
     """{name: (value, reason)}: graphics (vulkan when main names Vulkan through nn::ro, or imports Vulkan without nvnBootstrapLoader, including loader-only games with SPIR-V and no EGL or NVN NROs;
     gl when main imports eglCreateWindowSurface and has GLSL or fixed-function evidence; else nvn), vk_capture (a Vulkan game without SPIR-V files generates its shaders at run time), gl_capture (an OpenGL game with no
     GLSL source where gl_shaders.py looks, gl_src strings in main and gl_files files in the RomFS: it puts its shaders together at run time, LÖVE from its Lua), glslc_capture (main holds GLSL sources and calls glslcCompile in a module the game loads: it compiles some shaders at run time), ue_decode (prepare shared Unreal shader code
@@ -328,12 +328,13 @@ def shader_sources(imports, glsl_src, glslc_mods, spirv, unreal_paks, trinity_pa
                               f'the RomFS holds {romfs_glsl} GLSL source files and main calls glslcCompile in {", ".join(glslc_mods) or "no module it loads"}: shaders compiled at run time (Turrican Anthology Vol. I), captured by booting it on the Mac' if romfs_glsl and not glsl_src else
                               f'main holds {glsl_src} GLSL sources and calls glslcCompile in {", ".join(glslc_mods) or "no module it loads"}: shaders compiled at run time (Fire Emblem: Three Houses), captured by booting it on the Mac'),
             'ue_decode': (not vulkan and not gl and bool(unreal_paks), f'{unreal_paks} Unreal source(s) selected for shared shader archive preparation'),
-            'oodle_packs': (not vulkan and not gl and bool(trinity_packs or oodle_pkz or oodle_gfpak or oodle_ue3 or frostbite or oodle_ttdat or anvil_forges), (f'{trinity_packs} Trinity pack file(s) (ONEPACK, arc/data.trpfs: Pokémon Legends: Z-A)' if trinity_packs else
+            'oodle_packs': (not vulkan and not gl and bool(trinity_packs or oodle_pkz or oodle_gfpak or oodle_ue3 or frostbite or oodle_ttdat or anvil_forges or visual_concepts), (f'{trinity_packs} Trinity pack file(s) (ONEPACK, arc/data.trpfs: Pokémon Legends: Z-A)' if trinity_packs else
                             'Frostbite superbundles (Data/layout.toc, cas files: EA SPORTS FC 27), the shaders in their CompiledBytecode resources' if frostbite else
                             f'{oodle_pkz} PlatinumGames PKZ archive(s) with Oodle Kraken entries (Bayonetta 3)' if oodle_pkz else
                             f'{oodle_gfpak} Game Freak GFPAK archive(s) with Oodle Kraken entries (Pokémon Legends: Arceus)' if oodle_gfpak else
                             f'{oodle_ttdat} TT Games CC4 DAT archive(s) with .nnx_shaders members (Skywalker Saga)' if oodle_ttdat else
                             f'{anvil_forges} Anvil forge(s) (scimitar: Immortals Fenyx Rising, Assassin\'s Creed: The Ezio Collection), the shaders in their resources' if anvil_forges else
+                            'Visual Concepts numbered stores (NBA 2K26), with shader entries in local ZIP records' if visual_concepts else
                             f'{oodle_ue3} Unreal Engine 3 package(s) with Oodle-compressed chunks (Batman: Arkham Knight, its combined shader cache among them)') + ', Oodle-compressed: the shader split decodes them with the game\'s own decoder in the Mac host (dm/host/hle_oodle.c DM_OODLE_SERVE)'),
             'ue_legacy': (not vulkan and not gl and bool(legacy_paks), f'{legacy_paks} Unreal pak(s) with the shaders inline in the cooked packages (legacy, version 4, UE 4.18: DRAGON QUEST XI S, LZ5, decoded by the game\'s own decoder in the Mac host, dm/host/hle_oodle.c DM_OODLE_SERVE; '
                           'version 11 without shader code archives, UE 4.27: OCTOPATH TRAVELER II, Zlib, or with the cooked packages in an IoStore container beside it: Mario & Luigi: Brothership, Oodle): the shader split reads them file by file')}
@@ -387,15 +388,16 @@ class DecoderArchives(TypedDict):
     frostbite: bool
     oodle_ttdat: int
     anvil_forges: int
+    visual_concepts: bool
 
 
 def decoder_archives(roots, mains=()) -> DecoderArchives:
     """Count decoder-backed NVN archives across one or more RomFS roots (directories or .img images), in one walk per root."""
     gfx_tools = str(HERE.parent / 'gfx/tools')
     if gfx_tools not in sys.path: sys.path.insert(0, gfx_tools)
-    import forge, frostbite, ttdat, uepak
+    import forge, frostbite, ttdat, uepak, visual_concepts
     trinity = oodle_pkz = oodle_gfpak = oodle_ue3 = oodle_ttdat = anvil_forges = legacy_paks = 0
-    is_frostbite = False
+    is_frostbite = vc_stores = False
     for root in roots:
         has_pak = False
         with reuse_descriptors([str(root)]):
@@ -404,6 +406,7 @@ def decoder_archives(roots, mains=()) -> DecoderArchives:
                     path = os.path.join(d, n)
                     with open(path, 'rb') as f:
                         head = f.read(0x20)
+                        if d == str(root) and n == '0A' and head.startswith(visual_concepts.INDEX): vc_stores = True
                         if n.endswith('.trpfs'):
                             trinity += head[:8] == b'ONEPACK\0'
                         elif n.endswith('.pkz') and head[:4] == b'pkzl' and len(head) >= 0x1c:
@@ -430,7 +433,7 @@ def decoder_archives(roots, mains=()) -> DecoderArchives:
             if not is_frostbite and frostbite.is_frostbite(str(root)):
                 is_frostbite = True
     return {'trinity_packs': trinity, 'legacy_paks': legacy_paks, 'oodle_pkz': oodle_pkz, 'oodle_gfpak': oodle_gfpak,
-            'oodle_ue3': oodle_ue3, 'frostbite': is_frostbite, 'oodle_ttdat': oodle_ttdat, 'anvil_forges': anvil_forges}
+            'oodle_ue3': oodle_ue3, 'frostbite': is_frostbite, 'oodle_ttdat': oodle_ttdat, 'anvil_forges': anvil_forges, 'visual_concepts': vc_stores}
 
 
 def decoder_sources(roots, mains=()):
@@ -531,7 +534,13 @@ def table_alias(table):   # the alias region the run had, from the first line of
     return int(m.group(1), 16) if m else 0
 
 
-def region_verdict(table, alias, sdk_syms=None, secs=15, cap=0, mac_only=False, stopped=None):
+def unreal_region_sites(fixups):
+    """The return addresses of the Unreal engine region requests the rewrite gated, from main.fixups.tsv (# UE_REGION_RET <hex>, written by patch_nso.py from ue_region.find),
+    named as the host's region table formats them (main+0x14394 for Minecraft Dungeons II)"""
+    return {f'main+{int(m.group(1), 16):#x}' for m in re.finditer(r'^# UE_REGION_RET\s+(0x[0-9a-fA-F]+)\b', fixups, re.M)}
+
+
+def region_verdict(table, alias, sdk_syms=None, secs=15, cap=0, mac_only=False, stopped=None, host_sized=()):
     """([(red, text)], mac_verdict) from the host's address region table (DM_REGIONS, hle_svc.c "Address regions") of a run with a Switch-sized alias region, against the profile's alias
     region (the layout an iPhone runs): where the regions reach, and for each of 256 MB or more where the request returns to in the game (the first return address outside the
     sdk: the function that asked, or its caller when it tail-called the SDK API), through which SDK API (sdk_syms: the sdk's nso_syms.defined) and how much of it the game used.
@@ -539,7 +548,9 @@ def region_verdict(table, alias, sdk_syms=None, secs=15, cap=0, mac_only=False, 
     startup block at the top of its region). One the SDK's StandardAllocator lays out the host makes fit at run time (hle_svc.c "StandardAllocator's address space": what the alias
     region has room for, less 256 MB for the regions made after it); when those need more, the profile key stdalloc_cap (cap: the profile's, 0 when it sets none) sets the size,
     which this computes from them (stdalloc_room; Absolum: its .NET garbage collector's region). One the game's own allocator takes with nn::os::AllocateAddressRegion works
-    smaller only if that allocator places nothing by fixed offsets (memory.md, A 62 GB page allocator behind nu::VirtualAllocHook).
+    smaller only if that allocator places nothing by fixed offsets (memory.md, A 62 GB page allocator behind nu::VirtualAllocHook). host_sized: the return addresses of the
+    requests the rewriter gates so the host sizes them as StandardAllocator's (Unreal's engine region, dm/tools/ue_region.py, read from main.fixups.tsv by unreal_region_sites); those fit
+    as long as the alias region has room for them, the regions made after them need no more than the 256 MB the host leaves, and what the run opened of them fits the size the host gives.
     mac_only (a build that makes no iPhone app): when the regions pass the iPhone layout, judge them directly against the alias region the Mac run actually had (table_alias:
     64 GB for Switch 1, 128 GB for Switch 2; Minecraft Dungeons: 37 GB through nn::os::AllocateAddressRegion, GitHub issue #2860). A boot that stopped early or never reached
     nnMain (stopped: reason string) stays red with that reason, because a refused request leaves no row in the table; a reach past the run's alias region or a table that does
@@ -549,12 +560,30 @@ def region_verdict(table, alias, sdk_syms=None, secs=15, cap=0, mac_only=False, 
     if not rows: return [], False
     gb = lambda n: f'{n / 2**30:.2f} GB'
     out, red, own = [], [], []
+    std_capped = ue_capped = False
     for r in sorted((r for r in rows if r['size'] >= 0x10000000), key=lambda r: r['off']):
         api = r['api']
         use = 'not used yet' if r['end'] is None else f'opened up to +{gb(r["end"])}'
         line = f'{gb(r["size"])} at alias +{gb(r["off"])}' + (f' through {api}' if api else '') + f', returning to {r["who"]}: {gb(r["mapped"])} mapped, {use}'
         if r['off'] + r['size'] <= alias: out.append((False, line)); continue
-        if api and 'StandardAllocator' in api:
+        if r['who'] in host_sized:
+            ue_capped = True
+            # Unreal's engine region: the host gives it what the alias region has room for at run time (hle_svc.c "Unreal's engine region"); no profile key sets that size
+            later = sum(x['size'] for x in rows if x['off'] > r['off'] and x['size'] <= alias - NODE_AREA)
+            room = (alias - r['off'] - STDALLOC_LATER) & ~0x1ffffff if alias > r['off'] + STDALLOC_LATER else 0
+            used = max(r['mapped'], r['end'] or 0)
+            if not room:
+                red.append(f'the {gb(alias)} alias region leaves the region returning to {r["who"]} no room')
+                note = "; on the iPhone layout the alias region leaves it no room (Unreal's engine region)"
+            else:
+                if later > STDALLOC_LATER:
+                    red.append(f'the regions made after the one returning to {r["who"]} take {gb(later)}, more than the {gb(STDALLOC_LATER)} the host leaves them')
+                if used > room:
+                    red.append(f'the run opened {gb(used)} of the region returning to {r["who"]}, more than the {gb(room)} the host gives it on the iPhone layout')
+                note = f"; on the iPhone layout the host gives it {gb(room)}, what the alias region has room for (Unreal's engine region)"
+            out.append((False, line + note))
+        elif api and 'StandardAllocator' in api:
+            std_capped = True
             # placed after it, they need room past its end on the iPhone (one too big by itself is reported as such)
             later, need = stdalloc_room(rows, r, alias); note = ''
             if cap and r['off'] + cap + later <= alias: note = f'; the profile\'s stdalloc_cap gives it {gb(cap)}, which leaves the {gb(later)} of regions made after it room'
@@ -569,8 +598,7 @@ def region_verdict(table, alias, sdk_syms=None, secs=15, cap=0, mac_only=False, 
     red += [f'the request returning to {r["who"]} takes {gb(r["size"])}' + (f' through {r["api"]}' if r['api'] else '') + ': a smaller one works only if its allocator places nothing by fixed offsets' for r in own]
     reach = max(r['off'] + r['size'] for r in rows)
     where = f'in its first {secs} s in nnMain the game\'s regions reach alias +{gb(reach)}'
-    capped = any(r['api'] and 'StandardAllocator' in r['api'] and r['off'] + r['size'] > alias for r in rows)
-    if not red and reach > alias and not capped: red.append('no single region is too big, but together they need more room than the alias region has')
+    if not red and reach > alias and not (std_capped or ue_capped): red.append('no single region is too big, but together they need more room than the alias region has')
     if red and mac_only:
         run_alias = table_alias(table)
         if not run_alias:
@@ -584,13 +612,17 @@ def region_verdict(table, alias, sdk_syms=None, secs=15, cap=0, mac_only=False, 
             out.append((False, f'{where}, within this Mac-only build\'s {gb(run_alias)} alias region (what it takes later in play is not measured here; past the profile\'s {gb(alias)} iPhone layout; a build for an iPhone checks again)'))
         return out, True
     if red: out.append((True, f'{where}, past the profile\'s {gb(alias)} alias region, the iPhone layout: ' + '; '.join(red) + ' (docs/reference/memory.md, Virtual address memory and the alias region)'))
-    elif reach > alias: out.append((False, f'{where}, past the profile\'s {gb(alias)} alias region only by StandardAllocator regions, which the host makes fit (what it takes later in play is not measured here)'))
+    elif reach > alias:
+        which = ("StandardAllocator regions and Unreal's engine region" if std_capped and ue_capped else
+                 "Unreal's engine region" if ue_capped else
+                 'StandardAllocator regions')
+        out.append((False, f'{where}, past the profile\'s {gb(alias)} alias region only by {which}, which the host makes fit (what it takes later in play is not measured here)'))
     else: out.append((False, f'{where}, within the profile\'s {gb(alias)} alias region (what it takes later in play is not measured here)'))
     return out, False
 
 
-def region_findings(table, alias, sdk_syms=None, secs=15, cap=0, mac_only=False, stopped=None):
-    return region_verdict(table, alias, sdk_syms, secs, cap, mac_only=mac_only, stopped=stopped)[0]
+def region_findings(table, alias, sdk_syms=None, secs=15, cap=0, mac_only=False, stopped=None, host_sized=()):
+    return region_verdict(table, alias, sdk_syms, secs, cap, mac_only=mac_only, stopped=stopped, host_sized=host_sized)[0]
 
 
 STDALLOC_LATER = 0x10000000   # the room the host leaves after a StandardAllocator region (hle_svc.c STDALLOC_LATER)

@@ -709,6 +709,29 @@ int main(void) {
             ok &= near(px + 4 * (y * 4 + x), 11 + (x >= 2), 21 + (y >= 2), 30, 255);
         CHECK(ok, "a scaled linear blit fills the entire destination with interpolated source texels");
 
+        VkFormat ds_format = VK_FORMAT_D24_UNORM_S8_UINT;
+        VkImage ds_src = new_img(4, 4, ds_format, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        VkImage ds_dst = new_img(2, 2, ds_format, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        VkImageSubresourceRange ds_range = {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
+        VkClearDepthStencilValue near_depth = {.depth = 0.25f, .stencil = 3}, far_depth = {.depth = 0.75f, .stencil = 7};
+        cb = new_cb(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+        h_vkCmdClearDepthStencilImage(cb, ds_src, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &near_depth, 1, &ds_range);
+        h_vkCmdClearDepthStencilImage(cb, ds_dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &far_depth, 1, &ds_range);
+        VkImageBlit db = {.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}, .srcOffsets = {{0, 0, 0}, {4, 4, 1}},
+                          .dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}, .dstOffsets = {{0, 0, 0}, {2, 2, 1}}};
+        h_vkCmdBlitImage(cb, ds_src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ds_dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &db, VK_FILTER_NEAREST);
+        VkBuffer aspects = new_buf(32, 0);
+        VkBufferImageCopy regions[] = {
+            {.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}, .imageExtent = {2, 2, 1}},
+            {.bufferOffset = 16, .imageSubresource = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1}, .imageExtent = {2, 2, 1}},
+        };
+        h_vkCmdCopyImageToBuffer(cb, ds_dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, aspects, 2, regions); run(cb);
+        const uint8_t *aspects_bytes = bytes(aspects);
+        const float *depth_values = (const float *)aspects_bytes;
+        ok = 1;
+        for (int i = 0; i < 4; i++) ok &= fabsf(depth_values[i] - 0.25f) < 1e-6f && aspects_bytes[16 + i] == 7;
+        CHECK(ok, "a scaled depth-only blit writes depth and preserves the destination stencil");
+
         // ---- Indirect draws ----
         VkBuffer args = new_buf(64, 0);
         VkDrawIndirectCommand *dic = (VkDrawIndirectCommand *)bytes(args); dic[0] = (VkDrawIndirectCommand){0, 1, 0, 0}; dic[1] = (VkDrawIndirectCommand){3, 1, 0, 0};
@@ -806,6 +829,92 @@ int main(void) {
         const uint64_t *gpu = (const uint64_t *)bytes(consumed);
         CHECK(gpu[0] == host[0] && gpu[1] == 1, "a later GPU command sees the query value and availability in the same submit (availability %#llx)",
               (unsigned long long)gpu[1]);
+
+        // ---- Individual GPU timestamps ----
+        VkPhysicalDeviceProperties pdp = {0};
+        h_vkGetPhysicalDeviceProperties(&g_pdev, &pdp);
+        uint32_t qfn = 1; VkQueueFamilyProperties qfp = {0};
+        h_vkGetPhysicalDeviceQueueFamilyProperties(&g_pdev, &qfn, &qfp);
+        CHECK((pdp.limits.timestampComputeAndGraphics != 0) == (qfp.timestampValidBits == 64),
+              "advertised timestampComputeAndGraphics (%u) matches queue timestampValidBits (%u)",
+              pdp.limits.timestampComputeAndGraphics, qfp.timestampValidBits);
+        CHECK(qfp.timestampValidBits == 64 && pdp.limits.timestampPeriod > 0.0f,
+              "Metal device supports 64-bit GPU timestamps (bits=%u, period=%.3f ns)", qfp.timestampValidBits, pdp.limits.timestampPeriod);
+
+        // 1. Bracket substantial GPU work in one submission: positive elapsed interval + host/buffer copy agreement.
+        VkDeviceSize big_sz = 16u << 20;
+        VkBuffer big_a = NULL, big_b = NULL;
+        VkDeviceMemory big_ma = NULL, big_mb = NULL;
+        VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = big_sz,
+                                  .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        VkMemoryAllocateInfo bmai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = big_sz, .memoryTypeIndex = 0};
+        h_vkCreateBuffer(dev, &bci, NULL, &big_a); h_vkAllocateMemory(dev, &bmai, NULL, &big_ma); h_vkBindBufferMemory(dev, big_a, big_ma, 0);
+        h_vkCreateBuffer(dev, &bci, NULL, &big_b); h_vkAllocateMemory(dev, &bmai, NULL, &big_mb); h_vkBindBufferMemory(dev, big_b, big_mb, 0);
+        VkBuffer ts_copy = new_buf(48, 0xDD);
+        VkBufferCopy full_big = {0, 0, big_sz};
+        uint64_t wall0 = now_ns();
+        cb = new_cb(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+        h_vkCmdResetQueryPool(cb, qp, 0, 3);
+        h_vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, 0);
+        for (int rep = 0; rep < 4; rep++) {
+            h_vkCmdFillBuffer(cb, big_a, 0, 16u << 20, 0x11223344u + (uint32_t)rep);
+            h_vkCmdCopyBuffer(cb, big_a, big_b, 1, &full_big);
+        }
+        h_vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 1);
+        h_vkCmdCopyQueryPoolResults(cb, qp, 0, 3, ts_copy, 0, 16, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        run(cb);
+        uint64_t wall_ns = now_ns() - wall0;
+        uint64_t th[4] = {0};
+        VkResult qr0 = h_vkGetQueryPoolResults(dev, qp, 0, 2, sizeof th, th, 16, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        uint64_t th2[2] = {0x9999, 0x9999};
+        VkResult qr2 = h_vkGetQueryPoolResults(dev, qp, 2, 1, sizeof th2, th2, 16, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        const uint64_t *tc = (const uint64_t *)bytes(ts_copy);
+        double elapsed_ns = th[2] > th[0] ? (double)(th[2] - th[0]) * (double)pdp.limits.timestampPeriod : 0.0;
+        CHECK(qr0 == VK_SUCCESS && th[1] == 1 && th[3] == 1 && th[0] > 0 && th[2] > th[0],
+              "bracketed GPU work produces a strictly positive elapsed GPU interval (%llu -> %llu)",
+              (unsigned long long)th[0], (unsigned long long)th[2]);
+        CHECK(elapsed_ns > 0.0 && elapsed_ns <= (double)wall_ns * 4.0 + 5e7,
+              "GPU timestamp period scales elapsed interval near wall time (gpu=%.3f ms, wall=%.3f ms)",
+              elapsed_ns / 1e6, (double)wall_ns / 1e6);
+        CHECK(tc[0] == th[0] && tc[1] == 1 && tc[2] == th[2] && tc[3] == 1 && tc[5] == 0 && tc[4] == 0xDDDDDDDDDDDDDDDDull,
+              "buffer-copied bracketed timestamps match host results and leave unwritten slot unavailable");
+        CHECK(qr2 == VK_NOT_READY && th2[1] == 0 && th2[0] == 0x9999,
+              "reset leaves unwritten timestamp slot unavailable on host read");
+
+        // 2. Two consecutive submissions advance monotonically.
+        cb = new_cb(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+        h_vkCmdResetQueryPool(cb, qp, 0, 2);
+        h_vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 0);
+        run(cb);
+        cb = new_cb(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+        h_vkCmdFillBuffer(cb, big_a, 0, 16u << 20, 0x55667788u);
+        h_vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 1);
+        run(cb);
+        uint64_t seq[2] = {0};
+        CHECK(h_vkGetQueryPoolResults(dev, qp, 0, 2, sizeof seq, seq, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && seq[0] > 0 && seq[1] > seq[0],
+              "two consecutive submissions produce strictly increasing GPU timestamps (%llu -> %llu)",
+              (unsigned long long)seq[0], (unsigned long long)seq[1]);
+
+        // 3. Timestamps inside an active render pass split and resume cleanly without corrupting draws.
+        cb = new_cb(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+        h_vkCmdResetQueryPool(cb, qp, 0, 2);
+        begin_pass(cb, crp, cfb, 4, 4, VK_SUBPASS_CONTENTS_INLINE);
+        h_vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, 0);
+        h_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, good);
+        h_vkCmdDraw(cb, 3, 1, 0, 0);
+        h_vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 1);
+        h_vkCmdEndRenderPass(cb);
+        h_vkCmdCopyQueryPoolResults(cb, qp, 0, 2, ts_copy, 0, 16, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        run(cb);
+        uint64_t rpt[2] = {0};
+        CHECK(h_vkGetQueryPoolResults(dev, qp, 0, 2, sizeof rpt, rpt, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
+              rpt[0] > 0 && rpt[1] >= rpt[0] && tc[0] == rpt[0] && tc[1] == 1 && tc[2] == rpt[1] && tc[3] == 1,
+              "timestamps inside a render pass resolve in order and agree with buffer copy (%llu -> %llu)",
+              (unsigned long long)rpt[0], (unsigned long long)rpt[1]);
+        download(target, 4, 4, px);
+        CHECK(all_near(px, 16, 255, 128, 0, 255), "render pass with inner timestamps still draws expected colour (first texel %u,%u,%u,%u)", px[0], px[1], px[2], px[3]);
+        h_vkDestroyBuffer(dev, big_a, NULL); h_vkDestroyBuffer(dev, big_b, NULL);
+        h_vkFreeMemory(dev, big_ma, NULL); h_vkFreeMemory(dev, big_mb, NULL);
     }
     printf("Vulkan commands: %d checks, %d failed\n", checks, fails);
     return fails != 0;

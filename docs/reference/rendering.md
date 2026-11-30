@@ -169,6 +169,13 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Fix:** a cube view whose layer count is not a multiple of 6 now takes its layers as cubes when the texture has that many faces (`tex_by_id`; else it is read as a 2D array with a red line).
 - **Found on:** [Pokémon Sword](../../dm/games/0100ABF008968000/README.md) (as the player first walks out of the house).
 
+### A texture view without a target reads as the texture's target
+
+- **Symptom:** faces turned from the sun are dark and tinted by the scene's ambient floor colour, while lit faces look right; the log has `cube binding fallback: texture ID <n> has a 2D descriptor; zero cube bound` for a texture whose NVN target is CUBEMAP, and no `[RED]` line. A shader that writes its cube sample out shows zero.
+- **Cause:** an NVN texture view that sets levels or layers but no target reads with the texture's own target. The host made such a view with the type of the host texture under it, and the host keeps cube textures as 2D arrays ([above](#cube-textures-held-as-6-layer-2d-arrays)): a CUBEMAP texture registered with a view of levels 0 + 7 and layers 0 + 1 became a one-layer 2D array, which `tex_fit` cannot turn into a cube, so the cube slot got the zero cube.
+- **Fix:** `tex_by_id` takes the view's type from `tex_reg_target` (the view's target, else the texture's), so the view is a cube and its one layer counts as a cube ([above](#cube-views-count-their-layers-in-cubes)).
+- **Found on:** Yo-kai Watch 4++ (010086C00AF7C000, 2.2.0; not in the games table yet): its forward shaders take the diffuse ambient light from the 128x128 environment cube map's last level; every house wall facing away from the sun was dark blue (the ambient floor colour), where Eden shows the walls lit. Texture ID 3052 of that game: target CUBEMAP, 128x128, a view of levels 0 + 7 and layers 0 + 1. TotK, Pikmin 4 and Mario + Rabbids Kingdom Battle register cube textures with views of levels only (all six faces): those were 6-layer 2D arrays that `tex_fit` turned into the same cube, and are cubes at once now; a TotK shot with the old type kept looked the same.
+
 ### A 2D texture in a cube slot binds the zero cube
 
 - **Symptom:** `texture type mismatch … declares slot 10 as Metal type 5, texture … is type 3` (undefined reads); the later `[RED] texture type mismatch: shader declares a cube, texture is 2D` could also report an unused conditional input as an error.
@@ -396,8 +403,8 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 
 - **Symptom:** the process ends at once (the window vanishes), with `-[MTLTextureDescriptorInternal validateWithDevice:]` failing an assertion such as `requests 9 mipmap levels, but the dimensions (1, 1, 1) can only support 1`, or `sampleCount must be > 1 for multisample textures`.
 - **Cause:** NVN takes texture fields Metal refuses, and Metal aborts instead of returning nil: more mip levels than the size holds (on NVN the extra levels are 1×1), an array or 3D texture of no layers, more than 2048 layers (a 1D array's layer count is its height, which the size check let through), and sample counts the GPU lacks (an M4 Pro has 1, 2 and 4; NVN also has 8 and 16). A blit at a level the Metal texture lacks is not checked either.
-- **Fix:** `tex_desc` makes such textures with the levels their size holds and one layer for none. Textures of more than 2048 layers, and multisample textures of one sample or of a sample count the GPU lacks, are not made, as textures past Metal's size limits are (fewer samples would leave shaders reading sample indices past the texture). A red line names each case once. Copies and `ReadTexels` at a level the host texture lacks are skipped (`tex_level_ok`). Retail data is within every bound except, possibly, 8- or 16-sample targets.
-- **Found on:** reported by MacNativeGames (`f864eb0`): a mod's 1×1 texture in Tears of the Kingdom declaring 9 levels. No game here is known to reach it; the sample counts (an M4 Pro has 1, 2 and 4, and a multisample texture of one sample aborts) were checked on that Mac while porting the fix.
+- **Fix:** `tex_desc` makes such textures with the levels their size holds and one layer for none. Textures of more than 2048 layers, and multisample textures of one sample or of a sample count the GPU lacks, are not made, as textures past Metal's size limits are (fewer samples would leave shaders reading sample indices past the texture). A red line names each case once. Copies and `ReadTexels` at a level the host texture lacks are skipped (`tex_level_ok`).
+- **Found on:** MacNativeGames (`f864eb0`) reported a mod's 1×1 texture in Tears of the Kingdom declaring nine levels. [Tomodachi Life: Living the Dream](../../dm/games/010051F0207B2000/README.md#found-on-this-game) reaches the mip limit in the retail game. The sample counts were checked on the M4 Pro while porting the fix.
 - **Check:** `t_view_levels` makes each case with Metal's validation layer on: a 1×1 texture of 9 levels, a 3D texture whose depth holds the levels, an array of no layers, a 1D array of 4,096 layers, an 8-sample and a 1-sample multisample texture, and a copy at a missing level.
 
 ### Unreal's texture streaming pool
@@ -466,6 +473,22 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Found on:** Monster Jam Steel Titans 2 (`010051B0131F0000`, update 1.0.2), copies: the landscape's runtime virtual texture renders 264x264 tiles, compresses them to 66x66 RGBA32UI blocks and copies them into a 1386x1386 RGBA32UI texture at the storage of each of its two 5544x5544 BC3 tile caches; the arena floor was black. With the copy fix, on the Mac the caches went from all zero to about 530,000 of their 1.92 million blocks with colour and the floor shows its dirt, tracks and ramps, with no new red line; on an iPhone (deferred encoding on) the copy runs at the arena with no stop, crash or GPU stall, at 30 fps. [DRAGON BALL: Sparking! ZERO](../../dm/games/010035F022078000/README.md), copies into its BC3 tile caches the same way. [Mortal Kombat 11](../../dm/games/0100F2200C984000/README.md) (v1703936, main build `4f7ab1a3eefc7eb20413936e8e37c2e9`), image stores: `BC3CompressTexture` (`main+0xa98960`) dispatches shader `db4c650ed89c46ac`, which writes a 320x270 RGBA32UI image over a 1280x1080 BC3 character portrait; character selection showed colourful static. A contributor's Mac run (Apple M2) with an earlier image-store fix showed the portraits clear (PR #2802).
 - **Check:** `dm/gfx/tests/t_bc_alias.m` under Metal validation (65 checks): a copy into an RGBA32UI alias with no texture lands in the BC3 texture's blocks, makes the alias no texture and is counted, and a second one lands through the reused staging buffer; a copy into a texture over other storage leaves the BC3 texture as it was; an image store into the alias (through `image_prepare` and `bcp_flush`) fills the alias from the BC3 texture first and reaches its blocks byte for byte; a copy into the BC3 texture reaches the alias's texels in its region only; a later store into part of the alias keeps the BC3 copy's blocks; a read-only image binding copies nothing; an image handle relative to the execution pool's base finds the alias; a render pass that clears the alias reaches the BC3 texture when it ends; a registration that changes texture leaves the pair; a second alias made after the BC3 texture was written holds its blocks; an upload into the BC3 texture reaches the alias; a texture clear and a scissored zero clear of the alias reach the BC3 texture's blocks in their regions only. With `DM_NVN_BC_ALIAS=0`, 23 checks fail.
 - **Open:** the upload batch's fills read the other side as the replay's earlier segments left it: a side made and only read in the segment that wrote the other side, before it, reads what the side held before that write (the side's first write fills it again in order, `bcp_before`). Image stores into a texture that has no pair are still not written into storage the CPU can read; a pair's are, through its copy. Not run on an iPhone.
+
+### Cubemap lighting lost through an uncompressed image alias
+
+- **Symptom:** car paint and other reflective surfaces render almost black. The GPU writes BC6H probe blocks through an integer image, but the compressed cubemap sampled by deferred lighting contains zeros.
+- **Cause:** compressed-alias tracking recognized single-layer 2D textures. A cubemap and a 2D array image can have the same block-linear layout, one array slice per face and one RGBA32UI texel per BC6H block. The two Metal textures did not share writes.
+- **Fix:** the existing compressed-alias path recognizes that pair when storage, block geometry, face stride, and mip layouts match. Image writes carry their mip level to the end of the pass or dispatch. The copies use the corresponding mip and faces, and partial copies and clears carry the destination's face range. Initial fills cover the shared subresources.
+- **Check:** `t_bc_alias` checks all six faces at two mip levels under Metal validation. In WRC, the specular probe's BC6H blocks survived the alias replay and reflections returned. The diffuse probe also needed its [source mips shared across sampling targets](#cubemap-mip-writes-through-a-2d-array).
+- **Found on:** [WRC Generations](../../dm/games/0100041018810000/README.md).
+
+### Cubemap mip writes through a 2D array
+
+- **Symptom:** the title cars have reflections, but shadowed body panels, tires, and spectators stay almost black. The 32×32 diffuse cubemap has the same black BC6H block on all six faces.
+- **Cause:** the game renders the top mip of an HDR cubemap and generates the lower mips through a separate 2D array texture over the same storage. The sharing key contained the NVN target, so the cube sampler still read empty lower mips when it generated the diffuse probe.
+- **Fix:** `tex_alias_key` uses the common 2D array backing shape for cubes, cube arrays, and 2D arrays. Layout, mip count, format, and storage still match through the key. Binding a registered view retains its own sampling type.
+- **Check:** `t_upgrade_alias` writes a nonzero mip and face through an array and reads the same bytes through a cube view. WRC's title probe went from one black block repeated 384 times to 159 distinct BC6H blocks, restoring diffuse lighting on the car and the crowd.
+- **Found on:** [WRC Generations](../../dm/games/0100041018810000/README.md).
 
 ### A shorter mip chain lost the uploaded levels
 
@@ -609,6 +632,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Cause:** a whole-level clear and `copy_t2t_draw` (which renders into the destination, [Copies a blit cannot do, drawn](#copies-a-blit-cannot-do-drawn)) need a texture with render-target use.
 - **Fix:** the texture is upgraded to render-target use first, as format views are upgraded (`tex_upgrade`; [Integer views for images a shader declares uint or int](#integer-views-for-images-a-shader-declares-uint-or-int)).
 - **Found on:** [Monster Hunter Rise](../../dm/games/0100B04011742000/README.md) (the clear of a 32x80 packaged texture); [Paper Mario: The Thousand-Year Door](../../dm/games/0100ECD018EBE000/README.md) (a format-converting copy of a 128x128 RGBA8 render target into a packaged RG8 texture, mirrored in Y, as the boat arrives in Rogueport, about frame 10,950: `copy_t2t_draw` declined a destination made without render-target use).
+
+### A usage upgrade invalidates an uploaded texture's cached views
+
+- **Symptom:** early Metal 4 submissions fail with `kIOGPUCommandBufferCallbackErrorPageFault`. `DM_RES_CHECK=1` reports views whose backing textures have left the residency set.
+- **Cause:** the usage-upgrade path in `tex_upgrade` replaced `NvPkg.tex` directly. The package's per-view caches still returned views of the old backing when the descriptor registry refreshed after the upgrade. The deferred release retired the old backing at the fence from the upgrade while later draws and copies still resolved those views.
+- **Fix:** `tex_upgrade` uses `pkg_replace_texture`, the existing replacement path for uploads. It drops both package view caches before changing the backing. The existing serial generation invalidates downstream descriptors, and the existing fence keeps views and the old backing alive for commands already encoded.
+- **Check:** `check_t_upgrade_alias` caches a registered view of an uploaded texture, upgrades its usage and verifies that the cache cannot return the old view for the replacement backing.
+- **Found on:** [SONIC FORCES](../../dm/games/0100111004460000/README.md#found-on-this-game). The Apple M6 faulted during boot. A residency trace matched four released backing textures to views still used by the game.
 
 ### A texture upgrade while a draw binds its arguments ends the pass
 
@@ -910,7 +941,7 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 
 - **Symptom:** text a game renders into textures for the title and the menus comes out upside down, while the scene looks right.
 - **Cause:** a game that never calls `nvnDeviceSetWindowOriginMode` keeps NVN's default, lower-left (OpenGL), where NDC y = -1 lands on a render target's first memory row. Read as upper-left, every texture the game renders and samples came out flipped and cancelled out, but not the text, and the game copies the frame with `MIRROR_Y`.
-- **Fix:** viewport and scissor rectangles, fragment coordinates, copies and texture coordinates address the same memory rows in both conventions, so the host flips the direction inside the viewport (negative viewport height, using its [recorded device origin](#viewport-origin-belongs-to-the-recording-device)) and flips the window image at present and in raw screenshots (`g_origin_ll` in `nvn_mtl.m`). Facing also follows the [raster flip captured at queue initialization](#queue-initialization-captures-the-raster-origin).
+- **Fix:** viewport and scissor rectangles, fragment coordinates, copies and texture coordinates address the same memory rows in both conventions, so the host flips the direction inside the viewport (negative viewport height, using its [recorded device origin](#viewport-origin-belongs-to-the-recording-device)) and flips the window image at present and in raw screenshots when the [queued frame has a lower-left origin](#window-origin-belongs-to-the-presented-frame). Facing also follows the [raster flip captured at queue initialization](#queue-initialization-captures-the-raster-origin).
 - **Found on:** [The Legend of Zelda: Link's Awakening](../../dm/games/01006BB00C6F0000/README.md); the six games before it all switch to upper-left.
 - **Note:** the window's Y-direction system register under this origin is open ([Open: the window Y-direction register `SR_Y_DIRECTION`](shaders.md#open-the-window-y-direction-register-sr_y_direction)); the OpenGL layer renders through this origin ([GL orientation through the lower-left origin](#gl-orientation-through-the-lower-left-origin)), and Absolum combines it with a viewport swizzle ([Viewport swizzles applied as a flipped viewport](#viewport-swizzles-applied-as-a-flipped-viewport)).
 
@@ -930,6 +961,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Check:** `t_queue_origin` tests full and compact records, later origin changes, a second recording device, independent viewport updates, retained queue state, implicit and legacy viewports, culling, facing, asymmetric pixels, negative-Y swizzles and the projective sample proof. On Apple M6 / macOS 27.2 / Xcode 27.2, 3,072 of 13,839 checks fail on unchanged main; all 13,839 pass with the correction in each encoder mode. `t_capture` checks the origin's layout and relocation, accepts the complete earlier format-2 layout and rejects format 1 and incomplete layouts.
 - **Found on:** Deathsmiles II's `NvnVideoRenderer`, reported by hada0127 in [issue #593](https://github.com/seedds/nxnative/issues/593#issuecomment-6628114255). Its movie device keeps the default lower-left origin while submitting to the game's upper-left device queue.
 - **Open:** Deathsmiles has no repository profile; its current-build movie and iOS confirmation remain open. The issue's separate idle VideoToolbox session failure and the remaining game bring-up are not resolved by this change.
+
+### Window origin belongs to the presented frame
+
+- **Symptom:** the startup movie displays upright, then the entire title screen and menu are vertically flipped after another NVN device initializes.
+- **Cause:** initializing a device set the host's global origin to NVN's lower-left default. The presenter took that value from the most recently initialized device, although the window still belonged to the first device with upper-left origin.
+- **Fix:** retain the device from the window builder and record its origin with each queued frame. The display and screenshot encoders use that frame's value through both queue stages. OpenGL supplies lower-left origin and Vulkan supplies upper-left origin for their external swapchain images.
+- **Check:** `t_present_crop` holds replay while a second device initializes and the first device's origin and crop change. It checks the queued frame and the next frame, plus lower-left image output on Metal.
+- **Found on:** [Danganronpa V3: Killing Harmony Anniversary Edition](../../dm/games/010063F014176000/README.md). See also [Depth mode belongs to the program's device](shaders.md#depth-mode-belongs-to-the-programs-device).
 
 ### The residency set committed before a present
 
@@ -1375,8 +1414,17 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 ### Vertex formats Metal lacks
 
 - **Symptom:** `vertex attribute format … not mapped` (printed once).
-- **Cause / Fix:** Mario uses `RGB10A2SN` (0x69) → `MTLVertexFormatInt1010102Normalized`. Unmapped formats fall back to a 4-component read and print the line once. The integer-read-as-float formats (`*_UI2F` / `*_I2F`, 0x51–0x68), which Metal has no vertex format for, are converted on the CPU at replay like the other conversions (`vconv_i2f`).
+- **Cause / Fix:** Mario uses `RGB10A2SN` (0x69) → `MTLVertexFormatInt1010102Normalized`. Unmapped formats fall back to a 4-component read and print the line once. Signed/unsigned 8- and 16-bit integer-read-as-float formats (`*_UI2F` / `*_I2F`, 0x51–0x68) use [native integer-to-float vertex fetch](#native-integer-to-float-vertex-fetch) when eligible; 32-bit formats and ineligible routes stay pulled or on the CPU fallback (`vconv_i2f`).
 - **Found on:** [Super Mario Bros. Wonder](../../dm/games/010015100B514000/README.md) (`RGB10A2SN`); [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) has an `RG8_UI2F` attribute.
+
+### Native integer-to-float vertex fetch
+
+- **Symptom:** 8- and 16-bit integer-read-as-float vertex attributes (`*_UI2F` / `*_I2F`, 0x51–0x68) routed through software vertex pulling (`pull_pso`) or CPU conversion (`vconv_bind` / `vconv_fill`) even though Metal's fixed-function stage-in supports numeric conversion of 8- and 16-bit integer formats into `float4` with `(0, 0, 0, 1.0)` padding.
+- **Cause:** `vconv_wanted` unconditionally rejected all `vconv_i2f` formats, and `vfmt_for_ct` refused integer `MTLVertexFormat` values on float inputs.
+- **Fix:** `vin_on` returns shared routing flags (`VIN_SHADOW`, `VIN_NATIVE_I2F`) used consistently by `pso_desc`, `pull_conversion` and `vconv_bind`. Eligible 8- and 16-bit i2f formats feed declared `float4` inputs directly (or a usable `float4` shadow of an integer input), while `vfmt_for_ct` admits integer formats on float inputs only for explicit 8/16-bit i2f formats so ordinary integer formats keep their bit-preserving path. 32-bit i2f formats (which Metal stage-in rejects on float inputs), integer inputs without a usable float shadow, capture / geometry / rasterizer-discard entries (`tf != 0`) and `DM_NVN_VCONV_CPU=1` retain pulling or CPU conversion; `vconv_fill` also adds a decode-once loop for i2f formats when CPU fallback runs.
+- **Check:** `t_pull` (`MTL_DEBUG_LAYER=1`, normal and `DM_NVN_VCONV_CPU=1`: 3,720 checks) verifies production `pso_desc` / `bind_vbufs` / `vconv_bind` GPU readback across 264 routing scenarios (all 24 i2f formats, `float4`/`uint4`/`int4` inputs, vertex/constant/divisor stepping, mixed native/CPU slots, 7 fallback states and ordinary-integer controls), `pull_conversion` selection, and unaligned / stride-0 `vconv_fill` output; `t_float_pad`, `t_vin`, `t_vconv_keep`, `t_draw_cache` and `t_geometry` pass.
+- **Measured:** synthetic real-Metal A/B on Apple M4 Pro (140,880 vertices/frame of `RGBA8_I2F` `0x64` beside `RGB32F`, `RGBA16F` and `RG16F`, 40 interleaved runs): native stage-in vs `pull_pso` cut encode time by 4.5%–7.1% (14.4 → 13.8 µs at 120 draws; 52.0 → 48.3 µs at 600 draws) and submit+GPU time by 9.4%–20.2% (205.3 → 185.9 µs; 290.4 → 231.8 µs); decode-once `vconv_fill` cut the residual CPU conversion by 10.3% (69.9 → 62.7 µs). Current-`main` in-game A/B on [Tears of the Kingdom](../../dm/games/0100F2C0115B6000/README.md) / [Breath of the Wild](../../dm/games/01007EF00011E000/README.md) and iPhone validation remain open.
+- **Found on:** [The Legend of Zelda: Tears of the Kingdom](../../dm/games/0100F2C0115B6000/README.md) (PR #1005: four float-input vertex shaders using `RGBA8_I2F` `0x64`) and [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) (`RG8_UI2F` `0x57`).
 
 ### Long vertex ranges in the CPU conversion
 
@@ -1666,6 +1714,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Fix:** such a copy, either way between the two formats, goes through a staging buffer kept from copy to copy: the 32-bit float depth is copied out of the source with `MTLBlitOptionDepthFromDepthStencil` and into the destination's depth plane the same way (`nvn_mtl.m`, the texture copy).
 - **Found on:** [EA SPORTS FC 27](../../dm/games/0100C49025D3E000/README.md) (Frostbite): from the title on.
 
+### Copies between 2D textures and 3D texture planes
+
+- **Symptom:** the host reports a 32×32×1 texture-to-texture copy as unimplemented with matching formats and 3D 0→1.
+- **Cause:** the NVN replay rejected copies whenever only one of the textures was 3D. Metal's region-copy command accepts these copies one plane at a time.
+- **Fix:** the replay addresses a 3D plane through the origin's z coordinate and a 2D array layer through the texture slice. Matching-size, matching-format regions use the normal blit path.
+- **Check:** a Metal 4 round trip from 2D to depth plane 2 and back matched the source bytes under Metal API validation.
+- **Found on:** [WRC Generations](../../dm/games/0100041018810000/README.md), during startup.
+
 ### Depth plane copies on the encode thread
 
 - **Symptom:** `FATAL deferred encoding: DmRecEnc has no stand-in for -copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:` with Metal encoding on its own thread (`DM_NVN_ENC_THREAD=1`, the default on iOS), at the first [depth plane copy](#depth-plane-copies-between-depth-formats).
@@ -1745,10 +1801,10 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 
 ### Missing required functions at the render pipeline API
 
-- **Symptom:** Metal can abort on a nil vertex, mesh or mesh fragment function when the host builds a pipeline through `MTLDevice`.
+- **Symptom:** Metal can abort on a nil compute, vertex, mesh or mesh fragment function when the host builds a pipeline through `MTLDevice`.
 - **Cause:** the device API validates its descriptor before returning a pipeline or an error. An unavailable shader function can leave a required descriptor member empty. Native mesh depth passes need the empty fragment function from `mtk_nop_fragment`.
-- **Fix:** `dev_rps` and `dev_mps` return a pipeline error before calling Metal when a required function is missing. Vertex depth-only passes can still omit their fragment function, and a mesh pipeline can still omit its object function.
-- **Check:** `t_pso_warm` with Metal API validation reproduces the nil vertex abort before the guard and verifies a returned error for missing vertex, mesh and mesh fragment functions after it. It also builds and draws valid native mesh pipelines and builds a depth-only mesh pipeline.
+- **Fix:** `dev_cps`, `dev_rps` and `dev_mps` return a pipeline error before calling Metal when a required function is missing. Vertex depth-only passes can still omit their fragment function, and a mesh pipeline can still omit its object function.
+- **Check:** `t_pso_warm` with Metal API validation reproduces the nil vertex abort before the guard and verifies a returned error for missing compute, vertex, mesh and mesh fragment functions after it. It also builds and draws valid native mesh pipelines and builds a depth-only mesh pipeline.
 - **Found on:** examined after the [Ocarina of Time compiler failures](../../dm/games/0400486024DEC000/README.md#mesh-compiler-workaround-validation). The fresh-start assertion logged in [#2825](https://github.com/seedds/nxnative/issues/2825#issuecomment-6983139176) occurs inside Metal's archive lookup after the host presents a complete Metal 4 descriptor. The device API checks cover a separate failure path.
 
 ### A pipeline compile crashes while an archive period is written
@@ -1758,6 +1814,24 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Fix:** a workaround for Metal's race, `ser_begin` / `ser_compile_begin` in `nvn_mtl.m`: a serialization waits for the compiles under way and holds new ones back until it is written, the writer first. It waits at most 2 s (`SER_WAIT_MS`) for those under way: a compile that does not return must not stop every later one behind the waiting write (`t_pso_stall`'s held compile), so the write then goes ahead beside it, with a line in the log. Every compile of the archive's paths (`arch_capture`, `arch_capture_cs`, captured or plain) goes through it. A compile held back waits for one write, which in play is a period of the bases since the last flush. The write's log line counts the compiles held back and their time. During bulk prebuild and prepare (`mtl_pso_prebuild_tool`, `prepare_prebuild`, `warm_prepare`, macOS only, `ARCH_SER_BATCH = 4`; `1` on iOS to bound Jetsam memory), full `ARCH_PERIOD_MAX` rollovers release their compiler once drained, queue up to 4 completed serializers without stalling workers between periods, and serialize the wave concurrently under one `ser_begin` barrier — keeping the `#2513` compile-vs-serialize exclusion intact while cutting write stalls and keeping Metal's binary cache warm across each wave ([#3243](https://github.com/seedds/nxnative/issues/3243)). The redundant `g_arch_new >= 1000` flushes in `pso_prebuild` and `pre_warm_lists` are removed so periods fill to `ARCH_PERIOD_MAX` (2,000).
 - **Check:** Super Mario Party's prebuild of 39,111 pairs, which had crashed three times out of three on an M4 Pro (macOS 27.2) after 4,000 to 22,000 pairs, ran through twice: 39,111 bases in 867 and 773 s, 21 files each, the writes 7 to 52 s for about 2,000 bases. The writes held the 14 workers' compiles back for 5,582 and 3,965 s of their time in all: 45 and 51 pairs a second against about 60 before (the crashed run's pace up to 22,000), 15 to 25% slower, the price of not crashing. The 2 s wait never ran out. With bounded-wave parallel serialization (`t_pso_archive --batch-wave`), Kirby's Dream Buffet (3,656 pairs, M4 Pro, macOS 27.2.1, alternating 3-run median on internal SSD) dropped from 26.60 s (3 files, 275.0 MB, 10.33 s serial writes, 113.2 worker-seconds held, peak footprint 324.7 MB) to 21.88 s (−17.7%; 2 files, 264.7 MB, 6.07 s parallel wave, 0 worker-seconds held, peak footprint 390.6 MB), with all 3,656 bases verified by the baseline host.
 - **Found on:** Super Mario Party (`010036B0034E4000`, no profile yet), [#2513](https://github.com/seedds/nxnative/issues/2513); one crash report of another prebuild the same day had the same two threads.
+
+### The prebuild dropped a finished period behind one slow compile
+
+- **Symptom:** a pipeline prebuild (`DM_PSO_PREBUILD=tool`: the NSP script, `regress.py check`) logs `pipeline archive: N compiles still under way after 2000 ms (M plain)` and `a flush period with M unfinished plain compiles is not written` when a slow compile overlaps an archive write. Before offline recovery (`01439b0fe`), those finished pipelines were lost until the next start (`pipeline prepare: … bases 1587 compiled, 8 from the archive`); with recovery and 4-period wave batching (`4d62497cb`), dropping a wave forces single-threaded `arch_pkg_recover` retries of up to 8,000 pipelines (bloating prebuild time and leaving extra partial files) and still loses unkeyed pipelines, while a slow captured compile (`plain == 0`) lets serialization proceed beside it and risks the `#2513` Metal race.
+- **Cause:** `ser_begin`'s wait for compiles under way gives up after `SER_WAIT_MS` (2 s, [above](#a-pipeline-compile-crashes-while-an-archive-period-is-written)). Apple Metal requires compile-vs-serialize exclusion (`#2513`) and only reports compiler-service death when a compile returns (`#2825`), while legitimate compute and mesh compiles routinely exceed 2 s (up to 40 s on M1) and buggy shaders can hang (`#294`). The 2 s bound keeps interactive play and in-app prepare moving; the offline prebuild tool plays nothing and exits after its last write.
+- **Fix:** two changes in `g_pre_tool` (play and in-app prepare are unchanged):
+  - **Root-cause fix (direct archive capture):** on an archive miss in `g_pre_tool`, `cps_new_b` and `mtk_build` capture directly on the worker thread via `arch_capture_cs` / `arch_capture` instead of compiling twice (first via `MTLDevice` `dev_cps` / `dev_mps`, a plain compile whose pipeline `warm_task` immediately discards, and then serially on `arch_harvest_q`). That eliminates the double compilation, the serial harvest bottleneck, and `dev_cps` / `dev_mps` as a source of `g_ser_plain` plain compiles during `pre_warm_lists`.
+  - **Bounded workaround (120 s tool wait):** because other plain compiles (`dev_fn`, fallbacks, `PSO_WHOLE`) and multi-second captured compiles still occur under Apple Metal's `#2513` / `#2825` / `#815` / `#294` constraints, `ser_begin` and `fn_claim` (`fn_wait_ms`) wait up to `SER_TOOL_WAIT_MS` (120 s; tests may adjust `g_ser_wait_ms`, `g_ser_tool_wait_ms` and `g_fn_wait_ms`) in `g_pre_tool` instead of 2 s, so multi-second compiles complete cleanly without dropping waves or falling back to unarchived plain compiles, while a permanently hung compile still cannot hold the tool forever.
+- **Check:** `make -C dm/gfx/tests GAME=<id> check_t_pso_archive`: `tool_write_waits_for_compiles` verifies the 2 s / 120 s defaults, play timing out at `g_ser_wait_ms`, the tool waiting past play's bound, the tool timing out at `g_ser_tool_wait_ms`, and `fn_wait_ms` in `g_pre_tool`; `compute_pipelines` and `mesh_pipelines` hold `arch_harvest_q` blocked and verify that `cps_new` and `mtk_build` capture directly under `g_pre_tool` and serve the next start from the archive. `regress.py check` on M3 Max against `25c5566a` ([PR #3491](https://github.com/seedds/nxnative/pull/3491)) and on M4 Pro against current `main`.
+- **Found on:** [Donkey Kong Bananza](../../dm/games/040074A01BF12000/README.md#found-on-this-game) (M3 Max, `regress.py check` 2026-11-20 and [PR #3491](https://github.com/seedds/nxnative/pull/3491)): a compute compile running past 2 s dropped a finished period of 1,663 pipelines.
+
+### The prebuild's own flushes left files the next start compacts
+
+- **Symptom:** the first start after a pipeline prebuild (`DM_PSO_PREBUILD=tool`: `regress.py check`, the NSP script's run folders) spends its prepare step recapturing bases (`bases … from the archive (N of them captured again for the compaction)`, prepare 119–400+ s on Mario Kart World, Donkey Kong Bananza and Ocarina of Time), sometimes followed by `[RED] pipeline archive: compaction left the old files`. The prebuild's log shows a run of partial `written to <seq>-<count>.mtl4a` files of 500 to 1,500 pipelines each.
+- **Cause:** even after `4d62497cb` removed the 1,000-capture flushes and added 4-period wave batching (`g_arch_batching`), `pre_warm_lists` runs with `g_warm_running == 0` and no window (`mtl_has_window() == 0`). Every new base built in `pso_build_ex` and every compute or task/mesh capture in `arch_harvest` arms the 10 s `ARCH_FLUSH_TIMER` (`arch_note_new`). Because `ARCH_FLUSH_TIMER` was neither suppressed nor batchable, it fired every 10 s during `pre_warm_lists`, writing partial tier-3 files (over `PSO_ARCH_COMPACT`, triggering compaction on the next start) and bumping `g_arch_flush_gen` / draining `g_arch_batch` mid-wave.
+- **Fix:** `arch_hand_over` ignores `ARCH_FLUSH_TIMER` whenever `g_pre_tool || atomic_load(&g_arch_batching) > 0`, so bulk prebuild and prepare waves hand periods over only when full (`ARCH_PERIOD_MAX`, `arch_flush_full`, batched up to `ARCH_SER_BATCH`) and flush the remainder at pass end (`arch_flush_wait`).
+- **Check:** `make -C dm/gfx/tests GAME=<id> check_t_pso_archive check_t_pso_prewarm check_t_pso_warm` (`t_pso_archive --active-flush` checks that `ARCH_FLUSH_TIMER` writes nothing under `g_pre_tool` or `arch_batch_begin()` while pass end writes the capture; `t_pso_archive --batch-wave` checks that the timer neither drains parked periods nor bumps `g_arch_flush_gen`); `regress.py check` on M3 Max against `25c5566a` ([PR #3491](https://github.com/seedds/nxnative/pull/3491)).
+- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game) (M3 Max, `regress.py check` 2026-11-20 and [PR #3491](https://github.com/seedds/nxnative/pull/3491)).
 
 ### A timed archive write stalls active presentation
 
@@ -1983,6 +2057,13 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Check:** `make -C dm/gfx/tests GAME=010015100B514000 check_t_copy_alias` exercises two no-copy buffers over one allocation, physical-to-virtual, virtual-to-physical and virtual-to-virtual sparse aliases, copies, inline updates and both fill paths, within one encoder and across encoder boundaries, with direct and deferred encoding and Metal validation. On an M4 Pro, the original host failed 37 of 101 checks; [PR #200](https://github.com/seedds/nxnative/pull/200) alone left 24 failures from missed intra-encoder sparse dependencies; the complete fix passes all 101 in both encoding modes.
 - **Found on:** synthetic regression using the sparse mapping mechanism of [Monster Hunter Rise](../../dm/games/0100B04011742000/README.md); the game and iPhone have not been rerun for this change. The no-copy buffer failure was reported by MacNativeGames (`803128e`) in PR #200 and reproduced here.
 
+### Indexed geometry uploads inside a render pass
+
+- **Symptom:** Indexed sprite draws alternate with small buffer copies. A pass dump shows hundreds of one-draw passes on the same attachments, and GPU time increases sharply with resolution.
+- **Cause:** The first NVN buffer-to-buffer copy after a draw ended the Metal render pass to open a copy encoder. Uploading the next draw's vertices and indices forced the preceding draw to store its color and depth attachments, then the next draw loaded them again.
+- **Fix:** The shared NVN renderer can bind a direct indexed triangle draw to the upload sources and issue the original copies in order when the pass ends. It checks the actual index and vertex ranges and the shader's other resource reads. A partial overwrite, an unresolved dependency, a sparse mapping, or a consumer that needs the destination in memory takes the ordered copy path. The batch also ends before a source can be overwritten. The Metal regression `t_draw_upload` checks pixels from distinct uploads in one pass, final buffer contents, and copy dependencies.
+- **Found on:** [Graveyard Keeper](../../dm/games/0100B6800B5C8000/README.md#frame-rate).
+
 ### Inline uniform updates inside a render pass
 
 - **Symptom:** many render passes with one draw each and high submit time: Metroid Dread's cutscene frames had about 180 passes with one draw each (about 5 ms of submit time per frame on the Mac).
@@ -2066,9 +2147,12 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 
 - **Symptom:** sunlit surfaces stay clipped to white while shaded areas look right; gamma changes do not help. The exposure's average and adapted luminance targets contain NaN, which persists across frames.
 - **Cause:** The game records no NVN barrier between the 256-bin histogram clear and its atomic fill. Both use the same 1,024-byte storage buffer. Metal can run them concurrently, so a late clear can erase counts the fill has added. A short histogram can take the reducer's percentile search past bin 255. Static inspection of the SDK used by 4.04b (NintendoSDK 15.3.0, `d5a1029a57d8cd4fdf4eacad87b0cfd09`) found no unconditional wait between ordinary compute dispatches. The launch routine waits for idle when reusing its compute arena. The SDK 10.4 in the local 3.7 shows the same pattern.
-- **Fix checked on 3.7:** An opt-in NSO rewrite inserts the missing `nvnCommandBufferBarrier(0x21)` just before the game's histogram fill, using the same command-buffer lookup and barrier flags as the game's call before reduction. The host replays both. The patch is bound to the verified 3.7 main build. The corresponding site in 4.04 needs its own verification.
-- **Workaround for 4.04d:** `DM_NVN_DISPATCH_BARRIER=full` restored finite luminance (about 1.4–1.6) and exposure at 60 fps on the reporter's M2 Pro (macOS 27.2.1). Inferring dependencies from bound storage ranges can serialize independent work that shares a buffer, as seen in [Kirby Air Riders](frame-rate.md#compute-dispatches-that-wait-for-each-other).
-- **Found on:** [The Witcher 3](../../dm/games/0100A0800E9C4000/README.md), [issue #3048](https://github.com/seedds/nxnative/issues/3048). The registered 4.04b contains the same five exposure shaders as the reported 4.04d.
+- **Fix:** engine-wide `MATCH_STUBS` in `dm/tools/engine_patches.py` (`REDengine 3 luminance histogram clear barrier`), applying automatically to any matching REDengine 3 build (registered or provisional):
+  - **4.04:** matches `ClearBuffer` (`0xbc` bytes, sole compute buffer clear, called only by eye adaptation) and `Barrier0x21` (`0x28` bytes, 0-arg `void` tail-call wrapper for `nvnCommandBufferBarrier(cmd, 0x21)`) and replaces `ClearBuffer`'s final `ret` (`+0xb8`) with `b Barrier0x21`. Checked live on Mac (`0100E67012924000` 4.04b, Kaer Morhen bathtub scene): barriers rose from 300 to 600 per 300 frames (clear → barrier → fill → barrier → reduce), exposure blow-out disappeared, zero loop-cap hits, 60 fps (`GPU p50 5.02–5.22 ms`).
+  - **3.7:** matches the inlined `0xd42c`-byte eye-adaptation function (position-independent replacement for the earlier build-bound `histogram_37.py`) and calls `nvnCommandBufferBarrier(0x21)` before dispatching the fill. Verified offline on `0100E67012924000` v0 (`ef9887f9…`) and matches `0100BFE00E9CA000` 3.7 (`4ffb62f1…`).
+- **Diagnostic override / why not host-side:** `DM_NVN_DISPATCH_BARRIER=full` also restores finite luminance (about 1.4–1.6) at 60 fps on M2 Pro (macOS 27.2.1), but inferring dependencies from bound storage ranges serializes independent work that shares a buffer, as seen in [Kirby Air Riders](frame-rate.md#compute-dispatches-that-wait-for-each-other).
+- **Open:** reporter retest on 4.04d (`01003D100E9C6000`) to confirm whether its `ClearBuffer`/`Barrier0x21` match the 4.04b fingerprints.
+- **Found on:** [The Witcher 3: Wild Hunt — Complete Edition](../../dm/games/0100A0800E9C4000/README.md), [The Witcher 3: Wild Hunt](../../dm/games/0100E67012924000/README.md), [issue #3048](https://github.com/seedds/nxnative/issues/3048).
 
 ### Compute bindings prepare texture copies before the dispatch encoder
 
@@ -2265,6 +2349,30 @@ The Vulkan layer (`dm/gfx/vk/hle_vk.m`) was written for Hades. Super Mario Galax
 - **Fix:** `DM_VK_CAPTURE=<dir>` writes the modules; `vk_shaders.py` reads capture folders like a RomFS; `fix_strides` copies the stride onto the type before translating.
 - **Found on:** [Super Mario Galaxy](../../dm/games/010099C022B96000/README.md) (3,089 modules, 4,535 pipelines).
 
+### Vulkan shader modules with multiple entry points
+
+- **Symptom:** `vk_shaders.py` stops when an SPIR-V module contains both a vertex and a fragment entry named `main`.
+- **Cause:** the shader table and the host assumed one shader per module hash. SPIRV-Cross can also keep interface variables used by functions belonging to an unselected entry, which can give the translated stage two outputs at the same Metal location.
+- **Fix:** isolate each entry, use SPIRV-Tools to remove the other entries' dead functions and variables, then translate these separately. The table keeps the original module hash and records each Metal function by stage and entry name. The host selects that row when creating a pipeline. Single-entry libraries retain their existing format.
+- **Check:** `test_vk_shaders.py` translates a module whose two stages share a name and whose outputs share a location.
+- **Found on:** [Nintendo 64 – Nintendo Classics](../../dm/games/0100C9A00ECE6000/README.md).
+
+### Vulkan shaders in Hovercraft title archives
+
+- **Symptom:** a title runs with audio, but the Vulkan log reports an unavailable fragment shader and skips the draws that use it.
+- **Cause:** the shader is a separate record inside that title's zlib-compressed `.dtz` archive. Donkey Kong 64's runtime module matched all 66,860 bytes of one record in the archive.
+- **Fix:** read the archive's record name and payload length. Translate complete SPIR-V records alongside loose shaders, using their original hashes.
+- **Check:** `test_vk_shaders.py` checks that a valid shader record is read and a truncated one is rejected.
+- **Found on:** [Nintendo 64 – Nintendo Classics](../../dm/games/0100C9A00ECE6000/README.md).
+
+### Vulkan scaled depth blits
+
+- **Symptom:** `unsupported vkCmdBlitImage format or region` for a nearest depth-only blit between same-format depth-stencil images of different sizes.
+- **Cause:** the render-pass transfer path handled only color. A Metal texture copy cannot scale depth.
+- **Fix:** read the nearest source texel and write its depth through a depth-only render pass. The destination stencil stays intact.
+- **Check:** `t_vk_cmds` verifies both aspects of the destination with Metal validation.
+- **Found on:** [Nintendo 64 – Nintendo Classics](../../dm/games/0100C9A00ECE6000/README.md), scaling `D24_UNORM_S8_UINT` from 960 × 720 to 320 × 240.
+
 ### Vulkan shaders in UCFB archives
 
 - **Symptom:** the packer falls back to Vulkan startup capture for a game that ships its shaders in `.lvl` archives. Shaders for scenes reached after startup are absent from the resulting library.
@@ -2285,6 +2393,14 @@ The Vulkan layer (`dm/gfx/vk/hle_vk.m`) was written for Hades. Super Mario Galax
 - **Cause:** SPIRV-Cross binds the push constant block at `buffer(0)`, where the first renumbered uniform buffer goes.
 - **Fix:** the translator moves it to the next free buffer slot (`p:0.0=<slot>` in the table) and the replay sets the recorded bytes there (`setVertexBytes` / `setFragmentBytes`, the pipeline layout's range).
 - **Found on:** [Super Mario Galaxy](../../dm/games/010099C022B96000/README.md).
+
+### Vulkan push descriptors
+
+- **Symptom:** the library crashes on the first render pass after `vkGetDeviceProcAddr` returns null for `vkCmdPushDescriptorSetKHR`.
+- **Cause:** the host had no push-descriptor command. The guest's dispatch thunk at `main+0x805130` branches through that null slot when recording a draw.
+- **Fix:** advertise `VK_KHR_push_descriptor` and record descriptor snapshots owned by the command buffer. Incremental writes and template writes reuse descriptor conversion and binding. Compatible layouts preserve untouched entries. Resetting the command buffer releases the snapshots. [Vulkan descriptor-set specification](https://docs.vulkan.org/spec/latest/chapters/descriptorsets.html#descriptorsets-push).
+- **Check:** `t_vk_desc` checks snapshots, updates across compatible layouts, graphics and compute bind points, and reset.
+- **Found on:** [Nintendo 64 – Nintendo Classics](../../dm/games/0100C9A00ECE6000/README.md).
 
 ### Descriptor arrays bound to consecutive slots
 
@@ -2987,6 +3103,20 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Found on:** LAYTON'S MYSTERY JOURNEY, v65536 ([PR #2955](https://github.com/seedds/nxnative/pull/2955)).
 - **Check:** `t_gl_imports` checks a padded two-row RG allocation, a byte-swapped 16-bit RED subimage, and float RG uploads into normalized and floating-point storage.
 
+### GL named textures and uniforms
+
+- **Symptom:** after the NVN intro, the game starts an EGL context and crashes at `pc=0`, `lr=main+0xcd2f4` in Shantae 1.0.1. With `DM_GL_STUBS=1`, the first missing call is `glTextureImage2DEXT`. The menu and game renderer also call missing named texture, uniform and primitive restart functions.
+- **Cause:** `eglGetProcAddress` returned null for entry points absent from the host's table. The load at `main+0xcd2c4` reads the `glTextureImage2DEXT` pointer from the loader's table. The next indirect call passes a texture name from `glGenTextures` and the AArch64 guest's pixel type and data pointer in two stack slots.
+- **Fix:** the EXT image call initializes the named texture and shares the bound-texture upload path without changing the unit's binding. The core named texture operations share the sampler-parameter and texel-buffer code. `glProgramUniform*` passes the destination program to the existing uniform writer. Programmable primitive restart splits an indexed draw at the specified index before adding the base vertex. Non-indexed draws and the existing fixed-index path retain their respective behavior.
+- **Found on:** [Shantae](../../dm/games/0100430013120000/README.md), which uses NVN for the intro and OpenGL for the Carbon Engine shell and game.
+
+### GL texture dimensions outside the supported range
+
+- **Symptom:** selecting the original mode in Shantae aborts in `teximg_impl` with `[gl] out of memory 11283641812889109505`, called by `glTexImage2D` from `main+0xeb9d0`.
+- **Cause:** the game supplies invalid image dimensions. A failing image load in the same renderer leaves its dimensions unset. `glTexImage2D` passed the dimensions to pixel conversion before checking the supported size, so `pixels_convert` tried to allocate the invalid area.
+- **Fix:** `glTexImage2D` records `GL_INVALID_VALUE` for negative or oversized dimensions and invalid levels before pixel conversion. The texture's previous contents and bindings are preserved.
+- **Found on:** [Shantae](../../dm/games/0100430013120000/README.md). `t_gl_imports` also exercises the import with oversized dimensions and checks that the previous texture remains intact.
+
 ### GL textures, swizzles and uploads
 
 - Textures are made on first use from the levels given so far (Digimon's loader defines them level by level). An upload into a texture a pending command buffer may still read is a blit in command order; any other is a CPU write. Metal reads a channel a format lacks as 0 (alpha 1) as GL does, so only luminance / alpha formats get a swizzle: Metal refuses a swizzle on a texture that can be a render target (`Texture swizzling is not compatable with MTLTextureUsageRenderTarget`, Digimon's first story scene).
@@ -3108,3 +3238,11 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Cost:** measured on [Hades](../../dm/games/0100535012974000/README.md) (`0100535012974000`, Vulkan, title screen) in native fullscreen (`3456x2168`, built-in ProMotion display switched to fixed 60 Hz, 60 Hz display link at frame latency 1, `DM_PRESENT_LATCH` and `DM_PRESENT_DRAIN` on) on an Apple M4 Pro (`Mac16,7`, macOS 27.2.1), settled ticks 900–1800: `DM_MAC_COMPOSITED=0` (`opaque=YES`) held 32.6 ms p50 (32.8–32.9 ms p95) game-enqueue-to-screen latency and 0.115 ms p50 (0.323 ms p95) present command buffer GPU time; `DM_MAC_COMPOSITED=1` (`opaque=NO`) rose to 49.4–49.6 ms p50 (49.9–50.0 ms p95) (+16.9 ms / one 60 Hz frame, matching WindowServer compositing) and 0.324 ms p50 (1.097 ms p95) present GPU time, both holding 60.0 fps with zero merged drops. Scoping to mirrored fullscreen avoids this latency and GPU overhead on unmirrored displays.
 - **Check:** `make -C dm/host/tests build/t_front_present && dm/host/tests/build/t_front_present` (24 checks across env parsing, auto/forced modes, and fullscreen/mirror transitions), `t_present_crop` (166 checks on M4 Pro Metal GPU including zero-alpha swapchain inputs on classic and Metal 4 bilinear/minified paths), and `regress.py check` (full) on Hades (`0100535012974000`: PASS, 59.8 → 60.0 fps, bit-exact screenshots, 0 new RED). Open: physical mirrored-HDMI retest of automatic `CGDisplayIsInMirrorSet` detection on an affected M4 Pro / M5 Pro TV setup, confirmation of whether the original reporter's setup was mirrored or extended-primary, and whether `framebufferOnly = NO` alone avoids the artifact without leaving Direct-to-Display.
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game) ([issue #1821](https://github.com/seedds/nxnative/issues/1821); causal live-toggle diagnosis by C3SB, confirmed by MPE02).
+
+### Depth-writing fragment shaders in passes without a depth attachment
+
+- **Symptom:** on the classic `MTLDevice` pipeline path (the iOS default, `DM_PSO_MTL4=0` on Mac, or runs with Metal GPU frame capture enabled), pipeline creation fails with `[RED] failed to create render pipeline (...): depthAttachmentPixelFormat is not valid and shader writes to depth` (and the same during prewarm), and draws using those shaders (such as the 3D scene) are skipped. Metal 4 pipelines (`DM_PSO_MTL4=1`) do not fail.
+- **Cause:** NVN / Maxwell permits a fragment shader that outputs `gl_FragDepth` (`[[depth(any)]]`, `greater`, or `less`) to draw into a render pass with no depth attachment, silently discarding the depth write. `MTL4RenderPipelineDescriptor` has no `depthAttachmentPixelFormat` property so `MTL4Compiler` accepts it, whereas classic `MTLRenderPipelineDescriptor` rejects any fragment function declaring a `[[depth(...)]]` output when `depthAttachmentPixelFormat` is `MTLPixelFormatInvalid`.
+- **Fix:** `dmsh_entry.py` (`fs_uint`) gates every `[[depth(...)]]` member of `struct main0_out_u` in the lazily loaded side-library entry point `main0_u` (`<key>_bx`) behind `constant bool dm_wd [[function_constant(DMSH_TYPED_DEPTH_FC)]]` (`dmsh_abi.h`), emitting `main0_u` for depth-only fragment shaders as well and recording `entry_u_depth` in the reflection (`typed_ops`). In `nvn_mtl.m` (`pso_desc` → `typed_fn` → `side_spec`), whenever the classic `MTLDevice` path builds a pipeline with `k->dfmt == 0` for a shader with `u_depth`, it specializes `main0_u` with `dm_wd = false` (stripping the depth output while preserving colour, alpha-test, logic-op, and dual-source behavior). The Metal 4 path leaves `main0` untouched so bases remain shared across passes with and without depth attachments.
+- **Check:** `dm/gfx/tests/test_dmsh_typed.py`, `dm/tools/tests/test_shader_rewrites.py`, and `make -C dm/gfx/tests GAME=<id> check_t_pso_depth_stencil` (classic `MTLDevice` and Metal 4 paths drawing colour+depth and depth-only `[[depth(any)]]` shaders into passes both with and without a depth attachment, verifying colour and depth readback).
+- **Found on:** [Xenoblade Chronicles 2 – Nintendo Switch 2 Edition](../../dm/games/0400E95004038001/README.md#address-space) ([issue #3506](https://github.com/seedds/nxnative/issues/3506), iPad Pro M4 without `DM_PSO_MTL4=1`: fragment shaders `5b90889672dc4890_b` and `bd8c16beba3110a5_b`; iOS device retest under `DM_PSO_MTL4=0` on the new chain remains open).
