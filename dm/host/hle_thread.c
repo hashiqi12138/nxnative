@@ -633,7 +633,12 @@ static void hitch_init(void) {
 static void yield_spin_init(void);
 // Register the main thread and return its handle (passed to nnosInitialize as the main thread handle)
 uint32_t svc_thread_main_init(void) {
-    pthread_key_create(&g_keythr, NULL);
+    int kc = pthread_key_create(&g_keythr, NULL);
+    // The key this thread's thr_t is published under. pthread_setspecific on a key pthread_key_create refused does not
+    // return: the start stopped right after publishing the main thread's handle, with no further line (measured).
+    // PTHREAD_KEYS_MAX is 128 on musl and this port already uses slots 1..4 for the guest ones, so a refusal is a real
+    // limit, not a theoretical one.
+    if (kc) die("svc_thread_main_init: pthread_key_create for the thread key failed (%d)", kc);
     qos_map_init();
     yield_spin_init();
     { const char *e = getenv("DM_PREEMPT"); g_core_preempt = e ? atoi(e) != 0 : DM_GAME_CORE_PREEMPT; }

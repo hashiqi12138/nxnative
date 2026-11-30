@@ -51,7 +51,12 @@ static void guest_main(void) {
     if (sb && sc >= (8u << 20) + 0x2000) {
         LOG("main thread stack: the guest stack region %p +%#zx, entered at its top 8 MB", sb, sc);
         dm_run_on_stack(sb + sc - 0x1000, guest_main_inner);
-    } else guest_main_inner();
+    } else {
+        // A start that stops without this line never reached the guest at all; with it, the guest stack region was
+        // unusable (sb NULL, or smaller than the 8 MB the guest enters on) and the guest runs on this thread's stack.
+        LOG("guest_main: no usable guest stack region (base %p, size %#zx), running on this thread's stack", (void *)sb, sc);
+        guest_main_inner();
+    }
 }
 
 struct dm_flags g_flag;

@@ -19,7 +19,7 @@
      guest_gate_stack(0);   // the guest code runs on this thread's own stack: its SVCs get a stack of their own
      { void dm_oodle_serve_maybe(int); dm_oodle_serve_maybe(0); }   // DM_OODLE_SERVE tool mode: the game's own Oodle decoder over stdin / stdout (hle_oodle.c, exits when the input ends)
      uint32_t hmain = svc_thread_main_init();   // Main thread handle: x0 of nnosInitialize (stored in an sdk global, used by ThreadManagerImplByHorizon); x1 = pointer to the argument area
-@@ -40,6 +43,16 @@
+@@ -40,6 +43,21 @@
      LOG(">>> nnMain"); ((fn0)req("nnMain"))();
      LOG("nnMain returned");
  }
@@ -31,12 +31,17 @@
 +    if (sb && sc >= (8u << 20) + 0x2000) {
 +        LOG("main thread stack: the guest stack region %p +%#zx, entered at its top 8 MB", sb, sc);
 +        dm_run_on_stack(sb + sc - 0x1000, guest_main_inner);
-+    } else guest_main_inner();
++    } else {
++        // A start that stops without this line never reached the guest at all; with it, the guest stack region was
++        // unusable (sb NULL, or smaller than the 8 MB the guest enters on) and the guest runs on this thread's stack.
++        LOG("guest_main: no usable guest stack region (base %p, size %#zx), running on this thread's stack", (void *)sb, sc);
++        guest_main_inner();
++    }
 +}
  
  struct dm_flags g_flag;
  uint64_t g_t0_ns;
-@@ -58,8 +71,9 @@
+@@ -58,8 +76,9 @@
      return age > 0 ? mono - (uint64_t)age : mono;
  }
  
@@ -47,7 +52,7 @@
  const dm_game_t *dm_game_cur(void) {
      static const dm_game_t *g;
      if (!g) {
-@@ -104,6 +118,21 @@
+@@ -104,6 +123,21 @@
      flags_init();
      { void dm_diag_samplers_start(void); dm_diag_samplers_start(); }   // DM_MEMSTAT / DM_THRCPU (memstat.m): after the iOS front end has set the env files' switches
      if (argc < 2) die("usage: dmhost <dir> [mod...] [-- game arguments...]");

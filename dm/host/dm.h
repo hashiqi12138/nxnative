@@ -76,6 +76,15 @@ static inline size_t dm_alias_size_for(int ounce) {
 #if TARGET_OS_IPHONE
     (void)ounce;
     size_t alias = DM_GAME_MEM_ALIAS;
+#elif defined(DM_OHOS)
+    // OHOS reserves the guest's address block at start, and a phone's limit is far below the console's alias region.
+    // Switch 2: the profile's own mem_alias. DM_SWITCH2_ALIAS is 128 GB, which no phone grants - with it the
+    // reservation failed and dm_guest_stack_region() returned nothing, so the guest never got a stack ("no usable guest
+    // stack region (base 0, size 0)") and the start stopped with no further line (Fast Fusion, measured).
+    // Switch 1: the console's 64 GB floor, as on the Mac - every Switch 1 game lays its regions out for that much and
+    // the profile's mem_alias (256 MB in most) is far too small (Zelda: BotW came up with no picture at 256 MB).
+    size_t alias = ounce ? DM_GAME_MEM_ALIAS
+                         : (DM_GAME_MEM_ALIAS > DM_SWITCH_ALIAS ? DM_GAME_MEM_ALIAS : DM_SWITCH_ALIAS);
 #else
     size_t floor = ounce ? DM_SWITCH2_ALIAS : DM_SWITCH_ALIAS;
     size_t alias = DM_GAME_MEM_ALIAS > floor ? DM_GAME_MEM_ALIAS : floor;

@@ -35,7 +35,15 @@ void guest_thread_init(void) {
 // Horizon 22+ CurrentThreadHandle at TLR[0x110] (hle_thread.c's thr_t.handle, never 0: 0 is the owner word of an unlocked mutex).
 // SDK 22's InternalCriticalSection writes this word into mutexes and passes it as the owner handle to ArbitrateLock: storing thr_t.id (0x51+) instead of thr_t.handle (0x1001+)
 // made every contended SDK 22 mutex fail ArbitrateLock with InvalidHandle (0xE401) (docs/reference/threads.md).
-void guest_thread_set_handle(uint32_t handle) { *(uint32_t *)((uint8_t *)pthread_getspecific(g_keytlr) + 0x110) = handle; }
+// The slot goes through dm_tsd_get, not pthread_getspecific: g_keytlr is a slot number (loader.c writes 1..4 into the
+// key page), and only Apple hands that number to pthread_setspecific. On OHOS the slots are this library's own thread-
+// local array behind g_pk[], so pthread_getspecific(3) read an unrelated key and the write below went to a foreign
+// address: the start stopped between "i setspecific" and "j setname" with the process alive and no further line
+// (Fast Fusion, measured).
+void guest_thread_set_handle(uint32_t handle) {
+    uint8_t *tlr = dm_tsd_get(g_keytlr);
+    if (tlr) *(uint32_t *)(tlr + 0x110) = handle;
+}
 
 // The stack region the SDK reads from the current-thread object: nn::os::detail::DebugImplByHorizon::GetCurrentStackInfo takes base/size at object+0x50/+0x58 (or through the
 // object+0x70 pointer, which stays 0 here) and aborts when the current sp is in no registered region. On Horizon the kernel fills those fields; the host's stand-in object starts
