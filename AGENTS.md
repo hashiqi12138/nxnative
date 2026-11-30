@@ -20,3 +20,10 @@
 ## OHOS port
 
 The Apple `docs/`, `.github/` and `scripts/` trees are upstream references. OHOS changes to shared files are exported into `dm/ohos/patches/` with `python dm/tools/export_ohos_patches.py` against the pinned `upstream/main`; dry-run every patch after changing source. The outer repository runs the OHOS CI gates. Build the runtime with `python dm/ohos/build_ohos.py --lib`; normal HAPs contain the library only, while game data arrives separately as an `.nxpk` pack. Keep game files and keys outside the repository, test only the selected game build, and never uninstall a device app without explicit authorization.
+
+### One host, two architectures: work out both sets of numbers before compiling
+
+`dm/host/` and `dm/gfx/vk/` serve Switch 1 (NVN, Maxwell) and Switch 2 (NVN2, Ampere) from the same code, so a wrong `#if` branch silently breaks the other console. Before changing either tree, work out every quantity the change moves for **both** architectures and write them into the commit message; after the change, compile the host once per architecture (`build_ohos.py --lib --game <Switch 1 title>` and `--game <Switch 2 title>`) and confirm both build.
+
+`dm.h`'s `dm_alias_size_for()` is the one that has already cost a regression. The guest block is `g_reserve = DM_GAME_MEM_RESERVE - DM_GAME_MEM_ALIAS + alias`, and `alias` used to be the console's floor on every non-iOS platform. Folding OHOS into the iPhone branch (the profile's `mem_alias`, 256 MB) let a Switch 2 title start — its 128 GB region cannot be reserved on a phone (`FATAL reserve guest AS (137.50 GiB, errno 12)` before `nnosInitialize`'s first call) — but it took Switch 1's 64 GB away: Zelda: BotW's block fell from 67.75 GB to 4 GB and the game came up with no picture. The shape that serves both splits on `ounce`: Switch 1 keeps `DM_SWITCH_ALIAS` (64 GB) as its floor, Switch 2 takes the profile's `mem_alias`, and `DM_ALIAS_SIZE` overrides either. A bug of this kind only shows up on a device, so a compile is not a test.
+

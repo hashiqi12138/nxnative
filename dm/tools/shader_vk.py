@@ -14,7 +14,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 TOOLS = HERE.parent / 'gfx/tools'
 sys.path.insert(0, str(TOOLS))
-import dmsh_facts, dmsh_chain   # noqa: E402  (DM_GAME picks the profile)
+import dmsh_ampere, dmsh_facts, dmsh_chain, spv_single_lane as sg   # noqa: E402  (DM_GAME picks the profile; dmsh_ampere reads an NVN2 control section; sg rewrites subgroup operations)
 
 ap = argparse.ArgumentParser()
 ap.add_argument('pkg'); ap.add_argument('out')
@@ -33,6 +33,12 @@ STAGES = {'vs': 0, 'ps': 1, 'gs': 2, 'hs': 3, 'ds': 4, 'cs': 5}   # NVN stage nu
 # Storage buffers are bound from a 256-byte boundary below their address (gfx_vk_exec.c SB_ALIGN, the same number): Vulkan's largest minStorageBufferOffsetAlignment, so a multiple of
 # every device's; the translator offsets every storage access by the address's distance from that boundary (Program.cs QueryHostStorageBufferOffsetAlignment)
 SB_ALIGN = 256
+# The subgroup operations the Maleoon driver cannot compile, rewritten as a one-lane subgroup (dmsh_build.spv_single_lane).
+# On by default for this port: the device this backend targets is a Maleoon 910, and the alternative is a driver crash, not
+# a wrong picture. DM_VK_SINGLE_LANE=0 keeps the shaders as the translator made them (a GPU whose driver does support
+# subgroup operations runs them exactly then).
+SINGLE_LANE = os.environ.get('DM_VK_SINGLE_LANE', '1') != '0'
+spv_single_lane = sg.spv_single_lane
 
 def records(d):
     r = [m.start() for m in re.finditer(b'BTCDBTCD', d)]
@@ -79,6 +85,10 @@ def xfb_layout(key, ctl):
     each buffer, +0x6e8 u8 number of outputs it captures, +0xdc + 0x80 b those outputs (0x20 + n = generic output n), +0x4dc + 0x80 b their component counts (u8 each); the outputs
     follow each other in the buffer (up to 9 outputs interleaved in one buffer, stride 144, in the game it was found with). → the translator's job "xfb": per buffer None or
     {stride, words}, words = the output word at each 4-byte position (Maxwell's numbering, 0x20 + 4 n + component); None without feedback or in a form not known"""
+    # An NVN2 control section is 0x48 bytes at its shortest (dmsh_ampere), and its transform feedback is not laid out
+    # at these Maxwell offsets at all: reading +0x6dc there ran past a 224-byte section. A Switch 2 shader is
+    # translated without capture (the same answer as "feedback in a form not known").
+    if len(ctl) < 0x6ec: return None
     strides = struct.unpack_from('<4H', ctl, 0x6dc)
     if not any(strides): return None
     out = []
@@ -94,15 +104,37 @@ def xfb_layout(key, ctl):
 
 def job_for(key, stage, rec, w):   # dmsh_build.py job_for; transform feedback is captured natively (xfb_layout)
     ci = rec.find(bytes.fromhex('34127698')); code = rec[0x38:ci]
-    c1o, c1t = struct.unpack_from('<2I', rec, ci + 0x700)
-    c1 = rec[0x38 + c1o:0x38 + c1t]
+    # A Switch 2 (NVN2) control section has version 0xc9 and lays its code area out at +0x44 (dmsh_ampere.code_len),
+    # not at the Maxwell section's +0x700 pair: reading +0x700 there ran past a record as short as 0x318 bytes
+    # (struct.error "requires a buffer of at least 3392 bytes"). dmsh_build.job_for's NVN2 branch is followed here:
+    # the code is Ampere, which the translator reads only when the job says arch sm86 (Program.cs: TranslationFlags.
+    # Ampere); without it every Ampere shader failed with IndexOutOfRangeException (2,974 of 2,976, measured). The c1
+    # segment lies between +0x40 (the instruction length rounded to 0x100) and +0x44 (the code area's).
+    ctl = rec[ci:]
+    nvn2 = len(ctl) >= 0x48 and ctl[:4] == bytes.fromhex('34127698') and ctl[4:8] == b'\xc9\0\0\0'
+    extra = {}
+    if nvn2:
+        c1 = dmsh_ampere.c1_segment(ctl, code)
+        code = code[:dmsh_ampere.inst_len(ctl)]
+        extra['arch'] = 'sm86'
+        if stage == 'cs':   # compute lays out c[0] per shader: the push-block words, then the uniform/storage/texture table counts
+            push = [4 * words for words in ctl[0xa9:0xb1]]
+            extra['nvn2_cs'] = [*ctl[0xb1:0xb4], struct.unpack_from('<H', ctl, 0xba)[0], push[0], *ctl[0xb4:0xb6], *push[1:]]
+        if stage in ('ts', 'ms'):
+            # A task or mesh shader is translated as compute, its stage memory in shared memory; the Vulkan backend draws
+            # it with a mesh pipeline, so the code keeps the whole SPH-less body (dmsh_build's Metal wrapper is not used).
+            code = code[0x80:]
+            stage = 'cs'
+    else:
+        c1o, c1t = struct.unpack_from('<2I', rec, ci + 0x700)
+        c1 = rec[0x38 + c1o:0x38 + c1t]
     ab = vertex_ab(key, code, rec[ci:]) if stage == 'vs' else None
     if ab: code, c1 = ab
-    if stage != 'cs': code = code[0x30:]
-    elif code[:4] == bytes.fromhex('79563412'): code = code[0x100:]
+    if not nvn2 and stage != 'cs': code = code[0x30:]
+    elif not nvn2 and code[:4] == bytes.fromhex('79563412'): code = code[0x100:]
     cp = os.path.join(w, key + '.bin'); open(cp, 'wb').write(code)
-    xfb = xfb_layout(key, rec[ci:]) if stage == 'vs' else None
-    j = {'key': key, 'stage': stage, 'code': cp, 'tex': {}, 'img': {}, 'attr': {}, 'fout': {}, 'c1': c1.hex(), 'debug': False, 'reduced': True, 'sb_align': SB_ALIGN, 'gs_passthrough': False, **({'xfb': xfb} if xfb else {})}
+    xfb = xfb_layout(key, ctl) if stage == 'vs' else None
+    j = {'key': key, 'stage': stage, 'code': cp, 'tex': {}, 'img': {}, 'attr': {}, 'fout': {}, 'c1': c1.hex(), 'debug': False, 'reduced': True, 'sb_align': SB_ALIGN, 'gs_passthrough': False, **({'xfb': xfb} if xfb else {}), **extra}
     if key in FACTS: j.update(FACTS[key])
     else: j['no_facts'] = True
     return j, c1
@@ -266,6 +298,13 @@ def main():
             if name not in packs: packs[name] = records(open(os.path.join(a.pkg, name), 'rb').read())
             stages[k], rec = name[:2], packs[name][idx]
         jobs[k], c1s[k] = job_for(k, stages[k], rec, w)
+        # job_for translates a task or mesh shader as compute and reports that in the job, but the stage recorded here is
+        # still the package's 'ts'/'ms' prefix: STAGES has no entry for either, so the bundle header called both VERTEX
+        # while the module kept its MeshShadingNV capability - a vertex shader that declares mesh shading, which the
+        # Maleoon driver's compiler met with "LLVM ERROR: Cannot select: intrinsic
+        # %llvm.hivoyager.group.non.uniform.shuffle" and the process died (Fast Fusion, measured). The stage the backend
+        # replays is the one job_for produced.
+        stages[k] = jobs[k]['stage']
     chunks = [keys[i::a.jobs] for i in range(a.jobs) if keys[i::a.jobs]]
     def xl(ch):
         jp = os.path.join(w, f'job_{abs(hash(ch[0]))}.json'); json.dump([jobs[k] for k in ch], open(jp, 'w'))
@@ -280,6 +319,13 @@ def main():
     for k in keys:
         spv_p, res_p = os.path.join(w, k + '.spv'), os.path.join(w, k + '.res.json')
         if not os.path.exists(spv_p): fails['no output'] += 1; continue
+        # Maleoon (Huawei) GPUs: the driver's LLVM backend cannot select the subgroup intrinsics its own SPIR-V front end
+        # emits, so the pipeline dies with "LLVM ERROR: Cannot select: intrinsic %llvm.hivoyager.group.non.uniform.shuffle"
+        # the moment a shader using them is bound (Fast Fusion, measured: 146 of 2,914 shaders carry Shuffle/Ballot, 111
+        # vertex and 35 pixel). Treating the subgroup as one lane is exact for the pattern these shaders use - a value
+        # shuffled from a lane into all, a ballot of the active lanes - and it is the same rewrite dmsh_build.py applies
+        # to Metal vertex functions (spv_single_lane). Shaders it cannot cover are left as they are and reported.
+        if SINGLE_LANE and spv_single_lane(spv_p): fails['subgroup as one lane'] += 1
         spv = open(spv_p, 'rb').read(); res = json.load(open(res_p)) if os.path.exists(res_p) else {}
         binds, local, io = spirv_bindings(spv)
         st = stages[k]

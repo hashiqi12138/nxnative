@@ -57,8 +57,14 @@ void mtl_present_recorded(uint64_t frame) { uint64_t w = atomic_load(&g_rec_fram
 int mtl_hdr_requested(void) { return 0; }
 int mtl_hdr_vi(uint16_t *peak) { if (peak) *peak = 0; return 0; }
 int mtl_hdr_vi_answer(void) { return 0; }
-// nvnDeviceInitialize resets the Metal backend's depth mode; the Vulkan replay keeps its own per-device state.
-void mtl_device_reset_depth(void) { }
+// nvnDeviceInitialize resets the depth mode (upstream ec22116a: nvn/shaders reset depth state on device init and key
+// the cache by depth). The Vulkan replay keeps its own g_depth_zero, and its initial value is 1 (near = 0, the D3D and
+// Metal convention), so an empty body left every game on the wrong clip-space convention: k.clip_neg1 became 0, the
+// vertex shaders kept the near=0 entry, and the geometry was clipped away - a black picture with the frame counter
+// still running (Zelda: BotW on this port). Reset it to NVN's default the way nvn_mtl.m's does.
+void mtl_device_reset_depth(void) {
+    mtl_set_depth_zero(0);   // NVN's default: near = -w (GL); declared in nvn_mtl.h
+}
 // The Metal replay thread's address-to-pool table (nvn_mtl.m pc_tab); the Vulkan replay has no such cache.
 void mtl_pc_claim(void) { }
 // Queue timing comes from the Metal submission path; the Vulkan backend logs its own present breakdown instead.

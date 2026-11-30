@@ -60,7 +60,15 @@ class Game:
 
 
 def extra_dirs():   # profile folders outside the repository (DM_GAMES_DIR), searched after dm/games
-    return [Path(p) for p in os.environ.get('DM_GAMES_DIR', '').split(':') if p]
+    # os.pathsep, not ':': a Windows drive letter is itself a colon, so splitting a ';'-joined list on ':' cut
+    # 'G:\\nxpk_out\\...\\profile-shaders' into 'G' and '\\nxpk_out\\...', and no folder was found. On POSIX
+    # os.pathsep is ':' so the documented ':'-separated form still works there.
+    raw = os.environ.get('DM_GAMES_DIR', '')
+    sep = os.pathsep
+    parts = raw.split(sep)
+    if sep != ':' and len(parts) == 1 and ':' in raw:   # a ':'-joined list on a platform whose pathsep is ';'
+        parts = raw.split(':')
+    return [Path(p) for p in parts if p and (sep != ':' or not re.fullmatch(r'[A-Za-z]', p))]
 
 
 def search_dirs():   # dm/games, then DM_GAMES_DIR; DM_GAMES_FIRST=1 the other way round

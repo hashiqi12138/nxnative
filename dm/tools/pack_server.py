@@ -114,14 +114,17 @@ def scan_games(folder):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--pack', required=True, help='the porter data pack folder (nx2a-data.json + RomFS/ + mods/)')
+    ap.add_argument('--pack', help='the porter data pack folder (nx2a-data.json + RomFS/ + mods/)')
     ap.add_argument('--manifest', help='the dm.files.tsv that describes the pack (the legacy per-file path)')
     ap.add_argument('--nxpk', help='the .nxpk container to serve at /pack.nxpk (the single-stream path)')
     ap.add_argument('--games-dir', help='a folder of .nxpk containers the library lists at /list and serves at /packs/')
     ap.add_argument('--port', type=int, default=28899)
     ap.add_argument('--bind', default='127.0.0.1', help="0.0.0.0 makes it reachable over the LAN (the library's source)")
     a = ap.parse_args()
-    pack = os.path.abspath(a.pack)
+    # --games-dir alone is the library source (a folder of .nxpk containers, what the app's "可下载" page lists and
+    # fetches): it needs no --pack. --pack names the folder the per-file legacy path serves from; without it, that path
+    # falls back to --games-dir, else the script's own folder, so the handler always has a directory.
+    pack = os.path.abspath(a.pack) if a.pack else (os.path.abspath(a.games_dir) if a.games_dir else os.getcwd())
     man = os.path.abspath(a.manifest) if a.manifest else ''
     nxpk = os.path.abspath(a.nxpk) if a.nxpk else ''
     games = os.path.abspath(a.games_dir) if a.games_dir else ''
