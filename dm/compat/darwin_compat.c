@@ -57,15 +57,28 @@ kern_return_t vm_allocate(task_t task, vm_address_t *addr, vm_size_t size, int f
 kern_return_t vm_deallocate(task_t task, vm_address_t addr, vm_size_t size) { (void)task; return munmap((void *)addr, size) ? KERN_INVALID_ADDRESS : KERN_SUCCESS; }
 static int prot_of(const char *perm) { return (perm[0] == 'r' ? VM_PROT_READ : 0) | (perm[1] == 'w' ? VM_PROT_WRITE : 0) | (perm[2] == 'x' ? VM_PROT_EXECUTE : 0); }
 // the region containing addr, or the next one above it (as Mach answers), from /proc/self/maps
+// page_writable calls this through the crash handler's fault hook, so it runs in signal-handler context: open(2) and
+// read(2) only. fopen would malloc (a heap lock held by the crashed thread hangs the handler: Fast Fusion re-entered
+// on_crash hundreds of times and never wrote a report), and the first-found b > addr answer is what Mach gives - the
+// caller tells "contains" from va > pg.
 static int region_at(uint64_t addr, uint64_t *lo, uint64_t *hi, int *prot, int *shared) {
-    FILE *f = fopen("/proc/self/maps", "re"); if (!f) return -1;
-    char line[512]; int found = -1;
-    while (fgets(line, sizeof line, f)) {
+    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC); if (fd < 0) return -1;
+    char line[512]; int ln = 0, found = -1;
+    for (;;) {
+        char c;
+        ssize_t r = read(fd, &c, 1);          // one byte at a time: /proc is not seekable backwards, and a maps
+        if (r <= 0) break;                     // line is never near 512 B, so this costs little and allocates nothing
+        if (c != '\n') {
+            if (ln + 1 < (int)sizeof line) line[ln++] = c;
+            continue;
+        }
+        line[ln] = 0; ln = 0;
         unsigned long long a, b; char perm[8];
-        if (sscanf(line, "%llx-%llx %7s", &a, &b, perm) != 3 || b <= addr) continue;
-        *lo = a; *hi = b; *prot = prot_of(perm); *shared = perm[3] == 's'; found = 0; break;
+        if (sscanf(line, "%llx-%llx %7s", &a, &b, perm) == 3 && b > addr) {
+            *lo = a; *hi = b; *prot = prot_of(perm); *shared = perm[3] == 's'; found = 0; break;
+        }
     }
-    fclose(f); return found;
+    close(fd); return found;
 }
 kern_return_t vm_region_64(task_t task, vm_address_t *addr, vm_size_t *size, vm_region_flavor_t flavor, vm_region_info_t info, mach_msg_type_number_t *count, mach_port_t *obj) {
     (void)task; (void)count; uint64_t lo, hi; int prot, shared;

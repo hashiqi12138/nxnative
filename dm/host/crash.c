@@ -3,17 +3,31 @@
 // Only signal handling itself lives here: diagnostic features (probes / UI messages / sampling) are in diag.c, and this file does not depend on them (the graphics unit tests link only this file).
 #include "dm.h"
 #if defined(DM_OHOS)
-// The app's stderr is a black hole on OHOS: crash.c writes its report with fprintf/fputc, so the same calls go to a line
-// buffer that hilog emits line by line (ohos_log.c's LOG). Signal-handler context: vsnprintf and OH_LOG are async-safe
-// enough for the report (they never return into arbitrary code); the buffer is one per thread so nested handlers keep their own.
+// The app's stderr is a black hole on OHOS: crash.c writes its report with fprintf/fputc, so the same calls go to a
+// line buffer that is emitted line by line. Signal-handler context: vsnprintf is async-safe, OH_LOG is not (it takes
+// a lock, and a crash that happens while another thread holds it leaves on_crash stuck: Fast Fusion's SIGSEGV showed
+// the system's signal_chain_handler firing over and over with no report of ours in between, which is what that looks
+// like from outside). So the report goes to a descriptor this file opens once at install time, with write(2) only;
+// hilog gets the same lines afterwards, for the case where the descriptor could not be opened.
 #define CRASH_SHIM
 #include <stdarg.h>
 #include <stdio.h>
-extern void dm_ohos_logv(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+#include <fcntl.h>
+static int g_cs_fd = -1;                    // the crash report's own file, opened before any crash; -1 = none
+static void cs_flush(void);
+static void cs_emit(const char *s) {
+    if (g_cs_fd >= 0) {                     // async-signal-safe: one write(2), no lock, no stdio, no hilog
+        size_t n = strlen(s);
+        while (n > 0) { ssize_t w = write(g_cs_fd, s, n); if (w <= 0) break; s += w; n -= (size_t)w; }
+        write(g_cs_fd, "\n", 1);
+        return;                             // hilog is not touched: OH_LOG_Print takes a lock, and the crash may have
+    }                                       // happened while another thread held it - that is the hang this port
+    dm_ohos_logv("%s", s);                  // showed: no report of ours, signal_chain_handler firing over and over
+}
 static __thread char g_cs_buf[2048];
 static __thread int g_cs_n;
 static void cs_flush(void) {
-    if (g_cs_n > 0) { g_cs_buf[g_cs_n] = 0; dm_ohos_logv("%s", g_cs_buf); g_cs_n = 0; }
+    if (g_cs_n > 0) { g_cs_buf[g_cs_n] = 0; cs_emit(g_cs_buf); g_cs_n = 0; }
 }
 static int cs_write(const char *fmt, ...) {
     va_list ap; va_start(ap, fmt);
@@ -25,7 +39,7 @@ static int cs_write(const char *fmt, ...) {
     while (g_cs_n > 0) {   // emit every complete line; the tail stays buffered
         char *nl = memchr(g_cs_buf, '\n', g_cs_n);
         if (!nl) break;
-        *nl = 0; dm_ohos_logv("%s", g_cs_buf);
+        *nl = 0; cs_emit(g_cs_buf);
         g_cs_n -= (nl - g_cs_buf) + 1;
         memmove(g_cs_buf, nl + 1, g_cs_n);
     }
@@ -261,12 +275,37 @@ void crash_dump_stack(FILE *f, uint64_t fp, uint64_t sp) {
 }
 static void on_crash(int sig, siginfo_t *si, void *uc_) {
     ucontext_t *uc = uc_;
+    // The first thing that happens, before any hook or lock: one write(2) to the report's own descriptor. If a crash
+    // leaves no line at all from here, the handler itself was never entered (the system's chain took it instead), which
+    // is a different fault from one that happens inside the report.
+#if defined(DM_OHOS)
+    if (g_cs_fd >= 0) {
+        // Capped: a fault that keeps returning to the kernel re-enters here for the same instruction, and the file
+        // reached 12 MB of nothing but this line (Fast Fusion). The count says how many times the handler came back,
+        // which is the difference between "reported once" and "looping".
+        static _Atomic int seen; int n = atomic_fetch_add(&seen, 1);
+        if (n < 64) {
+            char h[128]; int hn = snprintf(h, sizeof h, "=== on_crash sig=%d tid=%d n=%d ===\n", sig, (int)gettid(), n + 1);
+            if (hn > 0) { ssize_t w = write(g_cs_fd, h, (size_t)hn); (void)w; }
+        }
+    }
+#endif
     if (sig == SIGTRAP && g_trap_hook && g_trap_hook(uc)) return;
     if (sig == SIGSEGV || sig == SIGBUS) {
         int is_write = (int)((DM_UC_ESR(uc) >> 6) & 1);   // The WnR bit of ESR
         for (int i = 0; i < g_nfault_hook; i++) if (g_fault_hook[i](si->si_addr, is_write, uc)) return;
     }
     crash_gate(sig);
+#if defined(DM_OHOS)
+    // Report progress markers to the crash file as they happen, not only when a line completes. The report is built
+    // with fprintf calls that end in one \n at the very end (cs_write holds a line in its buffer until then), so a
+    // process that dies mid-report - Fast Fusion: the freeze/abort SIGABRT arrived before the final newline - left
+    // g_cs_buf holding everything and the file showed nothing after the heartbeat. cs_flush() writes what is there.
+    if (g_cs_fd >= 0) {
+        char m[64]; int mn = snprintf(m, sizeof m, "[gate] sig=%d tid=%d entered report path\n", sig, (int)gettid());
+        if (mn > 0) { ssize_t w = write(g_cs_fd, m, (size_t)mn); (void)w; }
+    }
+#endif
     dm_session_events_end_crash_sig(sig);
     // The stderr lock may be held by another thread (stuck or suspended): the fprintf below would hang with it, the time limit's SIGALRM could not end the run, and the log would get nothing.
     // If it still cannot be taken after 1 s, write a single line with write() (pc / lr as module offsets) and exit. When this thread itself holds the lock, ftrylockfile still succeeds (file locks are recursive), unaffected
@@ -281,9 +320,12 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
         _exit(128 + sig);
     }
     funlockfile(stderr);
-    fprintf(stderr, "[dm] CRASH sig=%d", sig);
-    off("addr", (uint64_t)si->si_addr); off("pc", DM_UC_SS(uc)->__pc); off("lr", DM_UC_SS(uc)->__lr);
-    fprintf(stderr, " sp=%#llx\n", DM_UC_SS(uc)->__sp);
+    // Every part of the report ends in \n now, so cs_write emits it as it is written: a report interrupted midway
+    // (the abort that ends a freeze killed this path before its final newline, Fast Fusion) still leaves every
+    // completed line in the file, and [flush] marks how far it got.
+    fprintf(stderr, "[dm] CRASH sig=%d\n", sig); cs_flush();
+    off("addr", (uint64_t)si->si_addr); off("pc", DM_UC_SS(uc)->__pc); off("lr", DM_UC_SS(uc)->__lr); cs_flush();
+    fprintf(stderr, " sp=%#llx\n", DM_UC_SS(uc)->__sp); cs_flush();
     for (int i = 0; i < 29; i++) fprintf(stderr, "x%d=%#llx%s", i, DM_UC_SS(uc)->__x[i], i % 6 == 5 ? "\n" : " ");
     fprintf(stderr, "\n");
     // What the registers point at: the first six words of each readable target (read with vm_read_overwrite, which fails instead of faulting); a word inside a module prints as a module offset, so an object's vtable names its class
@@ -342,6 +384,19 @@ void crash_thread_init(void) {
 }
 void crash_install(void) {
     crash_thread_init();
+#if defined(DM_OHOS)
+    // Open the crash report's file now, while the process is healthy: on_crash then only calls write(2), which needs
+    // no lock and cannot fault on a stdio buffer. DM_ROOT is the game's folder (front_ohos.c sets it); without it the
+    // report goes to hilog alone, which is where this port used to lose it.
+    if (g_cs_fd < 0) {
+        const char *root = getenv("DM_ROOT");
+        if (root && *root) {
+            char p[1024];
+            snprintf(p, sizeof p, "%s/crash.txt", root);
+            g_cs_fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0666);
+        }
+    }
+#endif
     struct sigaction sa = {.sa_sigaction = on_crash, .sa_flags = SA_SIGINFO | SA_ONSTACK};
     sigaction(SIGALRM, &sa, 0);
     // Both watchdogs are turned on only when a test explicitly sets DM_WATCH / DM_WATCH_STALL: the product (the player launches from the desktop, no environment variables) turns on neither.

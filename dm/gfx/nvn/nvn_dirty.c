@@ -231,13 +231,30 @@ static int page_writable(uintptr_t a) {
 static int on_fault(void *addr, int is_write, void *uc) {
     (void)uc;
     if (!is_write) return 0;
+    // DM_VK_NO_FAULT_HOOK=1 makes this hook claim nothing, so every fault reaches on_crash and is reported. It exists
+    // to tell "the dirty tracker mishandled a page" apart from "something else faults": with the hook off, a start that
+    // still crashes leaves a report, and one that no longer crashes was the hook's.
+    {
+        static int off = -1;
+        if (off < 0) { const char *e = getenv("DM_VK_NO_FAULT_HOOK"); off = e && atoi(e) != 0; }
+        if (off) return 0;
+    }
     uintptr_t a = (uintptr_t)addr;
     for (int tries = 0; tries < 1000; tries++) {
         uint64_t done = atomic_load(&g_mp_done); int ours = 0, n = atomic_load(&g_nr);
         for (int i = 0; i < n; i++)   // Every range sharing the page must be released: releasing only one leaves the other range's state at "protected", and later writes no longer fault and are missed
             { range_t *r = rg(i); if (live_at(i) && a >= rb(r) && a < re(r) && pin(r)) { if (a >= rb(r) && a < re(r)) ours |= release_page(r, (a - rb(r)) >> g_shift, &g_faults); unpin(r); } }
         if (ours) return 1;
-        if (page_writable(a)) return 1;
+        // A page that reads writable is not this module's fault: return 0, so on_crash reports it. Returning 1 here
+        // made the kernel re-execute the faulting instruction, which faulted again, and the crash handler was entered
+        // over and over with no report (Fast Fusion: hundreds of "on_crash sig=11" lines for one tid, nothing else).
+        // If the instruction really does fault on a writable page, the fault is not about protection at all.
+        // DM_VK_DIRTY_CLAIM_WRITABLE=1 restores the old answer, for a device whose mprotect state reads stale.
+        if (page_writable(a)) {
+            static int claim = -1;
+            if (claim < 0) { const char *e = getenv("DM_VK_DIRTY_CLAIM_WRITABLE"); claim = e && atoi(e) != 0; }
+            return claim ? 1 : 0;
+        }
         if (atomic_load(&g_mp_begun) == done) return 0;   // none begun since the scan began, none in flight then: the page's protection is not this module's
     }
     return 0;
