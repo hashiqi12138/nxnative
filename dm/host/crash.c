@@ -13,6 +13,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <fcntl.h>
+#include <errno.h>
 static int g_cs_fd = -1;                    // the crash report's own file, opened before any crash; -1 = none
 static void cs_flush(void);
 static void cs_emit(const char *s) {
@@ -47,6 +48,10 @@ static int cs_write(const char *fmt, ...) {
 }
 #define fprintf(f, ...) cs_write(__VA_ARGS__)
 #define fputc(c, f) cs_write("%c", (char)(c))
+// fputs was not in this shim, and stderr is ((FILE*)0) here: crash_off writes every formatted address with
+// fputs(b, stderr), so the report died on its first address line - the crash file held "[dm] CRASH sig=11" and
+// nothing after it, every attempt (Fast Fusion). Anything that takes stderr must be in this list.
+#define fputs(s, f) cs_write("%s", (s))
 #define funlockfile(f) cs_flush()
 #define ftrylockfile(f) (0)
 #undef stderr
@@ -166,8 +171,15 @@ int crash_fmt_addr(char *buf, size_t cap, const char *tag, uint64_t a, const mod
 void crash_off(const char *tag, uint64_t a) {   // Also used by diag.c
 #define off crash_off
     module_t *m = module_of((void *)a);
+    // dladdr walks the dynamic loader's module list under its lock, which is not signal-handler safe: a thread
+    // holding that lock when the fault arrived leaves the report stuck here - the Fast Fusion crash file stopped at
+    // "[dm] CRASH sig=11" with no addr/pc/lr line, this call being the first thing after it. module_of's guest-module
+    // scan is a plain memory compare, so a guest address never reaches dladdr; a host address outside every loaded
+    // module calls it, and DM_VK_CRASH_NO_DLADDR=1 skips even that (pc/lr then print as bare addresses).
     Dl_info di;
-    int have = !m && dladdr((void *)a, &di);
+    static int no_dladdr = -1;
+    if (no_dladdr < 0) { const char *e = getenv("DM_VK_CRASH_NO_DLADDR"); no_dladdr = e && atoi(e) != 0; }
+    int have = !m && !no_dladdr && dladdr((void *)a, &di);
     char b[256];
     crash_fmt_addr(b, sizeof b, tag, a, m, have ? &di : NULL);
     fputs(b, stderr);
@@ -226,6 +238,10 @@ static void crash_gate(int sig) {
 }
 __attribute__((weak)) void dm_gfx_addr_note(uint64_t a, char *note, size_t n) { (void)a; if (n) note[0] = 0; }   // nvn_mtl.m provides the strong definition
 __attribute__((weak)) void dm_vm_census(FILE *f) { (void)f; }   // memstat.m provides the strong definition (tests that link crash.c alone have none)
+// vn_dirty.c describes a fault its hook declined: which pools cover the address, page states, and the kernel's view.
+// Weak, so a build without the dirty tracker (or a standalone test) links and simply records nothing.
+__attribute__((weak)) void nvn_dirty_describe_fault(void *addr, char *out, size_t cap) { (void)addr; if (cap) out[0] = 0; }
+#define dm_dirty_fault_note nvn_dirty_describe_fault
 #if defined(DM_OHOS)
 static void dm_vm_census_shim(FILE *f) { (void)f; }   // OHOS: memstat.m is not built (Apple-only); the census would have nowhere to go anyway
 #define dm_vm_census dm_vm_census_shim
@@ -294,6 +310,18 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
     if (sig == SIGSEGV || sig == SIGBUS) {
         int is_write = (int)((DM_UC_ESR(uc) >> 6) & 1);   // The WnR bit of ESR
         for (int i = 0; i < g_nfault_hook; i++) if (g_fault_hook[i](si->si_addr, is_write, uc)) return;
+#if defined(DM_OHOS)
+        // Every fault hook declined this address, so this is a real crash. Record what the dirty tracker saw while
+        // its tables are still as the fault left them: which pools cover the address, each page's state and pin
+        // count, whether the kernel says the page is writable, and the mprotect counters. Fast Fusion's fault
+        // (a 64-byte copy into a readable page) needs exactly this to tell "a page this module protected and lost
+        // track of" from "a write fault on a page nobody protected".
+        if (g_cs_fd >= 0 && dm_dirty_fault_note) {
+            char d[512]; dm_dirty_fault_note(si->si_addr, d, sizeof d);
+            char l[640]; int ln = snprintf(l, sizeof l, "[dirty]%s\n", d);
+            if (ln > 0) { ssize_t w = write(g_cs_fd, l, (size_t)ln); (void)w; }
+        }
+#endif
     }
     crash_gate(sig);
 #if defined(DM_OHOS)
@@ -395,6 +423,18 @@ void crash_install(void) {
             snprintf(p, sizeof p, "%s/crash.txt", root);
             g_cs_fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0666);
         }
+    }
+    // Prove the crash path works now, while the process is healthy and hilog is safe to use. The report has no other
+    // way to announce itself: a broken descriptor used to show up only as a crash that left no file, which looks
+    // exactly like a crash the handler never saw (Fast Fusion, five rounds of it). This line says the descriptor is
+    // open and writable, and a [RED] in hilog says why it is not.
+    if (g_cs_fd >= 0) {
+        const char *ready = "[crash-ready] crash.txt open; a crash from here writes here\n";
+        ssize_t w = write(g_cs_fd, ready, strlen(ready)); (void)w;
+        LOG("[dm] crash report -> %s", getenv("DM_ROOT") ? "DM_ROOT/crash.txt" : "unset");
+    } else {
+        LOG("[RED] crash report file unavailable (DM_ROOT=%s, errno %d): a crash will reach hilog only",
+            getenv("DM_ROOT") ? getenv("DM_ROOT") : "unset", errno);
     }
 #endif
     struct sigaction sa = {.sa_sigaction = on_crash, .sa_flags = SA_SIGINFO | SA_ONSTACK};

@@ -1,6 +1,6 @@
 --- a/host/crash.c
 +++ b/host/crash.c
-@@ -2,6 +2,57 @@
+@@ -2,6 +2,62 @@
  // Crash state: prints the faulting address, pc, lr (converted to module-relative offsets) and the registers; dispatches page fault hooks.
  // Only signal handling itself lives here: diagnostic features (probes / UI messages / sampling) are in diag.c, and this file does not depend on them (the graphics unit tests link only this file).
  #include "dm.h"
@@ -15,6 +15,7 @@
 +#include <stdarg.h>
 +#include <stdio.h>
 +#include <fcntl.h>
++#include <errno.h>
 +static int g_cs_fd = -1;                    // the crash report's own file, opened before any crash; -1 = none
 +static void cs_flush(void);
 +static void cs_emit(const char *s) {
@@ -49,6 +50,10 @@
 +}
 +#define fprintf(f, ...) cs_write(__VA_ARGS__)
 +#define fputc(c, f) cs_write("%c", (char)(c))
++// fputs was not in this shim, and stderr is ((FILE*)0) here: crash_off writes every formatted address with
++// fputs(b, stderr), so the report died on its first address line - the crash file held "[dm] CRASH sig=11" and
++// nothing after it, every attempt (Fast Fusion). Anything that takes stderr must be in this list.
++#define fputs(s, f) cs_write("%s", (s))
 +#define funlockfile(f) cs_flush()
 +#define ftrylockfile(f) (0)
 +#undef stderr
@@ -58,10 +63,31 @@
  #include <signal.h>
  #include <dlfcn.h>
  #include <sys/ucontext.h>
-@@ -175,6 +226,10 @@
+@@ -115,8 +171,15 @@
+ void crash_off(const char *tag, uint64_t a) {   // Also used by diag.c
+ #define off crash_off
+     module_t *m = module_of((void *)a);
++    // dladdr walks the dynamic loader's module list under its lock, which is not signal-handler safe: a thread
++    // holding that lock when the fault arrived leaves the report stuck here - the Fast Fusion crash file stopped at
++    // "[dm] CRASH sig=11" with no addr/pc/lr line, this call being the first thing after it. module_of's guest-module
++    // scan is a plain memory compare, so a guest address never reaches dladdr; a host address outside every loaded
++    // module calls it, and DM_VK_CRASH_NO_DLADDR=1 skips even that (pc/lr then print as bare addresses).
+     Dl_info di;
+-    int have = !m && dladdr((void *)a, &di);
++    static int no_dladdr = -1;
++    if (no_dladdr < 0) { const char *e = getenv("DM_VK_CRASH_NO_DLADDR"); no_dladdr = e && atoi(e) != 0; }
++    int have = !m && !no_dladdr && dladdr((void *)a, &di);
+     char b[256];
+     crash_fmt_addr(b, sizeof b, tag, a, m, have ? &di : NULL);
+     fputs(b, stderr);
+@@ -175,6 +238,14 @@
  }
  __attribute__((weak)) void dm_gfx_addr_note(uint64_t a, char *note, size_t n) { (void)a; if (n) note[0] = 0; }   // nvn_mtl.m provides the strong definition
  __attribute__((weak)) void dm_vm_census(FILE *f) { (void)f; }   // memstat.m provides the strong definition (tests that link crash.c alone have none)
++// vn_dirty.c describes a fault its hook declined: which pools cover the address, page states, and the kernel's view.
++// Weak, so a build without the dirty tracker (or a standalone test) links and simply records nothing.
++__attribute__((weak)) void nvn_dirty_describe_fault(void *addr, char *out, size_t cap) { (void)addr; if (cap) out[0] = 0; }
++#define dm_dirty_fault_note nvn_dirty_describe_fault
 +#if defined(DM_OHOS)
 +static void dm_vm_census_shim(FILE *f) { (void)f; }   // OHOS: memstat.m is not built (Apple-only); the census would have nowhere to go anyway
 +#define dm_vm_census dm_vm_census_shim
@@ -69,7 +95,7 @@
  static int crash_read_u64(uint64_t base, int64_t byte_off, uint64_t *out) {
      if (byte_off < 0) {
          uint64_t d = (uint64_t)(-byte_off);
-@@ -220,19 +275,44 @@
+@@ -220,19 +291,56 @@
  }
  static void on_crash(int sig, siginfo_t *si, void *uc_) {
      ucontext_t *uc = uc_;
@@ -93,6 +119,18 @@
 -        int is_write = (int)((uc->uc_mcontext->__es.__esr >> 6) & 1);   // The WnR bit of ESR
 +        int is_write = (int)((DM_UC_ESR(uc) >> 6) & 1);   // The WnR bit of ESR
          for (int i = 0; i < g_nfault_hook; i++) if (g_fault_hook[i](si->si_addr, is_write, uc)) return;
++#if defined(DM_OHOS)
++        // Every fault hook declined this address, so this is a real crash. Record what the dirty tracker saw while
++        // its tables are still as the fault left them: which pools cover the address, each page's state and pin
++        // count, whether the kernel says the page is writable, and the mprotect counters. Fast Fusion's fault
++        // (a 64-byte copy into a readable page) needs exactly this to tell "a page this module protected and lost
++        // track of" from "a write fault on a page nobody protected".
++        if (g_cs_fd >= 0 && dm_dirty_fault_note) {
++            char d[512]; dm_dirty_fault_note(si->si_addr, d, sizeof d);
++            char l[640]; int ln = snprintf(l, sizeof l, "[dirty]%s\n", d);
++            if (ln > 0) { ssize_t w = write(g_cs_fd, l, (size_t)ln); (void)w; }
++        }
++#endif
      }
      crash_gate(sig);
 +#if defined(DM_OHOS)
@@ -116,7 +154,7 @@
          for (int k = 0; k < 2; k++) { module_t *m = module_of((void *)at[k]);
              n += m ? snprintf(b + n, sizeof b - n, " %s=%s+%#llx", k ? "lr" : "pc", m->name, at[k] - (uint64_t)m->base) : snprintf(b + n, sizeof b - n, " %s=%#llx", k ? "lr" : "pc", at[k]); }
          n += snprintf(b + n, sizeof b - n, "\n");
-@@ -240,14 +320,17 @@
+@@ -240,14 +348,17 @@
          _exit(128 + sig);
      }
      funlockfile(stderr);
@@ -139,7 +177,7 @@
          if (a < 0x100000000ull || (a & 7) || vm_read_overwrite(mach_task_self(), (vm_address_t)a, sizeof w, (vm_address_t)w, &got) != KERN_SUCCESS || got != sizeof w) continue;
          fprintf(stderr, "[dm] *x%d:", i);
          for (int k = 0; k < 6; k++) off("", w[k]);
-@@ -256,7 +339,7 @@
+@@ -256,7 +367,7 @@
      // What the graphics layer knows of the addresses in the registers (dm_gfx_addr_note: the memory pool, a texture's storage, a GPU write the host recorded on the page). A game's own
      // data overwritten with float words (PRAGMATA's render command lists) asks whether the GPU or a host copy wrote there
      for (int i = 0; i < 29; i++) {
@@ -148,7 +186,7 @@
          if (a < 0x100000000ull) continue;
          dm_gfx_addr_note(a, note, sizeof note);
          if (note[0]) fprintf(stderr, "[dm] x%d %#llx:%s\n", i, (unsigned long long)a, note);
-@@ -267,8 +350,8 @@
+@@ -267,8 +378,8 @@
          char spec[512]; snprintf(spec, sizeof spec, "%s", getenv("DM_CRASH_PEEK"));
          for (char *tok = strtok(spec, ","); tok; tok = strtok(NULL, ",")) {
              uint64_t a = 0; char *p = tok;
@@ -159,7 +197,7 @@
              else continue;
              if (*p == '+' || *p == '-') { long long d = strtoll(p, &p, 0); a += (uint64_t)d; }
              if (*p == '*') { uint64_t v = 0; vm_size_t got = 0; if (vm_read_overwrite(mach_task_self(), (vm_address_t)a, 8, (vm_address_t)&v, &got) != KERN_SUCCESS || got != 8) { fprintf(stderr, "[dm] peek %s: %#llx unreadable\n", tok, (unsigned long long)a); continue; } a = v; }
-@@ -280,8 +363,8 @@
+@@ -280,8 +391,8 @@
              fputc('\n', stderr);
          }
      }
@@ -170,7 +208,7 @@
      // How full the address space is: an allocation that found no room (a thread's stack, a realloc, a Metal heap) aborts with the footprint far below the memory limit (issue #2444)
      dm_vm_census(stderr);
      if (g_dump_hook) g_dump_hook();
-@@ -301,6 +384,19 @@
+@@ -301,6 +412,31 @@
  }
  void crash_install(void) {
      crash_thread_init();
@@ -185,6 +223,18 @@
 +            snprintf(p, sizeof p, "%s/crash.txt", root);
 +            g_cs_fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0666);
 +        }
++    }
++    // Prove the crash path works now, while the process is healthy and hilog is safe to use. The report has no other
++    // way to announce itself: a broken descriptor used to show up only as a crash that left no file, which looks
++    // exactly like a crash the handler never saw (Fast Fusion, five rounds of it). This line says the descriptor is
++    // open and writable, and a [RED] in hilog says why it is not.
++    if (g_cs_fd >= 0) {
++        const char *ready = "[crash-ready] crash.txt open; a crash from here writes here\n";
++        ssize_t w = write(g_cs_fd, ready, strlen(ready)); (void)w;
++        LOG("[dm] crash report -> %s", getenv("DM_ROOT") ? "DM_ROOT/crash.txt" : "unset");
++    } else {
++        LOG("[RED] crash report file unavailable (DM_ROOT=%s, errno %d): a crash will reach hilog only",
++            getenv("DM_ROOT") ? getenv("DM_ROOT") : "unset", errno);
 +    }
 +#endif
      struct sigaction sa = {.sa_sigaction = on_crash, .sa_flags = SA_SIGINFO | SA_ONSTACK};

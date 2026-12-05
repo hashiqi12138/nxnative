@@ -259,6 +259,23 @@ static int on_fault(void *addr, int is_write, void *uc) {
     }
     return 0;
 }
+// What the fault path found, written where a crash report can reach it. A fault this module cannot account for is the
+// one case worth recording: which ranges cover the address, what state each page is in, and what the kernel says the
+// page's protection is. Called from signal context, so it only reads atomics and writes one line.
+void nvn_dirty_describe_fault(void *addr, char *out, size_t cap) {
+    uintptr_t a = (uintptr_t)addr; int n = atomic_load(&g_nr), wrote = 0, live = 0;
+    uint64_t began = atomic_load(&g_mp_begun), done_ = atomic_load(&g_mp_done);
+    for (int i = 0; i < n && wrote < (int)cap - 200; i++) {
+        range_t *r = rg(i);
+        if (!live_at(i) || a < rb(r) || a >= re(r)) continue;
+        live++;
+        uintptr_t p = (a - rb(r)) >> g_shift;
+        wrote += snprintf(out + wrote, cap - (size_t)wrote, " [r%d base=%#lx off=%#lx state=%d pins=%d]",
+                          i, (unsigned long)rb(r), (unsigned long)(a - rb(r)), (int)atomic_load(&r->state[p]), atomic_load(&r->pins));
+    }
+    snprintf(out + wrote, cap - (size_t)wrote, " inRanges=%d writable=%d mpBegun=%llu mpDone=%llu",
+             live, page_writable(a), (unsigned long long)began, (unsigned long long)done_);
+}
 // Unprotect pages p..q of a range with one mprotect per run of protected pages (a host write over a whole texture, e.g. WriteTexels, used to make one system call per 16 KB page:
 // Link's Awakening, about 275 a frame). Pages another thread is changing are handled one by one after the run so far is finished, so no BUSY page is held while waiting
 static void release_pages(range_t *r, uintptr_t p, uintptr_t q, _Atomic uint64_t *count) {

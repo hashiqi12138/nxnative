@@ -34,10 +34,11 @@ int vk_shader_keys(uint32_t stage, uint64_t *out, int max) {   // the bundle's s
     for (uint32_t i = 0; i < g_nent && n < max; i++) { uint32_t st; memcpy(&st, &g_ent[i].stage, 4); if (st == stage) memcpy(&out[n++], &g_ent[i].key, 8); }
     return n;
 }
+static void cov_note(uint64_t key, int hit);   // defined below with the counters
 static const bent *find(uint64_t key) {
     uint32_t lo = 0, hi = g_nent;
     while (lo < hi) { uint32_t m = (lo + hi) / 2; uint64_t k; memcpy(&k, &g_ent[m].key, 8); if (k < key) lo = m + 1; else hi = m; }
-    if (lo < g_nent) { uint64_t k; memcpy(&k, &g_ent[lo].key, 8); if (k == key) return &g_ent[lo]; }
+    if (lo < g_nent) { uint64_t k; memcpy(&k, &g_ent[lo].key, 8); if (k == key) { cov_note(key, 1); return &g_ent[lo]; } }
     return NULL;
 }
 int vk_shader_stage(uint64_t key) { bundle_auto(); const bent *e = g_bundle ? find(key) : NULL; return e ? (int)e->stage : -1; }   // the NVN stage the bundle has this shader as
@@ -61,7 +62,37 @@ static void shader_set(const uint8_t k[8], const void *control, uint64_t data, u
     pthread_mutex_unlock(&g_pend_mu);
 }
 __attribute__((constructor)) static void shader_set_on(void) { extern void (*g_nvn_on_shader)(const uint8_t *, const void *, uint64_t, uint32_t); g_nvn_on_shader = shader_set; }
+// How complete the bundle is for the run that just happened. A [RED] line names one shader that was
+// missing; without a denominator there is no way to say whether that was 1 of 3 or 1 of 3000, which is
+// the difference between "this port's bundle is nearly whole" and "this game is not covered". Counted
+// per distinct key, so a shader a frame asks for every frame does not drown the number.
+#define COV_MAX 4096
+static uint64_t g_cov_hit[COV_MAX], g_cov_miss[COV_MAX];
+static _Atomic int g_cov_nhit, g_cov_nmiss;
+static void cov_note(uint64_t key, int hit) {
+    uint64_t *tab = hit ? g_cov_hit : g_cov_miss;
+    _Atomic int *n = hit ? &g_cov_nhit : &g_cov_nmiss;
+    int cap = atomic_load(n);
+    for (int i = 0; i < cap; i++) if (tab[i] == key) return;
+    int slot = atomic_fetch_add(n, 1);
+    if (slot < COV_MAX) tab[slot] = key;                 // past the table's end the count still grows
+}
+void vk_shader_coverage(int *hit, int *miss) {
+    *hit = atomic_load(&g_cov_nhit); *miss = atomic_load(&g_cov_nmiss);
+}
+void vk_shader_coverage_report(void) {
+    int h = atomic_load(&g_cov_nhit), m = atomic_load(&g_cov_nmiss);
+    if (!h && !m) return;
+    // The line a person reads after a run: how much of what the game asked for this bundle had.
+    VKLOG("shader coverage: %d of %d requested programs in the bundle (%.1f%%), %d missing",
+          h, h + m, h + m ? 100.0 * h / (h + m) : 0.0, m);
+}
+// Printed on the way out, so every run ends with the number whether it played for a minute or an
+// hour. A crash skips this (the process does not return), which is why `nxctl crash` reads the log
+// for the last coverage line rather than expecting one in the report.
+__attribute__((destructor)) static void shader_cov_atexit(void) { vk_shader_coverage_report(); }
 void vk_shader_missing(uint64_t key) {
+    cov_note(key, 0);
     pend_t p = {0};
     pthread_mutex_lock(&g_pend_mu);
     for (unsigned i = 0; i < NPEND && i < g_npend; i++) if (g_pend[i].key == key && g_pend[i].ctl) { p = g_pend[i]; p.ctl = malloc(p.nctl); if (p.ctl) memcpy(p.ctl, g_pend[i].ctl, p.nctl); break; }

@@ -1,4 +1,26 @@
 // Android port: the Darwin / Mach calls the host makes, on Linux and bionic (headers in dm/android/compat/include).
+//
+// ── Signal-safety contract for this file ────────────────────────────────────────────────────────────────────────
+// These are stand-ins for another platform's API, and the crash path calls them: page_writable <- on_fault <-
+// on_crash, plus crash_off's address formatting and the register/stack reads of a report. Whatever runs there must
+// be async-signal-safe, which rules out malloc (fopen/fgets/fclose are built on it), stdio locks, and the dynamic
+// loader's lock (dladdr). A thread holding any of those when the fault arrives leaves the crash report stuck, and
+// the system then freezes and aborts the process - the report shows the lines written before the stall and nothing
+// after, which reads like "the crash handler never ran".
+//
+// Three functions of this port lost a crash report that way (Fast Fusion, one at a time):
+//   - region_at used fopen("/proc/self/maps"): malloc's heap lock. Now open/read/close.
+//   - crash_off called dladdr for addresses outside every guest module: the loader's lock. Now skipped when the
+//     guest module table has the address, and skippable entirely with DM_VK_CRASH_NO_DLADDR=1.
+//   - crash.c's stderr shim left fputs unmapped while stderr is ((FILE*)0): fputs dereferenced the null FILE.
+//
+// So, before adding a call to this file that the crash path reaches, ask which of these it does and keep it out:
+// malloc/free/calloc/realloc, fopen/fdopen/fclose/fgets/fread/fwrite on a FILE*, printf/puts on a FILE*,
+// dladdr/dlopen/dlsym, pthread_mutex_lock on a lock another thread may hold, syslog, getenv (may malloc).
+// Safe here and used by the fault path: open/read/close/write (raw syscalls), mprotect/mmap/munmap,
+// process_vm_readv, clock_gettime, getpid/gettid, and pure memory reads (module_of's table walk).
+// Functions below marked "fault path" are held to this; the rest (mmap-based vm_remap, file-copy helpers) are not
+// reachable from a signal handler and are free to allocate.
 #include <mach/mach.h>
 #include <mach-o/getsect.h>
 #include <pthread/qos.h>
@@ -39,6 +61,8 @@ size_t pthread_get_stacksize_np(pthread_t t) { uint8_t *lo; size_t n; return sta
 
 // ---------------- memory ----------------
 // A read that fails instead of faulting: the kernel copies through the page tables and reports EFAULT for an unmapped address
+// fault path: crash.c's register and stack reads use this to touch a guest address without faulting. process_vm_readv
+// is a raw syscall, so it is safe in a signal handler; the kernel copies through the page tables and reports EFAULT.
 kern_return_t vm_read_overwrite(task_t task, vm_address_t addr, vm_size_t size, vm_address_t data, vm_size_t *outsize) {
     (void)task;
     struct iovec l = {(void *)data, size}, r = {(void *)addr, size};
@@ -61,6 +85,7 @@ static int prot_of(const char *perm) { return (perm[0] == 'r' ? VM_PROT_READ : 0
 // read(2) only. fopen would malloc (a heap lock held by the crashed thread hangs the handler: Fast Fusion re-entered
 // on_crash hundreds of times and never wrote a report), and the first-found b > addr answer is what Mach gives - the
 // caller tells "contains" from va > pg.
+// fault path: page_writable <- on_fault <- on_crash calls this through vm_region_64. open/read/close only.
 static int region_at(uint64_t addr, uint64_t *lo, uint64_t *hi, int *prot, int *shared) {
     int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC); if (fd < 0) return -1;
     char line[512]; int ln = 0, found = -1;
