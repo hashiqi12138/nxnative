@@ -21,6 +21,7 @@
 #include <stddef.h>
 #include "hle.h"
 #include "ssl_backend.h"
+#include "dm_lan_peers.h"          // dm_lan_hooks_t, the table dm_lan_hooks() returns
 #include "../gfx/nvn/nvn_mtl.h"   // the mtl_ubq / mtl_b2tq handle types the no-ops below take
 
 // ---- nn::ssl client backend (hle_ssl_apple.m) ----
@@ -77,7 +78,18 @@ uint32_t dm_ssl_cert_detail(void *out, const void *buffer, unsigned index) { (vo
 // which is where the real implementation declares them - defining them again here would be a second, unrelated
 // type with the same name.
 
-void mtl_pool_add_flags(const void *mem, uint64_t size, uint32_t flags) { (void)mem; (void)size; (void)flags; }
+// mtl_pool_add_flags is NOT a no-op, and forwarding only the flags was not enough either: upstream's
+// hle_nvn.c hands every memory pool to the backend through this one call (it used to call mtl_pool_add and
+// then set flags separately). The Vulkan backend registers pools in mtl_pool_add (gfx_vk_core.c) and reads
+// the NVN flags through vk_pool_set_flags; a stub that only forwarded flags left the pools unregistered, so
+// vk_buf_at failed for every vertex and index buffer - "[RED] vertex/index buffer outside the memory pools",
+// 60 fps into a black screen, the game's own window texture all zero (DM_VK_SHOT, measured 2026-12-06).
+extern void vk_pool_set_flags(const void *mem, int flags);
+void mtl_pool_add(const void *mem, uint64_t size);   // gfx_vk_core.c: registers the pool and its AHardwareBuffer chunks
+void mtl_pool_add_flags(const void *mem, uint64_t size, uint32_t flags) {
+    mtl_pool_add(mem, size);
+    vk_pool_set_flags(mem, (int)flags);
+}
 int mtl_ub_snap_mode(void) { return 0; }
 mtl_ubq *mtl_ubq_begin(void) { return NULL; }
 void mtl_ubq_take(mtl_ubq *t, uint64_t addr, uint64_t size) { (void)t; (void)addr; (void)size; }
@@ -102,5 +114,8 @@ int mavc_take_picture(struct mavc *a, uint8_t *nv12, int w, int h, int64_t *pts_
 }
 
 // ---- the LAN hooks table (hle_net_backend.c, dm_lan_peers.h) ----
-// A pointer the backend reads through; NULL means "no LAN hooks registered", which is what an offline host has.
-void *dm_lan_hooks = NULL;
+// dm_lan_peers.h declares this as a FUNCTION returning the table, not a table: the real one lives in
+// lan_discovery.m, which this port does not build. Returning NULL means "no LAN hooks registered", which is
+// what an offline host has, and the backend already checks for it. Declared here as a function so the caller's
+// `dm_lan_hooks()` is a call and not a jump to address 0 - which is what a variable of the same name linked to.
+const dm_lan_hooks_t *dm_lan_hooks(void) { return NULL; }
