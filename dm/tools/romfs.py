@@ -104,6 +104,9 @@ _scan_descriptors: ContextVar[dict[str, tuple[tuple[int, int, int, int], int]] |
 @contextmanager
 def reuse_descriptors(roots):
     """Keep one backing descriptor per RomFS image for a scan. Each reader still owns a duplicate for pread and bounded mmap."""
+    if not hasattr(_os, 'pread'):
+        yield
+        return
     with ExitStack() as stack:
         descriptors = {}
         for path in dict.fromkeys(map(_os.path.abspath, roots)):
@@ -126,11 +129,10 @@ def _resolve(path):
     # Image.find() looks names up as the image stores them. So: find the '.img' component wherever it is, take
     # everything up to it as the file path, and everything after it - with either separator turned into '/' - as the
     # path inside the image.
-    p = p.replace(_os.sep, '/') if _os.sep != '/' else p
-    parts = p.split('/')
+    parts = (p.replace(_os.sep, '/') if _os.sep != '/' else p).split('/')
     for i, part in enumerate(parts):
         if not part.endswith('.img'): continue
-        image = '/'.join(parts[:i + 1])
+        image = _os.sep.join(parts[:i + 1])
         try: st = _os.stat(image)
         except OSError: continue
         if not _stat.S_ISREG(st.st_mode): continue
@@ -151,8 +153,14 @@ class _File(io.RawIOBase):
     def __init__(self, image, k):
         descriptors = _scan_descriptors.get()
         backing = descriptors.get(image.path) if descriptors is not None else None
-        self.fd = _os.dup(backing[1]) if backing is not None and backing[0] == _identity(image.stat) else _os.open(image.path, _os.O_RDONLY)
-        self.path = image.path   # kept for the Windows read fallback below (no pread there)
+        # DM_OHOS: O_BINARY matters on Windows (a text-mode fd turns 0x1a into EOF and 0x0d0a into 0x0a, which corrupts
+        # every read from the image); getattr keeps this working on the platforms that have no such flag. self.path is
+        # kept for the read fallback below, for a host whose os has no pread.
+        if hasattr(_os, 'pread') and backing is not None and backing[0] == _identity(image.stat):
+            self.fd = _os.dup(backing[1])
+        else:
+            self.fd = _os.open(image.path, _os.O_RDONLY | getattr(_os, 'O_BINARY', 0))
+        self.path = image.path
         self.start, self.length = image.entry(k)[:2]
         self.pos = 0
         _fd_ranges[self.fd] = (self.start, self.length)
@@ -164,19 +172,27 @@ class _File(io.RawIOBase):
         pos = offset + (self.pos if whence == 1 else self.length if whence == 2 else 0)
         if whence not in (0, 1, 2) or pos < 0: raise ValueError('invalid seek')
         self.pos = pos; return pos
+    def _read_at(self, size):
+        # DM_OHOS: os.pread is POSIX-only. Windows has no read-at-offset on a descriptor, and lseek+os.read there
+        # returns short reads on a descriptor opened through os.open (measured 2026-11-16: 2446 of 9836 bytes, which
+        # made four .xnb effects look truncated), so that path opens the image as a file object and seeks on it.
+        if hasattr(_os, 'pread'): return _os.pread(self.fd, size, self.start + self.pos)
+        with io.open(self.path, 'rb') as f:   # io.open: this module's own open() shadows the builtin
+            f.seek(self.start + self.pos)
+            return f.read(size)
+    def read(self, size=-1):
+        self._checkClosed()
+        rem = max(0, self.length - self.pos)
+        n = rem if size is None or size < 0 else min(size, rem)
+        if not n: return b''
+        data = self._read_at(n)
+        self.pos += len(data)
+        return data
     def readinto(self, buffer):
+        self._checkClosed()
         size = min(len(buffer), max(0, self.length - self.pos))
         if not size: return 0
-        # os.pread is POSIX-only. Windows has no read-at-offset on a descriptor, and lseek+os.read there returns
-        # short reads on a descriptor opened through os.open (measured 2026-11-16: 2446 of 9836 bytes, which made
-        # four .xnb effects look truncated), so the fallback opens the image as a file object and seeks on it.
-        # DM_OHOS: no pread on this platform
-        if hasattr(_os, 'pread'):
-            data = _os.pread(self.fd, size, self.start + self.pos)
-        else:
-            with io.open(self.path, 'rb') as f:   # io.open: this module's own open() shadows the builtin
-                f.seek(self.start + self.pos)
-                data = f.read(size)
+        data = self._read_at(size)
         buffer[:len(data)] = data; self.pos += len(data)
         return len(data)
     def close(self):

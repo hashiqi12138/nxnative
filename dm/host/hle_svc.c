@@ -31,7 +31,7 @@ __attribute__((weak)) void dm_session_events_end_crash_exit(int exit_code) { (vo
 // with an 8 GB reservation, builds from developer accounts that cannot sign that entitlement (free accounts) would exit at this step.
 #define RESERVE DM_GAME_MEM_RESERVE   // SMBW: the heap needs only 1.47 GB, so the block stays at 5 GB (the total proven on a real device; a single 6 GB block can be reserved, but Metal etc. still need address space)
 static uint8_t *g_as;              // ASLR region base = the whole block
-static size_t g_reserve;           // its size: RESERVE less the profile's alias region plus the one in use (mem_init_once)
+static size_t g_reserve;           // its size: RESERVE less the profile's stack and alias regions plus the ones in use (mem_init_once)
 static uint8_t *g_heap; static _Atomic size_t g_heap_cur; static size_t g_heap_cap;
 static size_t g_heap_seen;        // the largest heap opened so far: with the guest in files, SetHeapSize zeroes a heap that grows back below it
 // The address range lies entirely within the currently opened (readable and writable) part of the guest heap: such reads need no kernel trap to check, memcpy directly (used where guest memory is read every tick, such as diag.c tk_rd)
@@ -318,25 +318,94 @@ static void guest_file_init(void) {
 
 static void *alias_windows_thread(void *arg);
 static void *regions_thread(void *arg);
+
+// On iOS/iPadOS 27.2.1, com.apple.developer.kernel.increased-memory-limit (requested by build_ipa.sh by default)
+// raises usable VA from ~6-7 GiB to 64 GiB (64-65 x 1 GiB chunks held at once; issue #3506), whereas unentitled
+// builds top out at ~6 GiB single / ~7-8 GiB total VA (issue #3240). When large VA is available (verified by
+// probing +16 GiB of contiguous VA headroom beyond the guest block and trimming it), expand the stack region to
+// Horizon's 2 GiB (when DM_STACK_SIZE is unset) and, for virtual-address-memory profiles (sys_resource != 0 and
+// mem_alias > 256 MB, DM_ALIAS_SIZE unset), the alias region to 16 GiB. If the probe fails, fall back cleanly to
+// the profile's mem_stack and mem_alias so unentitled and smaller-VA devices keep their existing layout and headroom.
+#define IOS_PROBE_ALIAS    UINT64_C(0x400000000)   // 16 GiB alias target when iOS provides large VA
+#define IOS_PROBE_HEADROOM UINT64_C(0x400000000)   // 16 GiB contiguous VA headroom verified beside the guest block
+
+static int ios_alias_expand_allowed(const char *alias_env, uint64_t sys_resource, size_t base_alias) {
+    return !(alias_env && *alias_env) && sys_resource != 0 && base_alias > 0x10000000 && base_alias < IOS_PROBE_ALIAS;
+}
+static int ios_stack_expand_allowed(const char *stack_env, size_t base_stack) {
+    return !(stack_env && *stack_env) && base_stack < DM_SWITCH_STACK;
+}
+
+static uint8_t *reserve_guest_as(size_t stack_offset, size_t base_stack, size_t base_alias, size_t padding,
+                                 int expand_stack, int expand_alias, size_t *stack_out, size_t *alias_out) {
+    size_t want_stack = expand_stack && base_stack < DM_SWITCH_STACK ? DM_SWITCH_STACK : base_stack;
+    size_t want_alias = expand_alias && base_alias < IOS_PROBE_ALIAS ? IOS_PROBE_ALIAS : base_alias;
+    if (want_stack > base_stack || want_alias > base_alias) {
+        if (stack_offset <= SIZE_MAX - want_stack &&
+            want_alias <= SIZE_MAX - (stack_offset + want_stack) &&
+            padding <= SIZE_MAX - (stack_offset + want_stack + want_alias)) {
+            size_t need = stack_offset + want_stack + want_alias + padding;
+            if (IOS_PROBE_HEADROOM <= SIZE_MAX - need) {
+                void *probe = mmap(NULL, need + IOS_PROBE_HEADROOM, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+                if (probe != MAP_FAILED) {
+                    if (munmap((uint8_t *)probe + need, IOS_PROBE_HEADROOM))
+                        die("trim iOS VA probe headroom (errno %d)", errno);
+                    *stack_out = want_stack;
+                    *alias_out = want_alias;
+                    return probe;
+                }
+            }
+        }
+    }
+    if (stack_offset > SIZE_MAX - base_stack ||
+        base_alias > SIZE_MAX - (stack_offset + base_stack) ||
+        padding > SIZE_MAX - (stack_offset + base_stack + base_alias))
+        die("guest address-space reservation is too large");
+    *stack_out = base_stack;
+    *alias_out = base_alias;
+    return mmap(NULL, stack_offset + base_stack + base_alias + padding, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+}
+
 static void mem_init_once(void) {
     size_t pg = (size_t)getpagesize();
+    size_t alignment = DM_GAME_MEM_ALIAS_ALIGN;
     if (RESERVE < 0x10000000 || DM_GAME_MEM_ALIAS > RESERVE - 0x10000000 ||
         DM_GAME_MEM_STACK > RESERVE - 0x10000000 - DM_GAME_MEM_ALIAS ||
+        (alignment && ((alignment & (alignment - 1)) || (alignment & (pg - 1)))) ||
         ((RESERVE | DM_GAME_MEM_ALIAS | DM_GAME_MEM_STACK) & (pg - 1)))
         die("guest address-space profile has invalid native boundaries");
-    // The alias region is the console's on the Mac (64 GB for Switch 1, 128 GB for Switch 2; or the profile's, when larger): games lay their regions out for that much, and what the
-    // profile can give an iPhone (one reservation of at most 6 GB) crashed Trails in the Sky 1st Chapter at launch, Just Dance within a minute, and Xenoblade Chronicles 2 Switch 2
-    // Edition (two 60 GB reservations) at start. It is address space, not memory: the application pool bounds what is mapped. DM_ALIAS_SIZE=<bytes> sets another size, the heap and
-    // stacks as they are; the profile's value reproduces an iPhone's address space on the Mac (the NSP script's heap check)
-    size_t alias = dm_alias_size_for(dm_sdk_ounce());
-    g_reserve = RESERVE - DM_GAME_MEM_ALIAS + alias;
-    g_as = mmap(NULL, g_reserve, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    // The alias and stack regions are the console's on the Mac (64 GB alias for Switch 1, 128 GB for Switch 2; 2 GB stacks; or the profile's when larger): games lay their regions
+    // and live thread stacks out for that much, while unentitled iPhones cap one reservation at ~6 GB. It is address space, not memory: the application pool bounds what is mapped.
+    // DM_ALIAS_SIZE=<bytes> and DM_STACK_SIZE=<bytes> set other sizes while keeping the heap as the profile says; the profile's values reproduce an unentitled iPhone's layout on the Mac.
+    size_t heap_cap = RESERVE - DM_GAME_MEM_ALIAS - DM_GAME_MEM_STACK - 0x10000000;
+    size_t stack_offset = 0x10000000 + heap_cap;
+    size_t base_stack = dm_stack_size(), stack = base_stack;
+    size_t base_alias = dm_alias_size_for(dm_sdk_ounce()), alias = base_alias;
+    size_t padding = alignment ? alignment - pg : 0;
+#if TARGET_OS_IPHONE
+    int expand_stack = ios_stack_expand_allowed(getenv("DM_STACK_SIZE"), base_stack);
+    int expand_alias = ios_alias_expand_allowed(getenv("DM_ALIAS_SIZE"), DM_GAME_SYS_RESOURCE, base_alias);
+#else
+    int expand_stack = 0, expand_alias = 0;
+#endif
+    g_as = reserve_guest_as(stack_offset, base_stack, base_alias, padding, expand_stack, expand_alias, &stack, &alias);
+    size_t alias_offset = stack_offset + stack;
+    g_reserve = alias_offset + alias;
     if (g_as == MAP_FAILED) {
 #if TARGET_OS_IPHONE
         if (g_reserve > ((size_t)6 << 30))
             die("reserve guest AS (%.2f GiB, errno %d): on iOS reservations over 6 GiB require com.apple.developer.kernel.increased-memory-limit (up to 64 GiB on tested iOS 27.2 devices) or com.apple.developer.kernel.extended-virtual-addressing", g_reserve / 1073741824.0, errno);
 #endif
         die("reserve guest AS (%.2f GiB, errno %d)", g_reserve / 1073741824.0, errno);
+    }
+    if (padding) {
+        // Keep the heap and stack sizes while choosing the guest alias region's base alignment.
+        size_t before = -(uintptr_t)(g_as + alias_offset) & (alignment - 1);
+        size_t after = padding - before;
+        if ((before && munmap(g_as, before)) ||
+            (after && munmap(g_as + before + g_reserve, after)))
+            die("trim aligned guest address-space reservation (errno %d)", errno);
+        g_as += before;
     }
     guest_file_init();
     // Fixed partition (all inside the reserved block): 256 MB in front, the heap, the stacks, then the alias region. Mario: a heap region of 1.625 GB, stack 256 MB, alias 2.875 GB.
@@ -347,9 +416,9 @@ static void mem_init_once(void) {
     // SMBW also defines a 1792000 KB (1.75 GB) VirtualAddressMemory in HeapDef (System/HeapSize): it is subtracted from the memory pool before the heap is opened (SetHeapSize asks for only 0x5be00000),
     //   and resource loading then MapPhysicalMemory's into the alias region after the node area on demand. With a 1.25 GB alias region only about 256 MB was left there, and 3 MB-class layout archives (WipeCourseIn / WipeWarp)
     //   got no address, were skipped, and crashed on a null pointer when used (main +0x373e04). So alias = node area + 1.75 GB + slack; the heap needs only 1.47 GB, and 2.625 GB is plenty.
-    // The alias and stack sizes come from the game profile (mem_alias / mem_stack, the Mac's alias region as above), the heap takes the rest of mem_reserve
-    g_heap  = g_as + 0x10000000; g_heap_cap = RESERVE - DM_GAME_MEM_ALIAS - DM_GAME_MEM_STACK - 0x10000000;
-    g_stack = g_heap + g_heap_cap; g_stack_cap = DM_GAME_MEM_STACK;
+    // The alias and stack sizes come from the platform sizing above (or the game profile's mem_alias / mem_stack); the heap takes the rest of the profile's mem_reserve.
+    g_heap  = g_as + 0x10000000; g_heap_cap = heap_cap;
+    g_stack = g_heap + g_heap_cap; g_stack_cap = stack;
     g_alias = g_stack + g_stack_cap; g_alias_cap = alias;
     if (!(g_alias_bits = calloc((g_alias_cap >> 18) + 1, sizeof *g_alias_bits))) die("alias region page bitmap calloc");
     if (!(g_alias_exposed = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_exposed))) die("alias exposure bitmap calloc");
@@ -360,7 +429,16 @@ static void mem_init_once(void) {
         if (!rc) pthread_detach(th);
         else LOG("[RED] [mem] guest file: no thread to watch it (error %d): no 10-s line, and nothing stops the game when its disk fills", rc);
     }
-    LOG("guest AS %p +%#llx  heap %p alias %p stack %p", g_as, (unsigned long long)g_reserve, g_heap, g_alias, g_stack);
+    LOG("guest AS %p +%#llx  heap %p +%#llx alias %p +%#llx (%.2f GB) stack %p +%#llx (%.2f GB)",
+        g_as, (unsigned long long)g_reserve, g_heap, (unsigned long long)g_heap_cap,
+        g_alias, (unsigned long long)g_alias_cap, g_alias_cap / 1073741824.0,
+        g_stack, (unsigned long long)g_stack_cap, g_stack_cap / 1073741824.0);
+    if (alias != base_alias)
+        LOG("[mem] iOS alias region expanded %.2f GB -> %.2f GB (block %.2f GB; DM_ALIAS_SIZE overrides)",
+            base_alias / 1073741824.0, alias / 1073741824.0, g_reserve / 1073741824.0);
+    if (stack != base_stack)
+        LOG("[mem] iOS stack region expanded %.2f GB -> %.2f GB (block %.2f GB; DM_STACK_SIZE overrides)",
+            base_stack / 1073741824.0, stack / 1073741824.0, g_reserve / 1073741824.0);
     if ((uint64_t)(uintptr_t)g_alias > UINT64_C(1) << 39) LOG("[mem] the heap and stacks reach past 2^39, which a Switch's addresses never do: a crash on a cut-off pointer points here (DM_ALIAS_SIZE=<profile's mem_alias> keeps them lower)");
     const char *aw = getenv("DM_ALIAS_WINDOWS");
     if (aw && atoi(aw) > 0) { pthread_t th; if (!pthread_create(&th, NULL, alias_windows_thread, (void *)(uintptr_t)atoi(aw))) pthread_detach(th); }
@@ -1441,7 +1519,8 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
     case 0x29: {  // GetInfo(out*, id, handle, subid) → x1 = value
         uint32_t id = (uint32_t)regs[1]; uint64_t v = 0;
         switch (id) {
-        case I_CoreMask: v = 7; break;
+        // The application has cores 0–5 on Switch 2 and 0–2 on Switch (the NPDM thread capabilities).
+        case I_CoreMask: v = dm_sdk_ounce() ? 0x3f : 0x7; break;
         case I_PriorityMask: v = 0; break;
         case I_AliasAddr: v = (uint64_t)g_alias; break;   case I_AliasSize: v = g_alias_cap; break;
         case I_HeapAddr:  v = (uint64_t)g_heap;  break;   case I_HeapSize:  v = g_heap_cap;  break;

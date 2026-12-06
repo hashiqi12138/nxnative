@@ -1,14 +1,17 @@
-# Pokémon Legends: Z-A (0100F43008C44000): the rewriter's patches of this game's own builds. dm/tools/patch_nso.py loads every profile's patches.py and applies those of a module's NSO build ID;
-# CUTS, OBS and FRAME_STEP as described there ("Registered patches"). Patches of Nintendo SDK module builds are in dm/tools/sdk_patches.py
+# The frame clock uses the mode byte for both the present interval and the simulation step.
+# Mode 0 is one 60 Hz tick per frame; mode 1 is two. Keep the engine's own timing paths.
+
+MATCH_CUTS = {'main': [
+    {
+        'name': 'Legends Z-A native 60 fps mode',
+        'size': 0x17c,
+        'fingerprints': ['3318c40b3f6070a656a2fe7719559b16c3f67b6f65ec3b87a44b51d5d2b303b3'],
+        'cuts': [(0x78, '3481c039', 'f4031f2a', 'select one vsync in the frame clock')],
+    },
+]}
+
 BINDING = [
-    {'what': 'build-bound game patches', 'now': 'build', 'goal': 'unreviewed', 'purpose': 'runtime',
-     'why': 'introduced during game bring-up; the binding goals have not been reviewed'},
+    {'what': 'Legends Z-A native 60 fps mode', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+     'why': "the same game clock input controls presentation and simulation. The host and SDK see the resulting present interval",
+     'checked': "one complete frame-clock function match in Z-A 1.0.0 and 2.0.2. Scarlet 1.0.0 and 4.0.0 have no matching function body"},
 ]
-CUTS = {
-  # Pokémon Legends: Z-A 2.0.2 (v393216) main: nninitStartup (main+0x1b2e650) initializes its StandardAllocator with virtual address memory over 12 GB of address space (main+0x1b3e3e4), which
-  # the Switch's 64 GB alias region holds and an iPhone's single 6 GB reservation cannot. The allocator commits pages as it goes and the pool (3.2 GB) bounds what it maps (profile mem_map_limit);
-  # its largest block is nninitStartup's own probe of pool − used (3.15 GB, allocated and freed at once), so 4 GB of address space holds it
-  'b1f12fd919eae86ab8a978317677e64b': [
-    (0x1b3e3e4, '6200c0d2', '2200c0d2', 'StandardAllocator::Initialize(nullptr, size): address space mov x2,#0x300000000 → mov x2,#0x100000000 (12 GB → 4 GB)'),
-  ],
-}
