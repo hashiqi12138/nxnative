@@ -145,6 +145,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [The Legend of Zelda: Link's Awakening](#the-legend-of-zelda-links-awakening) | 1 | 0 | 0 | 0 | 0 | `build` → `game` |
 | [The Legend of Zelda: Ocarina of Time](#the-legend-of-zelda-ocarina-of-time) | 0 | 0 | 23 | 3 | 0 | `game` ×7 |
 | [The Legend of Zelda: Tears of the Kingdom](#the-legend-of-zelda-tears-of-the-kingdom) | 0 | 0 | 18 | 0 | 0 | `game` ×2 |
+| [The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition](#the-witcher-3-wild-hunt--nintendo-switch-2-edition) | 8 | 0 | 2 | 0 | 0 | `build` ×3 |
 | [Tomodachi Life: Living the Dream](#tomodachi-life-living-the-dream) | 0 | 0 | 1 | 0 | 0 | `game` |
 | [Trails in the Sky 1st Chapter](#trails-in-the-sky-1st-chapter) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` |
 | [Trails in the Sky 1st Chapter (Asia)](#trails-in-the-sky-1st-chapter-asia) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` |
@@ -1094,6 +1095,26 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 - **anchored frame step** (`main` of builds without FRAME_STEP): 60 fps frame step and render scale: the one function that calls `_ZN2nn2oe25TryPopNotificationMessageEPj`, its sites checked in each build's code; on the reviewed builds `-0x232f5c`, `-0x93b74`, `-0x915d4`, `-0x4ed88`, `+0x24`, `+0x34`, `+0x4c`, `+0x6aee4`, `+0x33abc4`, `+0x33ac40`, `+0x683304` from the anchor (frame step: `+0x18`; game step reader 2: `+0x4c`, `+0x58`; menu fade: `+0x130`; swapchain argument: `+0x1a4`; view render size: `+0x9c`, `+0x15c`); `+0x34`, `+0x4c` in it (frame step: `+0x18`; game step reader 2: `+0x4c`, `+0x58`; menu fade: `+0x130`; swapchain argument: `+0x1a4`; view render size: `+0x9c`, `+0x15c`); launcher capabilities on matching builds: FRAME_STEP_VARIABLE
 
+### The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition
+
+[The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition](../../dm/games/040012F028BC2000/README.md), `040012F028BC2000`, [patches.py](../../dm/games/040012F028BC2000/patches.py).
+
+- **`build`**, runtime, at goal, checked: The original call reaches strcmp(0xa, "meta"). Returning a null telemetry interface advances boot through the menu.: Use the offline path for the mismatched REDGalaxy telemetry API. This executable calls Telemetry() slot +0x18 as a boolean getter. Its packaged REDGalaxy64.nro implements that slot as a named integer setter. The cut is specific to the incompatible build.
+- **`build`**, rendering, at goal, checked: Both rewritten call sites were exercised in ARM64 emulation. In two live dispatches shader b390536f653db90f received the actual light count of 2 at 0x454.: Repack the tiled lighting upload for the supplied NVN2 shaders. This executable and its supplied shaders use different offsets within the tiled lighting buffer. The upload is specific to both layouts and must be checked again for new builds.
+- **`build`**, rendering, at goal, checked: The live upload has width 1024, layers 4 through 0 and 5 cascades. Correcting the two consumers in an A/B run restored the Kaer Morhen scene.: Put the shadow cascade inputs at the offsets used by the supplied NVN2 shaders. The shipped executable uploads the shadow width before the layer, bias and count, while its shaders read the older layout. The producer and both shader interfaces must be checked for new builds.
+
+- **5.01 `main`** `e0df3f75…` ([patches.py:4](../../dm/games/040012F028BC2000/patches.py#L4))
+  - cut `+0x2964870`: REDGalaxy telemetry API mismatch: return the offline null interface
+  - cut `+0x3fab68`: store the shadow cascade count followed by the width
+  - cut `+0x3fadc8`: store the shadow cascade layer at 0x30
+  - cut `+0x3fae18`: store the shadow depth bias at 0x34
+  - cut `+0x440c3c`: copy the complete 0xe070-byte GPU lighting buffer
+  - cut `+0x441094`: allocate the shader-visible tiled cbuffer at 0xe070 bytes
+  - cut `+0x4410e0`: set the raw cbuffer to 0x381c words
+  - cut `+0x4410f0`: allocate the raw tiled cbuffer at 0xe070 bytes
+  - stub `+0x440ac8`: upload the tiled lighting buffer with its NVN2 shader layout
+  - stub `+0x440c24`: upload the tiled lighting buffer with its NVN2 shader layout
+
 ### Tomodachi Life: Living the Dream
 
 [Tomodachi Life: Living the Dream](../../dm/games/010051F0207B2000/README.md), `010051F0207B2000`, [patches.py](../../dm/games/010051F0207B2000/patches.py).
@@ -1285,6 +1306,7 @@ Profile keys (`game.tsv`) whose value changes what the host does, set away from 
 | `game_args +set r_swapInterval 1 +set com_adaptiveTickMaxHz 90` | [DOOM: Eternal](../../dm/games/0100B1A00D8CE000/README.md), [Wolfenstein II: The New Colossus](../../dm/games/01009040091E0000/README.md) | `game`, at goal | the profile selects the swap interval and adaptive tick ceiling by engine console variable name across builds |
 | `perf_mode boost` | [Big Brain Academy: Brain vs. Brain](../../dm/games/0100620012D6E000/README.md), [Rhythm Heaven Groove](../../dm/games/0100D9F01D474000/README.md) | `game`, at goal | a combination a Switch 1 never reports: a choice per game |
 | `screen_aspect on` | [Animal Crossing: New Horizons](../../dm/games/01006F8002326000/README.md), [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) | `game`, at goal | the output size is the host's, but the stubs that follow it (projections, layout panes, screen copies) are this build's code |
+| `snowdrop_pools 2048 512 1280` | [Mario + Rabbids Kingdom Battle](../../dm/games/010067300059A000/README.md), [Mario + Rabbids® Sparks of Hope](../../dm/games/0100317013770000/README.md) | `game`, at goal | the rewriter gates the allocator in any build (snowdrop_pools.py) and hle_svc.c keeps the native 12 GB on Mac and entitled iOS; the compact sizes apply only to an unentitled iPhone's alias region, a platform limit |
 | `stdalloc_cap 0xa0000000` | [Absolum](../../dm/games/0100A83022A22000/README.md), [Love Is All Around 2](../../dm/games/0100D2C024D06000/README.md) | `game`, at goal | what the regions after it need, measured by the NSP script's region check, or 1 GB from its heap check; the host's cap is the default |
 | `stdalloc_cap 0xc0000000` | [Digimon Story Time Stranger](../../dm/games/010062E01FE0C000/README.md), [Unrailed!](../../dm/games/010042C011476000/README.md) | `game`, at goal | what the regions after it need, measured by the NSP script's region check, or 1 GB from its heap check; the host's cap is the default |
 | `alloc_big_align on` | [13 Sentinels: Aegis Rim](../../dm/games/01003FC01670C000/README.md), [13 Sentinels: Aegis Rim (Asia)](../../dm/games/01008D7016438000/README.md), [13 Sentinels: Aegis Rim (Japan)](../../dm/games/010045C014650000/README.md), [Unicorn Overlord](../../dm/games/010069401ADB8000/README.md), [Unicorn Overlord (Asia)](../../dm/games/010054B01AD92000/README.md) | `game` → `host`, gap | the cause is a memory pool's GPU address, big-page aligned on hardware and the CPU address here: pool GPU addresses aligned as hardware does, or this alignment for every game |
