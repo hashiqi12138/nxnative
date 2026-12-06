@@ -239,19 +239,25 @@ static int pool_zero_copy(vkpool_t *p, uint8_t *mem, uint64_t size) {
     AHardwareBuffer_Desc d = {(uint32_t)size, 1, 1, AHARDWAREBUFFER_FORMAT_BLOB,
         AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER, 0, 0, 0};
     if (size > 0xffffffffull) return -1;
-    AHardwareBuffer *ahb; if (AHardwareBuffer_allocate(&d, &ahb)) return -1;
-    int sv[2]; if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv)) { AHardwareBuffer_release(ahb); return -1; }
+    AHardwareBuffer *ahb; if (AHardwareBuffer_allocate(&d, &ahb)) { VKRED_ONCE(90, "[vk] zero-copy: AHardwareBuffer_allocate failed (%zu bytes, BLOB, GPU_DATA_BUFFER): %s", (size_t)size, strerror(errno)); return -11; }
+    int sv[2]; if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv)) { AHardwareBuffer_release(ahb); return -12; }
     int fds[16], nfd = -1;
     if (!AHardwareBuffer_sendHandleToUnixSocket(ahb, sv[0])) nfd = recv_fds(sv[1], fds, 16);
     close(sv[0]); close(sv[1]);
-    if (nfd < 1) { AHardwareBuffer_release(ahb); return -1; }
+    if (nfd < 1) { VKRED_ONCE(90, "[vk] zero-copy: sendHandleToUnixSocket gave no fd"); AHardwareBuffer_release(ahb); return -13; }
     // copy the pool's current contents into the buffer through a temporary mapping, then put the buffer's pages at the pool's address
     uint8_t *tmp = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fds[0], 0);
     int ok = tmp != MAP_FAILED;
+    if (!ok) VKRED_ONCE(90, "[vk] zero-copy: the AHB's own mmap failed: %s", strerror(errno));
     if (ok) { memcpy(tmp, mem, size); munmap(tmp, size); }
-    ok = ok && mmap(mem, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fds[0], 0) == mem;
+    // MAP_FIXED over the pool's address: the one step that fails when the range cannot be replaced (a mapping
+    // already there that is not ours, an alignment the dma-buf does not offer). The errno says which.
+    void *at = mmap(mem, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fds[0], 0);
+    if (at != mem) VKRED_ONCE(90, "[vk] zero-copy: MAP_FIXED over the pool failed (got %p, errno %s): %s", at, strerror(errno),
+        "an earlier mapping owns part of the range, or the pool split across chunks it cannot span");
+    ok = ok && at == mem;
     for (int i = 0; i < nfd; i++) close(fds[i]);
-    if (!ok) { AHardwareBuffer_release(ahb); return -1; }
+    if (!ok) { AHardwareBuffer_release(ahb); return -14; }
     VkAndroidHardwareBufferPropertiesANDROID ap = {VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID};
     VkExternalMemoryBufferCreateInfo eb = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID};
     VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &eb, 0, size, POOL_USAGE, VK_SHARING_MODE_EXCLUSIVE};

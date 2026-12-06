@@ -2550,6 +2550,12 @@ static void exec_ops(const uint8_t *p) {
         // a replay stage on this backend (the Metal side skips tessellated draws too, nvn_mtl.m's draw gate);
         // BOTW sets it once at boot. Recorded and ignored, so the op does not fall into the unknown-op default.
         case OP_PATCH_SIZE: break;
+        // OP_LINE_WIDTH (nvnLineWidth, upstream added it to the record stream after the merge base): the Metal
+        // replay stores it in S.line_width and then ignores it at every draw (nvn_mtl.m:24372 et al) - Vulkan
+        // draws line width from the pipeline's dynamic state, and this port's translated pipelines set none for
+        // the fill modes NVN games use. Same answer here: acknowledge the op so it does not hit the unknown-op
+        // default (measured: BOTW in-game, two lines then silence - VKRED_ONCE).
+        case OP_LINE_WIDTH: break;
         default: VKRED_ONCE(82, "unknown record op %u", h.op); break;
         }
         p += h.size;
