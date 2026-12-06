@@ -17,6 +17,7 @@ import dmhost from 'libdmhost.so';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { display } from '@kit.ArkUI';
+import { promptAction } from '@kit.ArkUI';
 import { resourceManager } from '@kit.LocalizationKit';
 import { preferences } from '@kit.ArkData';
 import { ConfirmDialog } from '../components/ConfirmDialog';
@@ -27,6 +28,7 @@ import { picker } from '@kit.CoreFileKit';
 import { router } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { importPack, readPackHeader, readStamp, writeStamp, removeTree, PackInfo, ImportProgress } from './PackImport';
+import { packSave, saveDir, SaveProgress } from './SaveData';
 import { GameEntry, gamesDir, listGames, deleteGame, humanSize } from './GameLibrary';
 
 // The dev data import's loopback port (P2.1): devpush.py serves the pack here and `hdc fport` forwards the
@@ -51,6 +53,15 @@ const DM_BTN_UP: number = 1 << 13;
 const DM_BTN_RIGHT: number = 1 << 14;
 const DM_BTN_DOWN: number = 1 << 15;
 const DM_STICK_MAX: number = 32767;
+
+/** What an in-game report folder says about itself; state.json is written last, as the completeness marker. */
+interface ReportState {
+  title: string;
+  when: number;
+  saveFiles: number;
+  fps: string;
+  note: string;
+}
 
 // Stick zone centers/radii, normalized to the overlay's width (height follows the aspect ratio; hit tests are circular in vp space).
 // Redesigned ergonomic 20:9 thumb-arc stick zones (zero overlap with ABXY or centre viewport)
@@ -143,6 +154,7 @@ struct Index {
   /** The "leave the game?" question is up: the guest keeps running behind it until the answer is yes. */
   @State confirmExit: boolean = false;
   @State quickMenuOpen: boolean = false;
+  @State recording: boolean = true;         // the input recorder is on from launch (front_ohos.c)
   @State padVisible: boolean = true;
   @State audioVolume: number = 100;
   @State audioMuted: boolean = false;
@@ -704,6 +716,73 @@ struct Index {
 
   aboutToDisappear(): void {
     if (this.fpsTimer >= 0) { clearInterval(this.fpsTimer); this.fpsTimer = -1; }
+  }
+
+  /** The recorder's current state; false when this build has no recorder (DM_REC= in env.txt). */
+  private recState(): boolean {
+    try {
+      return dmhost.recording() as boolean;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /** Start/stop the input timeline from the quick menu. Stopping truncates it at this frame. */
+  private toggleRecording(): void {
+    try {
+      this.recording = dmhost.recording(!this.recording) as boolean;
+    } catch (e) {
+      this.recording = false;
+    }
+    promptAction.showToast({
+      message: this.recording ? '已开始录制输入' : '已停止录制，时间线截断在此',
+      duration: 2500,
+    });
+  }
+
+  /**
+   * In-game problem report: copy what a support bundle needs into a folder the PC can read.
+   *
+   * The save is the one thing only the app can read (files/save is 0700 and SELinux keeps the shell
+   * out), so it is packed here, in the same .nxsave the export picker writes. state.json is written
+   * last: its presence is what tells the PC side the folder is complete, never a half-written one.
+   */
+  private reportProblem(): void {
+    const ctx = this.getUIContext().getHostContext();
+    const files: string = ctx?.filesDir ?? '';
+    const titleId: string = this.selectedTitle;
+    if (files.length === 0 || !/^[0-9A-Fa-f]{16}$/.test(titleId)) {
+      promptAction.showToast({ message: '当前没有运行中的游戏，无法生成上报包', duration: 3000 });
+      return;
+    }
+    const gameDir: string = `${files}/games/${titleId}`;
+    const dir: string = `${gameDir}/reports/${Date.now()}`;
+    try {
+      try { fs.mkdirSync(`${gameDir}/reports`); } catch (e) { /* exists */ }
+      fs.mkdirSync(dir);
+      // The input timeline is written every 250 ms; flush the open state first so the report's
+      // input.keys covers everything up to this tap.
+      try { dmhost.flushInput(); } catch (e) { /* an older library has no recorder */ }
+      const n: number = packSave(saveDir(files, titleId), `${dir}/save.nxsave`, titleId,
+                                 (_p: SaveProgress) => {});
+      for (const name of ['crash.txt', 'env.txt', 'nx2a-data.json', 'profile.tsv', 'log.txt', 'input.keys']) {
+        try { fs.copyFileSync(`${gameDir}/${name}`, `${dir}/${name}`); } catch (e) { /* absent */ }
+      }
+      let fps: string = '';
+      try { fps = JSON.stringify(dmhost.getFps()); } catch (e) { fps = ''; }
+      const state: ReportState = {
+        title: titleId, when: Date.now(), saveFiles: n, fps: fps,
+        note: 'created in game; the PC adds its note when it pulls the folder',
+      };
+      const f = fs.openSync(`${dir}/state.json`,
+                            fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      try { fs.writeSync(f.fd, JSON.stringify(state)); } finally { fs.closeSync(f); }
+      promptAction.showToast({ message: `已生成上报包（${n} 个存档文件），连接电脑后用 nxreport pull 收集`, duration: 4000 });
+      dmhost.log(`report: ${dir} (${n} save files)`);
+    } catch (e) {
+      promptAction.showToast({ message: `上报失败：${e instanceof Error ? e.message : JSON.stringify(e)}`, duration: 4000 });
+      dmhost.log(`report failed: ${e instanceof Error ? e.message : JSON.stringify(e)}`);
+    }
   }
 
   // The pad is drawn only to show where the zones are: the game reads no touch, so the overlay is a capture-safe translucent guide.
@@ -1547,7 +1626,7 @@ struct Index {
           .align(Alignment.Top)
           .position({ x: '50%', y: 10 })
           .translate({ x: '-50%' })
-          .onClick(() => { this.quickMenuOpen = true; })
+          .onClick(() => { this.recording = this.recState(); this.quickMenuOpen = true; })
       }
 
       if (this.fpsVisible && this.isGame && !this.editMode) {
@@ -1849,7 +1928,38 @@ struct Index {
               .padding({ top: Space.s3 })
               .border({ width: { top: 1 }, color: Semantic.borderSubtle })
 
-              // 4. 安全退出
+              // 4. 输入录制开关：开机即录；停止时把时间线截断在当前位置，上报包只带这一段
+              Column({ space: Space.s2 }) {
+                Row() {
+                  Text('输入录制').fontSize(Font.label).fontColor(TextToken.primary)
+                  Blank()
+                  Text(this.recording ? '录制中' : '已停止')
+                    .fontSize(Font.label)
+                    .fontColor(this.recording ? Semantic.success : TextToken.secondary)
+                  Button(this.recording ? '停止' : '开始')
+                    .height(30).fontSize(Font.caption)
+                    .fontColor(this.recording ? Semantic.coral : TextToken.primary)
+                    .backgroundColor(Bg.card).borderRadius(Radius.sm)
+                    .padding({ left: 12, right: 12 })
+                    .onClick(() => { this.toggleRecording(); })
+                }.width('100%')
+                Text('停止后时间线在当前位置截断；上报包只带这段输入')
+                  .fontSize(Font.caption).fontColor(TextToken.secondary).width('100%')
+              }
+              .width('100%')
+              .padding({ top: Space.s3 })
+              .border({ width: { top: 1 }, color: Semantic.borderSubtle })
+
+              // 5. 上报问题：把当前存档、日志、崩溃报告与截图收进一个投稿包，供 PC 端 nxreport pull 收集
+              Button('上报问题（存档+日志）')
+                .width('100%').height(42).fontSize(Font.label).fontWeight(FontWeight.Medium)
+                .fontColor(TextToken.primary).backgroundColor(Bg.card)
+                .border({ width: 1, color: Semantic.borderSubtle, radius: Radius.md })
+                .borderRadius(Radius.md)
+                .margin({ top: Space.s2 })
+                .onClick(() => { this.reportProblem(); })
+
+              // 6. 安全退出
               Button('退出游戏')
                 .width('100%').height(42).fontSize(Font.label).fontWeight(FontWeight.Medium)
                 .fontColor(Semantic.danger).backgroundColor('rgba(239,68,68,0.14)')

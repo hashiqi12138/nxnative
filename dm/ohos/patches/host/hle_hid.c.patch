@@ -1,0 +1,27 @@
+--- a/host/hle_hid.c
++++ b/host/hle_hid.c
+@@ -630,6 +630,24 @@
+     atexit(dm_rec_finish);
+     LOG("DM_REC: recording player 1's input to %s as DM_KEYS steps in presented frames", e);
+ }
++#if defined(DM_OHOS)
++// OHOS: the in-game quick menu's recording switch. Stopping ends the open state at the current frame and
++// stops appending, so the file keeps exactly what was recorded up to the stop; starting again continues
++// the same timeline in the same file. The gap in between is not written, which the replay reads as "no
++// input", which is what the player did.
++int dm_rec_active(void) { return atomic_load(&g_rec_on); }
++void dm_rec_stop(void) {
++    if (!atomic_load(&g_rec_on)) return;
++    dm_rec_finish();
++    atomic_store(&g_rec_on, 0);
++    LOG("DM_REC: stopped by the player");
++}
++void dm_rec_resume(void) {
++    if (!g_rec_file || atomic_load(&g_rec_on)) return;
++    atomic_store(&g_rec_on, 1);
++    LOG("DM_REC: resumed by the player");
++}
++#endif
+ 
+ // Each stick held inside the circle of radius DM_STICK_MAX, as Horizon's hid reports it: a Switch stick's calibrated value never leaves that
+ // circle, while a Mac or iPhone controller's axes each reach ±1 on their own, so a diagonal read up to about 1.15 of full tilt (a DualSense

@@ -6,9 +6,11 @@
 #include "nvn_hmap.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef struct __attribute__((packed)) { uint64_t key; uint32_t stage, spv_off, spv_len, refl_off, refl_len, pad; } bent;
@@ -91,8 +93,21 @@ void vk_shader_coverage_report(void) {
 // hour. A crash skips this (the process does not return), which is why `nxctl crash` reads the log
 // for the last coverage line rather than expecting one in the report.
 __attribute__((destructor)) static void shader_cov_atexit(void) { vk_shader_coverage_report(); }
+// A run that crashes never reaches that destructor either. Missing shaders are rare after warm-up, so
+// this is cheap: report the running coverage about once a minute while the run is still alive.
+static _Atomic long long g_cov_last_report_ns;
+static void cov_report_periodic(void) {
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    long long now = (long long)ts.tv_sec * 1000000000ll + ts.tv_nsec;
+    long long last = atomic_load(&g_cov_last_report_ns);
+    if (!last) { atomic_store(&g_cov_last_report_ns, now); return; }   // first miss: start the clock
+    if (now - last < 60000000000ll) return;
+    if (!atomic_compare_exchange_strong(&g_cov_last_report_ns, &last, now)) return;
+    vk_shader_coverage_report();
+}
 void vk_shader_missing(uint64_t key) {
     cov_note(key, 0);
+    cov_report_periodic();
     pend_t p = {0};
     pthread_mutex_lock(&g_pend_mu);
     for (unsigned i = 0; i < NPEND && i < g_npend; i++) if (g_pend[i].key == key && g_pend[i].ctl) { p = g_pend[i]; p.ctl = malloc(p.nctl); if (p.ctl) memcpy(p.ctl, g_pend[i].ctl, p.nctl); break; }

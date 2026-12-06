@@ -1,10 +1,38 @@
 import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
+import { fileIo as fs } from '@kit.CoreFileKit';
+import { http } from '@kit.NetworkKit';
+import { packSave, importSave, saveDir, backupDir, readSaveHeader, saveSize, SaveProgress } from '../pages/SaveData';
+
+/** What an agent command leaves behind for the PC side to read (files/games/<title>/.nx2a-diag.json). */
+interface DiagMarker {
+  cmd: string;
+  title: string;
+  seq: string;
+  when: number;
+  ok: boolean;
+  error: string;
+  file: string;
+  files: number;
+  bytes: number;
+}
 
 export default class EntryAbility extends UIAbility {
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(0x0000, 'dmhost', 'Ability onCreate');
+    this.runAgentCommand(want);
+  }
+
+  /**
+   * A second `aa start` on a running app lands here, not in onCreate. The save is only reachable from
+   * inside the app (files/save is 0700), so this is the one door the PC side has: the command copies a
+   * save into the shared games folder, or restores one from it, and writes a marker nobody has to parse
+   * a screen for.
+   */
+  onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+    hilog.info(0x0000, 'dmhost', 'Ability onNewWant');
+    this.runAgentCommand(want);
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
@@ -21,5 +49,116 @@ export default class EntryAbility extends UIAbility {
     windowStage.loadContent('pages/LibraryPage', (err) => {
       if (err.code) hilog.error(0x0000, 'dmhost', 'loadContent: %{public}s', JSON.stringify(err));
     });
+  }
+
+  /** Read `nx2a.cmd`, `nx2a.title`, `nx2a.seq`, `nx2a.url` from the want. No command = a normal launch. */
+  private runAgentCommand(want: Want): void {
+    const params = want.parameters;
+    if (!params) return;
+    const cmd = params['nx2a.cmd'];
+    if (typeof cmd !== 'string' || cmd.length === 0) return;
+    const title = typeof params['nx2a.title'] === 'string' ? params['nx2a.title'] as string : '';
+    const seq = typeof params['nx2a.seq'] === 'string' ? params['nx2a.seq'] as string : '';
+    const url = typeof params['nx2a.url'] === 'string' ? params['nx2a.url'] as string : '';
+    // after the lifecycle call returns: a cold start still draws, and the PC side does not race the marker
+    setTimeout(() => this.agentCommand(cmd as string, title, seq, url), 50);
+  }
+
+  private async agentCommand(cmd: string, title: string, seq: string, url: string): Promise<void> {
+    const files: string = this.context.filesDir;
+    const dir: string = `${files}/games/${title}`;
+    const marker: DiagMarker = {
+      cmd: cmd, title: title, seq: seq, when: Date.now(), ok: false,
+      error: '', file: '', files: 0, bytes: 0,
+    };
+    if (!/^[0-9A-Fa-f]{16}$/.test(title)) {
+      marker.error = `bad title ${JSON.stringify(title)}`;
+      this.writeMarker(dir, marker);
+      return;
+    }
+    try {
+      if (cmd === 'export-save') {
+        const root: string = saveDir(files, title);
+        marker.bytes = saveSize(root);
+        marker.file = `${dir}/diag-save.nxsave`;
+        try { fs.unlinkSync(marker.file); } catch (e) { /* first export */ }
+        marker.files = packSave(root, marker.file, title, (_p: SaveProgress) => {});
+        marker.ok = true;
+      } else if (cmd === 'import-save') {
+        // The shell cannot write into the app sandbox (SELinux), so the file comes over HTTP from the
+        // PC that asked for the restore. A local path is still accepted when a debug build has put one
+        // there by other means.
+        const src: string = url.length > 0
+          ? await this.download(url, `${dir}/diag-restore.nxsave`)
+          : `${dir}/diag-restore.nxsave`;
+        const info = readSaveHeader(src);                 // throws with the reason when it is not a save
+        if (info.title !== title) throw new Error(`this is ${info.title}'s save, not ${title}'s`);
+        marker.files = importSave(src, saveDir(files, title), title, backupDir(files, title),
+                                  (_p: SaveProgress) => {});
+        marker.file = src;
+        marker.bytes = info.tarSize;
+        marker.ok = true;
+      } else if (cmd === 'import-replay') {
+        // The input timeline the host recorded as DM_KEYS steps. front_ohos.c uses replay.keys for the
+        // next launch only, then renames it, so a normal start is not the replay again.
+        if (url.length === 0) throw new Error('import-replay needs nx2a.url');
+        marker.file = await this.download(url, `${dir}/replay.keys`);
+        marker.bytes = fs.statSync(marker.file).size;
+        marker.ok = true;
+      } else {
+        marker.error = `unknown command ${cmd}`;
+      }
+    } catch (e) {
+      marker.error = e instanceof Error ? e.message : JSON.stringify(e);
+    }
+    this.writeMarker(dir, marker);
+  }
+
+  /** Fetch a file into the app's own directory. The PC serves one file for one restore, then stops. */
+  private async download(url: string, dest: string): Promise<string> {
+    const req = http.createHttp();
+    try {
+      const resp = await req.request(url, {
+        method: http.RequestMethod.GET,
+        expectDataType: http.HttpDataType.ARRAY_BUFFER,
+        connectTimeout: 15000,
+        readTimeout: 60000,
+      });
+      if (resp.responseCode !== 200 || !(resp.result instanceof ArrayBuffer)) {
+        throw new Error(`download failed: HTTP ${resp.responseCode}`);
+      }
+      const f = fs.openSync(dest, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      try {
+        fs.writeSync(f.fd, resp.result as ArrayBuffer);
+      } finally {
+        fs.closeSync(f);
+      }
+      return dest;
+    } finally {
+      req.destroy();
+    }
+  }
+
+  /** Write the marker where the shell can read it. games/ is 0777; files/save is 0700 and stays private. */
+  private writeMarker(dir: string, marker: DiagMarker): void {
+    try {
+      fs.mkdirSync(dir);
+    } catch (e) {
+      // exists (the normal case: the game was imported)
+    }
+    try {
+      const f = fs.openSync(`${dir}/.nx2a-diag.json`,
+                            fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+      try {
+        fs.writeSync(f.fd, JSON.stringify(marker));
+      } finally {
+        fs.closeSync(f);
+      }
+      hilog.info(0x0000, 'dmhost', 'agent command %{public}s: ok=%{public}s %{public}s',
+                 marker.cmd, marker.ok ? 'true' : 'false', marker.error);
+    } catch (e) {
+      hilog.error(0x0000, 'dmhost', 'agent command marker failed: %{public}s',
+                  e instanceof Error ? e.message : JSON.stringify(e));
+    }
   }
 }

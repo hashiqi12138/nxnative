@@ -99,6 +99,29 @@ static napi_value js_set_pad(napi_env env, napi_callback_info info) {
     return undef;
 }
 
+// flushInput(): end the input recorder's open state and write it now. The in-game report calls this
+// before copying input.keys, so the input since the last 250 ms flush is in the file too.
+void dm_rec_finish(void);   // hle_hid.c: the same call the graceful exit makes
+static napi_value js_flush_input(napi_env env, napi_callback_info info) {
+    (void)info;
+    napi_value undef; napi_get_undefined(env, &undef);
+    dm_rec_finish();
+    return undef;
+}
+
+// recording([on]): query or flip the input recorder. With no argument it returns whether recording is
+// on; with a boolean it starts/stops and returns the new state. Stopping flushes and ends the timeline.
+int dm_rec_active(void); void dm_rec_stop(void); void dm_rec_resume(void);   // hle_hid.c
+static napi_value js_recording(napi_env env, napi_callback_info info) {
+    napi_value argv[1] = {0}; size_t argc = 1; napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    if (argc >= 1 && argv[0]) {
+        bool on = false;
+        if (napi_get_value_bool(env, argv[0], &on) == napi_ok) { if (on) dm_rec_resume(); else dm_rec_stop(); }
+    }
+    napi_value out; napi_get_boolean(env, dm_rec_active() != 0, &out);
+    return out;
+}
+
 // log(msg: string): the page's progress in the same hilog stream as the native module. console.info does not reach it under a tag that
 // `hilog -T` can select here (measured), so the page reports through this instead.
 static napi_value js_log(napi_env env, napi_callback_info info) {
@@ -156,6 +179,7 @@ static napi_value dmhost_init(napi_env env, napi_value exports) {
         {"setSurfaceId", js_set_surface}, {"surfaceLost", js_surface_lost}, {"startGame", js_start},
         {"startDemo", js_demo}, {"stopDemo", js_demo_stop}, {"stopGame", js_stop}, {"setPad", js_set_pad}, {"log", js_log},
         {"getFps", js_get_fps}, {"setAudioVolume", js_set_audio_volume}, {"setAudioMuted", js_set_audio_muted},
+        {"flushInput", js_flush_input}, {"recording", js_recording},
     };
     for (size_t i = 0; i < sizeof fns / sizeof fns[0]; i++) {
         napi_value fn = NULL;

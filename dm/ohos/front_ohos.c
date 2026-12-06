@@ -88,6 +88,18 @@ static void env_under_root(const char *key, const char *root, char *buf, size_t 
     LOG("front: %s=%s", key, buf);
 }
 
+// A whole-file copy (the replay timeline is text, a few MB at most); 0 on success.
+static int copy_whole(const char *src, const char *dst) {
+    FILE *in = fopen(src, "rb"); if (!in) return -1;
+    FILE *out = fopen(dst, "wb"); if (!out) { fclose(in); return -1; }
+    char b[65536]; size_t n; int ok = 0;
+    while ((n = fread(b, 1, sizeof b, in)) > 0) if (fwrite(b, 1, n, out) != n) { ok = -1; break; }
+    if (ferror(in)) ok = -1;
+    fclose(in); if (fclose(out)) ok = -1;
+    if (ok) unlink(dst);
+    return ok;
+}
+
 // Start the host: argv[1] is the directory the modules were placed in (load_modules reads the NSOs from there); the module names come
 // from the game profile. Called on the thread napi_bridge.c created; returns when the game exits.
 void dm_ohos_game_start(const char *root, const char *save, const char *temp) {
@@ -113,6 +125,28 @@ void dm_ohos_game_start(const char *root, const char *save, const char *temp) {
     // env.txt with no overwrite, so a pack may still choose DM_AUDIO=0 (tests / replay).
     setenv("DM_AUDIO", "1", 0);
     snprintf(g_buf[2], sizeof g_buf[2], "%s/env.txt", root); env_file(g_buf[2]);
+    // Input recording is on by default (env.txt may override it: DM_REC= disables): player 1's physical
+    // input lands beside the pack as DM_KEYS steps, so a crash report can be replayed frame for frame
+    // even though seconds from host start drift. A replay.keys the PC placed is used for this launch
+    // only, then renamed: the next launch is a normal run, not the same recording again.
+    {
+        char rec[1200], rep[1200], used[1240], active[1240], arg[1300];
+        struct stat st;
+        snprintf(rec, sizeof rec, "%s/input.keys", root);
+        setenv("DM_REC", rec, 0);
+        snprintf(rep, sizeof rep, "%s/replay.keys", root);
+        snprintf(active, sizeof active, "%s/replay.keys.active", root);
+        unlink(active);   // stale from a run that crashed before it could clean up
+        if (!getenv("DM_KEYS") && !stat(rep, &st) && S_ISREG(st.st_mode) && !copy_whole(rep, active)) {
+            // The host reads its input timeline during init, so the copy is what it opens; the
+            // original is consumed now, which keeps the next launch a normal run even after a crash.
+            snprintf(arg, sizeof arg, "@%s", active);
+            setenv("DM_KEYS", arg, 0);
+            snprintf(used, sizeof used, "%s.used", rep);
+            if (rename(rep, used)) unlink(rep);
+            LOG("front: replaying %s for this launch", used);
+        }
+    }
     // Crash reports and guest-thread dumps use stderr directly (unlike LOG, which goes to hilog): keep them beside the pack as Android does.
     snprintf(g_buf[2], sizeof g_buf[2], "%s/log.txt", root);
     if (freopen(g_buf[2], "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
@@ -134,5 +168,10 @@ void dm_ohos_game_start(const char *root, const char *save, const char *temp) {
     int argc = 2; static char *argv[8]; argv[0] = (char *)"dmhost"; argv[1] = g_buf[3];
     int main(int, char **);   // host/main.c
     main(argc, argv);
+    {   // the replay copy is for this launch only; a crash leaves it, and the next start unlinks it
+        char active[1240];
+        snprintf(active, sizeof active, "%s/replay.keys.active", root);
+        unlink(active);
+    }
     LOG("front: the game returned");
 }

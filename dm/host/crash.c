@@ -87,6 +87,57 @@ static _Atomic uint64_t g_stall_log_ns;      // DM_STALL_LOG=<s> (default 10 s, 
 static _Atomic int g_watch_started;
 static void (*g_dump_hook)(void);
 static void (*g_wait_dump)(void);
+// Diagnostic settings the crash path reads. Parsed once in crash_install, while the process is healthy: getenv may
+// allocate, and a fault that arrives while another thread holds the allocator's lock would leave the report stuck -
+// the same class of stall as the fopen/dladdr calls this port already removed from the fault path.
+static int g_crash_no_dladdr;
+static char g_crash_peek[512];
+#if defined(DM_OHOS) || defined(__ANDROID__) || (defined(__linux__) && !defined(__APPLE__))
+// Host modules by address, collected at install time from /proc/self/maps (open/read at install is fine; the handler
+// only walks the table). The stack scan uses this instead of dladdr: an address outside every guest module prints as
+// "libdmhost.so+0x…" rather than stopping the report on the dynamic loader's lock. /proc/self/maps rather than
+// dl_iterate_phdr, because <link.h> pulls in <elf.h>, whose Elf64_* typedefs collide with dm.h's own.
+#include <fcntl.h>
+#define HMOD_MAX 48
+typedef struct { uintptr_t lo, hi; char name[64]; } hmod_t;
+static hmod_t g_hmod[HMOD_MAX];
+static int g_nhmod;
+static void hmod_collect(void) {
+    g_nhmod = 0;
+    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    char line[512]; int ln = 0;
+    for (;;) {
+        char c;
+        ssize_t r = read(fd, &c, 1);              // one byte at a time, as region_at does: no allocation, no fgets
+        if (r <= 0) break;
+        if (c != '\n') { if (ln + 1 < (int)sizeof line) line[ln++] = c; continue; }
+        line[ln] = 0; ln = 0;
+        unsigned long long a, b; char perm[8], path[256];
+        path[0] = 0;
+        if (sscanf(line, "%llx-%llx %7s %*s %*s %*s %255s", &a, &b, perm, path) < 3) continue;
+        if (perm[2] != 'x' || !path[0]) continue;  // executable ranges of a named file only
+        const char *n = strrchr(path, '/');
+        n = (n && n[1]) ? n + 1 : path;
+        int k = 0;
+        for (; k < g_nhmod; k++) if (!strcmp(g_hmod[k].name, n)) break;
+        if (k == g_nhmod) {
+            if (k >= HMOD_MAX) continue;
+            snprintf(g_hmod[k].name, sizeof g_hmod[k].name, "%s", n);
+            g_hmod[k].lo = (uintptr_t)a; g_hmod[k].hi = (uintptr_t)b; g_nhmod++;
+        } else {
+            if ((uintptr_t)a < g_hmod[k].lo) g_hmod[k].lo = (uintptr_t)a;
+            if ((uintptr_t)b > g_hmod[k].hi) g_hmod[k].hi = (uintptr_t)b;
+        }
+    }
+    close(fd);
+}
+static const hmod_t *hmod_of(uintptr_t a) {
+    for (int i = 0; i < g_nhmod; i++) if (a >= g_hmod[i].lo && a < g_hmod[i].hi) return &g_hmod[i];
+    return NULL;
+}
+#define CRASH_HOST_MODULES 1
+#endif
 __attribute__((weak)) void dm_session_events_end_crash_sig(int sig) { (void)sig; }   // session_events.c provides the strong definition (standalone tests link crash.c alone)
 #ifndef dm_focus_seen
 __attribute__((weak)) int dm_focus_seen(void) { return 1; }                          // hle_oe.c: 1 in focus with no library applet open
@@ -231,15 +282,21 @@ void crash_off(const char *tag, uint64_t a) {   // Also used by diag.c
     module_t *m = module_of((void *)a);
     // dladdr walks the dynamic loader's module list under its lock, which is not signal-handler safe: a thread
     // holding that lock when the fault arrived leaves the report stuck here - the Fast Fusion crash file stopped at
-    // "[dm] CRASH sig=11" with no addr/pc/lr line, this call being the first thing after it. module_of's guest-module
-    // scan is a plain memory compare, so a guest address never reaches dladdr; a host address outside every loaded
-    // module calls it, and DM_VK_CRASH_NO_DLADDR=1 skips even that (pc/lr then print as bare addresses).
-    Dl_info di;
-    static int no_dladdr = -1;
-    if (no_dladdr < 0) { const char *e = getenv("DM_VK_CRASH_NO_DLADDR"); no_dladdr = e && atoi(e) != 0; }
-    int have = !m && !no_dladdr && dladdr((void *)a, &di);
+    // "[dm] CRASH sig=11" with no addr/pc/lr line, this call being the first thing after it. On this port the host
+    // ranges were collected at install, so a host address becomes "libdmhost.so+0x…" without the lock. Apple has no
+    // such table here and keeps dladdr, with DM_VK_CRASH_NO_DLADDR (read once at install: getenv may allocate) able
+    // to skip it.
     char b[256];
+#if defined(CRASH_HOST_MODULES)
+    const hmod_t *hm = m ? NULL : hmod_of((uintptr_t)a);
+    if (hm) snprintf(b, sizeof b, " %s%s%s+%#llx", tag && *tag ? tag : "", tag && *tag ? "=" : "",
+                     hm->name, (unsigned long long)(a - hm->lo));
+    else crash_fmt_addr(b, sizeof b, tag, a, m, NULL);
+#else
+    Dl_info di;
+    int have = !m && !g_crash_no_dladdr && dladdr((void *)a, &di);
     crash_fmt_addr(b, sizeof b, tag, a, m, have ? &di : NULL);
+#endif
     fputs(b, stderr);
 }
 // Frame pointer backtrace: x29 chain [fp]=previous frame's fp, [fp+8]=return address; only 8-byte aligned, monotonically increasing frames are walked.
@@ -340,10 +397,15 @@ void crash_dump_stack(FILE *f, uint64_t fp, uint64_t sp) {
         }
         if (i >= 0) seen_above = 1;
         if (v < 0x100000000ull || (v & 3)) continue;
-        Dl_info di;
         int mod = -1; for (int k = 0; k < g_nmod; k++) { uint64_t b = (uint64_t)(uintptr_t)g_mod[k].base; if (v >= b && v < b + g_mod[k].size) mod = k; }
         if (mod >= 0) { fprintf(f, " [%+d]%s+%#llx", i * 8, g_mod[mod].name, (unsigned long long)(v - (uint64_t)(uintptr_t)g_mod[mod].base)); n++; }
-        else if (dladdr((void *)v, &di) && di.dli_sname && di.dli_fname && strstr(di.dli_fname, "dmhost")) { fprintf(f, " [%+d]%s+%#llx", i * 8, di.dli_sname, (unsigned long long)(v - (uint64_t)di.dli_saddr)); n++; }
+#if defined(CRASH_HOST_MODULES)
+        // A host address: the module ranges collected at install, not dladdr (see hmod_collect). "libdmhost.so+off"
+        // names the library and the offset; the symbol is in the map file, and no lock is taken here.
+        else { const hmod_t *hm = hmod_of((uintptr_t)v); if (hm) { fprintf(f, " [%+d]%s+%#llx", i * 8, hm->name, (unsigned long long)(v - hm->lo)); n++; } }
+#else
+        else { Dl_info di; if (dladdr((void *)v, &di) && di.dli_sname && di.dli_fname && strstr(di.dli_fname, "dmhost")) { fprintf(f, " [%+d]%s+%#llx", i * 8, di.dli_sname, (unsigned long long)(v - (uint64_t)di.dli_saddr)); n++; } }
+#endif
     }
     fputc('\n', f);
 }
@@ -432,8 +494,9 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
     }
     // DM_CRASH_PEEK="sp+0x248*,x22-0x20": 0x100 bytes at each address, given as sp or a register plus or minus an offset, a trailing * reading the pointer stored there first
     // (PRAGMATA's render function keeps its current draw item at sp + 0x248: the item and what it points at tell where a bad pointer came from); with what the graphics layer knows of it
-    if (getenv("DM_CRASH_PEEK")) {
-        char spec[512]; snprintf(spec, sizeof spec, "%s", getenv("DM_CRASH_PEEK"));
+    // The string was copied at install: getenv allocates and is not safe in the handler.
+    if (g_crash_peek[0]) {
+        char spec[512]; snprintf(spec, sizeof spec, "%s", g_crash_peek);
         for (char *tok = strtok(spec, ","); tok; tok = strtok(NULL, ",")) {
             uint64_t a = 0; char *p = tok;
             if (!strncmp(p, "sp", 2)) { a = DM_UC_SS(uc)->__sp; p += 2; }
@@ -470,6 +533,12 @@ void crash_thread_init(void) {
 }
 void crash_install(void) {
     crash_thread_init();
+    // Everything the fault path reads from the environment, read once here while it is safe to allocate.
+    { const char *e = getenv("DM_VK_CRASH_NO_DLADDR"); g_crash_no_dladdr = e && atoi(e) != 0; }
+    { const char *e = getenv("DM_CRASH_PEEK"); if (e) snprintf(g_crash_peek, sizeof g_crash_peek, "%s", e); }
+#if defined(CRASH_HOST_MODULES)
+    hmod_collect();   // host module ranges for the stack scan; dl_iterate_phdr takes the loader's lock, not the handler's
+#endif
 #if defined(DM_OHOS)
     // Open the crash report's file now, while the process is healthy: on_crash then only calls write(2), which needs
     // no lock and cannot fault on a stdio buffer. DM_ROOT is the game's folder (front_ohos.c sets it); without it the
