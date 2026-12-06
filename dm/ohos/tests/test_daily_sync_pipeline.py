@@ -220,6 +220,26 @@ def test_a_green_gate_is_logged_with_its_tail(env, monkeypatch):
     assert 'build gate green: build: linked' in log
 
 
+def test_the_build_gate_compiles_the_runtime_library_not_a_game(env, monkeypatch):
+    """The HAP carries the game-less runtime library; a --game build bakes one profile's constants in."""
+    ds, script, _n, _o, _w = env
+    preflight_clean(script)
+    script.queue += [
+        (1, ''), (0, ''),
+        (0, ''),
+        (0, ''), (0, ''), (0, ''),
+        (0, ''), (0, ''),
+        (0, ''), (0, ''), (0, ''), (0, 'abc1234'),
+        (0, ''), (0, ' M x\n'), (0, ''), (0, ''), (0, 'def5678'),
+    ]
+    rc, _log = run(env, monkeypatch, [])
+    assert rc == 0
+    build = next(argv for argv in script.calls
+                 if any(str(part).endswith('build_ohos.py') for part in argv))
+    assert '--lib' in build
+    assert '--game' not in build
+
+
 # ---- the CI pin ----
 
 def test_the_pin_moves_to_the_merged_sha(env, monkeypatch):

@@ -25,7 +25,7 @@
  
  // Diagnostic DM_ALIAS_WINDOWS=<window MB>: every 30 s, the mapped memory of each window of that size in the alias region (windows aligned to the size in absolute addresses, counted from the page
  // bitmap; windows with nothing mapped are left out). For sizing an allocator that reserves fixed, aligned windows and commits pages from each window's start: Unreal's FMallocBinned3 takes
-@@ -1346,6 +1350,17 @@
+@@ -1394,6 +1398,17 @@
                  base = mb + lo; size = hi - lo;
              }
          }
@@ -43,7 +43,7 @@
          else if (addr >= MACH_VM_MAX_ADDRESS) {
              // Horizon describes addresses past the process limit with a reserved block whose end wraps to zero.
              base = MACH_VM_MAX_ADDRESS; size = 0 - base; state = 0x10; perm = 0;
-@@ -1358,6 +1373,7 @@
+@@ -1406,6 +1421,7 @@
              if (addr < top && addr >= bottom) { base = bottom; size = ssz; state = 0xB/*Stack*/; perm = 3; }
              else { query_external_gap(addr, bottom, top, mm, &base, &size); state = 0/*Free*/; perm = 0; }
          }

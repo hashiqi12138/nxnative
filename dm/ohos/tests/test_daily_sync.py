@@ -164,21 +164,12 @@ def test_self_test_flag_returns_zero(daily_sync, monkeypatch):
     assert daily_sync.main() == 0
 
 
-def test_the_default_game_is_the_profile_under_test(daily_sync, monkeypatch):
-    """The build gate compiles one profile; the default must stay the one the port was brought up on."""
-    seen = {}
-
-    def fake_parse(self, args=None):
-        raise SystemExit(0)
-
-    monkeypatch.setattr('sys.argv', ['daily_sync.py', '--self-test'])
-    daily_sync.main()
-    # the default lives in the argparse setup; assert it through the help text
-    import argparse
-    p = argparse.ArgumentParser()
-    # the module's own default is checked by reading the source's default string
+def test_the_build_gate_has_no_game_profile(daily_sync):
+    """The gate compiles the one runtime library the HAP carries; the pack's profile.tsv supplies
+    the game constants. A --game argument would bake one title's constants into the shipped host."""
     src = pathlib.Path(daily_sync.__file__).read_text(encoding='utf-8')
-    assert "default='01007EF00011E000'" in src
+    assert "'--game'" not in src
+    assert "'--lib'" in src
 
 
 # ---- the pipeline, against a fake git ----

@@ -10,7 +10,7 @@
 #   -> mirror the nested tree into the outer repo, commit, push outer main
 # Nothing is pushed unless every gate is green; a dirty tree (a person or agent is working) aborts the run.
 # The log is dm/ohos/out/daily_sync.log (verdicts, abort reasons, the conflict list).
-#   python tools/daily_sync.py [--dry-run] [--no-push] [--self-test] [--game <id>]
+#   python tools/daily_sync.py [--dry-run] [--no-push] [--self-test]
 # Windows scheduled task "NxohosDailySync" runs it daily (06:30), see tools/daily_sync.ps1 outside the repo.
 import argparse, datetime, os, re, subprocess, sys, time
 
@@ -95,7 +95,6 @@ def main():
     ap.add_argument('--dry-run', action='store_true', help='fetch and report only; no branch, no merge, no push')
     ap.add_argument('--no-push', action='store_true', help='run the full pipeline but keep the outer commit local')
     ap.add_argument('--self-test', action='store_true', help='check the pin/conflict helpers and exit')
-    ap.add_argument('--game', default='01007EF00011E000', help='the profile the build gate compiles (default: %(default)s)')
     a = ap.parse_args()
     if a.self_test: return self_test()
 
@@ -167,8 +166,10 @@ def main():
         log('merged %s: clean' % up_sha[:8])
 
     # ---- gates: queue re-export, guard, build ----
+    # The gate compiles the one runtime library the HAP carries (no --game): a per-game build bakes that
+    # profile's constants in and would let the gate pass on an artifact no pack can use.
     for name, cmd in (('export', [sys.executable, EXPORT]), ('guard', [sys.executable, GUARD]),
-                      ('build', [sys.executable, BUILD, '--game', a.game, '--lib'])):
+                      ('build', [sys.executable, BUILD, '--lib'])):
         rc, out = sh(cmd, cwd=NESTED, timeout=1800)
         tail = [l for l in out.strip().splitlines() if l.strip()][-1] if out.strip() else ''
         if rc: log('ABORT: %s gate red: %s' % (name, tail[:200])); cleanup(); return 1
