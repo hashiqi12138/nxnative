@@ -253,6 +253,17 @@ static const VkBufferUsageFlags POOL_USAGE0 = VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
 #if defined(DM_OHOS)
 static int pool_zero_copy(vkpool_t *p, uint8_t *mem, uint64_t size) {
     if (size > 0xffffffffull || !V.dev_ext_ohos_memory) return -1;
+    // The host page is 16 KB here (not 4 KB as on the Android devices this code shaped itself around). mmap with
+    // MAP_FIXED replaces whole host pages: a pool that starts or ends inside a 16 KB page would pull its
+    // neighbours' anonymous pages into the dma-buf vma - their contents overwritten, and the tracker's later
+    // mprotect on them faulting the replay's reads (measured: sig=11 in memcpy from vk_pools_sync, BotW's
+    // +0x123000 pool is 4 KB aligned but 0x3000 off the 16 KB edge). Only a 16 KB-aligned pool of whole pages
+    // keeps the neighbourhood intact; the rest stay copied, as they were before this path existed.
+    // getpagesize() reports 4 KB here while the kernel's mmap granularity on this device is 16 KB (measured: a
+    // 4 KB-aligned pool at 0x...22000 failed MAP_FIXED with EINVAL, its 16 KB-aligned neighbour did not). Take the
+    // larger of the two so a pool is only claimed when whole 16 KB pages are its own.
+    { uintptr_t pg = (uintptr_t)getpagesize(); if (pg < 0x4000) pg = 0x4000;
+      if (((uintptr_t)mem | size) & (pg - 1)) return -3; }
     OH_NativeBuffer_Config c = {(int32_t)size, 1, AHARDWAREBUFFER_FORMAT_BLOB,
         (int32_t)(DM_OHOS_NB_USAGE_DMA | DM_OHOS_NB_USAGE_CPU_READ | DM_OHOS_NB_USAGE_CPU_WRITE | DM_OHOS_NB_USAGE_CPU_READ_OFTEN), 0};
     AHardwareBuffer *ahb = OH_NativeBuffer_Alloc(&c);
@@ -372,12 +383,22 @@ void mtl_pool_add(const void *mem, uint64_t size) {
     for (uint64_t o = 0; o < size; o += c) pool_add_one((const uint8_t *)mem + o, size - o < c ? size - o : c, a, a + size);
     if (size > c) VKLOG("memory pool %p +%#llx: %llu chunks of at most %#llx", mem, (unsigned long long)size, (unsigned long long)((size + c - 1) / c), c);
 }
+#if defined(DM_OHOS)
+// Zero copy is OPT-IN on OHOS (DM_VK_ZEROCOPY=1): the import works and the pages land at the game's addresses,
+// but the dirty-page tracker's protection protocol does not hold on a dma-buf vma here - a protected page takes
+// writes without a claimable fault, and once one pool's vma is torn down and rebuilt the tracker's per-page state
+// and the kernel's protection disagree, which ends in a fault storm (measured: 21 consecutive on_crash entries
+// with no report, BotW, 2026-12-06). Off by default, the copied path is what every earlier build ran.
+static int dm_zc_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_ZEROCOPY"); on = e && atoi(e) != 0; } return on; }
+#else
+static int dm_zc_on(void) { return !getenv("DM_VK_NO_ZEROCOPY"); }   // Android: on unless switched off, as before
+#endif
 static void pool_add_one(const void *mem, uint64_t size, uint64_t base, uint64_t end) {
     pthread_rwlock_wrlock(&g_pool_mu);
     if (g_npool == MAXPOOL) { pthread_rwlock_unlock(&g_pool_mu); die("[vk] too many memory pools"); }
     vkpool_t *p = &g_pool[g_npool]; memset(p, 0, sizeof *p);
     p->lo = (uint64_t)(uintptr_t)mem; p->hi = p->lo + size; p->base = base; p->end = end; { static uint64_t ser; p->serial = ++ser; }
-    int zc = ((uintptr_t)mem & 0xfff) || (size & 0xfff) ? -3 : getenv("DM_VK_NO_ZEROCOPY") ? -4 : zc_over(end - base) ? -5 : pool_zero_copy(p, (uint8_t *)mem, size);
+    int zc = ((uintptr_t)mem & 0xfff) || (size & 0xfff) ? -3 : !dm_zc_on() ? -4 : zc_over(end - base) ? -5 : pool_zero_copy(p, (uint8_t *)mem, size);
     if (zc) {
         static int said; if (!said++) VKLOG("[RED] memory pool %p +%#llx could not be zero-copy (%d): a GPU copy is refreshed before each submission (slow)", mem, (unsigned long long)size, zc);
         VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, size, POOL_USAGE, VK_SHARING_MODE_EXCLUSIVE};
@@ -411,21 +432,16 @@ void mtl_pool_del(const void *mem) {
         if (i == g_npool) { pthread_rwlock_unlock(&g_pool_mu); return; }
         vkpool_t p = g_pool[i]; g_pool[i] = g_pool[--g_npool]; pool_ord_make(); __atomic_fetch_add(&g_pool_gen, 1, __ATOMIC_RELEASE);
         pthread_rwlock_unlock(&g_pool_mu);
-#if defined(DM_OHOS)
-        if (p.zero_copy) {
-            // The pool's pages are the dma-buf and the GPU's VkBuffer points at the same physical storage: putting
-            // anonymous pages back over them (pool_copy_back) would leave the buffer's contents behind and the game's
-            // next use of the address reading freed memory. The game's memory pool is being returned to it as the game
-            // gave it - an anonymous range it may reuse - and the buffer goes with the imported memory's last
-            // reference below, after the fences have waited (vk_defer_free_buffer runs past the current submission).
-            nvn_dirty_remove_range(mem);   // in case registration raced this teardown (pool_add_one removes on success)
-        } else
-#endif
+        // pool_copy_back runs for every zero-copy pool, OHOS included: it saves the contents, replaces the pages
+        // with anonymous memory, and restores them. That is what releases the dma-buf vma - skipping it left the
+        // range owned by the old buffer, and the game's next pool at the same address could not MAP_FIXED over it
+        // (VM_PFNMAP vmas are not split: EINVAL, measured as pools falling back to copied after a while). The
+        // VkBuffer goes with vk_defer_free_buffer below, past the fences.
         if (p.zero_copy) pool_copy_back(&p);
         vk_defer_free_buffer(p.buf, p.mem);   // the native buffer goes with the imported memory's last reference
         if (p.ahb) {
 #if defined(DM_OHOS)
-            // The dma-buf mapping the zero-copy made is torn down with the address range; drop the buffer's reference
+            nvn_dirty_remove_range(mem);   // in case registration raced this teardown (pool_add_one removes on success)
             OH_NativeBuffer_Unreference((OH_NativeBuffer *)p.ahb);
 #else
             AHardwareBuffer_release(p.ahb);
