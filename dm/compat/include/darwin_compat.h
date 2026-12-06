@@ -82,6 +82,9 @@ typedef uint8_t UInt8;
 // Darwin's statfs / fstatfs (hle_svc.c guest-file disk room): OHOS has statvfs instead. f_fstypename / MNT_LOCAL are
 // filled so the "local APFS" diagnostic stays quiet; the guest-file layer is optional (DM_GUEST_FILE) and OHOS runs anonymous by default
 #include <sys/statvfs.h>
+// The three Darwin socket details hle_ldn.c needs (SO_NOSIGPIPE, IP_BOUND_IF, sin_len). Included from here
+// because this header is force-included into every translation unit, so a caller cannot forget it.
+#include "dm_socket.h"
 #include <string.h>
 #ifndef MNT_LOCAL
 #define MNT_LOCAL 0x1000

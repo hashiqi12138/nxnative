@@ -90,3 +90,16 @@ static inline void dispatch_resume(dispatch_source_t s) {
     if (pthread_create(&s->thread, NULL, dispatch_timer_th, s)) __atomic_store_n(&s->started, 0, __ATOMIC_RELEASE);
     else pthread_detach(s->thread);
 }
+
+// dispatch_queue_create: a serial queue, which hle_net_resolve.c makes one of to run its DNS queries on.
+// There is no run loop here, so the queue is a handle that remembers its label and nothing more: every
+// dispatch_async_f on it runs the function on its own thread (as the global queue path does), which is the
+// behaviour that caller needs - it only wants the work off its own thread and one query at a time, and it
+// serialises the calls itself.
+struct dispatch_queue { const char *label; };
+static inline dispatch_queue_t dispatch_queue_create(const char *label, void *attr) {
+    (void)attr;
+    struct dispatch_queue *q = calloc(1, sizeof *q);
+    if (q) q->label = label;
+    return (dispatch_queue_t)q;
+}

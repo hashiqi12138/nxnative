@@ -95,16 +95,35 @@ PORT = srcs('ohos/*.c')
 if a.gfx != 'vk': PORT = [p for p in PORT if p.name != 'gfx_vk_present_ohos.c']
 ASM = srcs('host/entry.S', 'gfx/nvn/nvn_entry.S', 'gfx/nvn/nvn_thunks.S')
 VPX = srcs('third_party/libvpx/**/*.c')   # VP9, for the movie decoder (hle_movie.c); its own config headers, warnings off
+# libopus: the single-stream and multi-stream Opus decoders the hwopus service hands to hle_codec.c. Upstream
+# builds it the same way (Makefile: OPUS_SRC = find third_party/opus -name '*.c'). Its headers come from
+# third_party/opus/include, which the compiler line adds below.
+# The arm/*_neon_intr.c files are left out: they are the run-time-dispatch NEON kernels, selected by a build that
+# defines OPUS_HAVE_RTCD and has the intrinsics Opus' own configure tests for. The generic C paths in the same
+# files decode the same streams, which is what this port needs.
+OPUS = [p for p in srcs('third_party/opus/**/*.c') if '_neon_intr' not in p.name]
 PORT_SKIP = {'build_ohos.py'}
 
-INC = ['-include', str(DM / 'compat/include/darwin_compat.h'), f'-I{DM / "compat/include"}', f'-I{DM / "ohos/include"}', f'-I{DM / "ohos"}', f'-I{DM / "gfx/vk"}', f'-I{DM / "host"}',
-       f'-I{DM / "gfx/nvn"}', f'-I{DM / "gfx/tex"}', f'-I{DM / "gfx/nvn/include"}', f'-I{gen / NAME}', f'-I{DM / "third_party/libvpx"}',
-       f'-I{DM / "third_party/stb_vorbis"}']
+INC = (['-include', str(DM / 'compat/include/darwin_compat.h')]
+       + ['-I' + str(p) for p in (
+           DM / 'compat/include', DM / 'ohos/include', DM / 'ohos', DM / 'gfx/vk', DM / 'host',
+           DM / 'gfx/nvn', DM / 'gfx/tex', DM / 'gfx/nvn/include', gen / NAME,
+           DM / 'third_party/libvpx', DM / 'third_party/stb_vorbis', DM / 'third_party/opus/include')])
 CFLAGS = [TARGET, f'--sysroot={SYSROOT}', f'-O{a.O}'] + DBG + ['-fPIC', '-fno-omit-frame-pointer', '-ffixed-x18', '-Wall', '-Wno-unused-function', '-Wno-unused-variable',
           '-Wno-unused-but-set-variable', '-Wno-format', '-Wno-deprecated-declarations', '-Wno-gnu-folding-constant', '-Werror=implicit-function-declaration',
           '-Werror=return-type', '-Werror=incompatible-pointer-types', '-Werror=int-conversion', '-D_GNU_SOURCE', '-DDM_OHOS=1', '-fno-strict-aliasing',
           '-fvisibility=hidden'] + (['-DDM_RELEASE=1'] if a.release else [])
 VPX_FLAGS = [TARGET, f'--sysroot={SYSROOT}', '-O2'] + DBG + ['-fPIC', '-ffixed-x18', f'-I{DM / "third_party/libvpx"}', f'-I{DM / "third_party/libvpx/config"}', '-w']
+# libopus is configured by its own build system upstream; this is the equivalent of what its configure produces on
+# a Linux/ARM64 target, which is what the decoder needs and nothing more:
+#   VAR_ARRAYS      temporary allocation from the stack, the mode its configure picks when the compiler has VLAs
+#   OPUS_HAVE_RTCD  the run-time CPU dispatch table (celt's *_intr.c files), off here: the NEON paths need the
+#                   ARM intrinsics Opus' own build selects, and the generic C paths decode the same streams
+#   -I celt -I silk -I include   its headers include each other by bare name
+OPUS_FLAGS = [TARGET, f'--sysroot={SYSROOT}', '-O2'] + DBG + [
+    '-fPIC', '-ffixed-x18', '-w', '-DVAR_ARRAYS', '-DOPUS_BUILD',
+    f'-I{DM / "third_party/opus/include"}', f'-I{DM / "third_party/opus/celt"}',
+    f'-I{DM / "third_party/opus/silk"}', f'-I{DM / "third_party/opus"}']
 
 stamp = obj / 'flags.stamp'; flags = hashlib.sha256(repr((CFLAGS, INC, CC)).encode()).hexdigest()
 if not stamp.exists() or stamp.read_text() != flags:   # compiler flags changed: every object is rebuilt
@@ -130,6 +149,7 @@ def compile_one(s):
     if not dep_stale(o, d, src): return s, o, 0, ''
     if s.suffix == '.S': fl = [TARGET, f'--sysroot={SYSROOT}'] + DBG
     elif 'third_party/libvpx' in str(s).replace(os.sep, '/'): fl = VPX_FLAGS
+    elif 'third_party/opus' in str(s).replace(os.sep, '/'): fl = OPUS_FLAGS
     else: fl = CFLAGS + INC
     r = subprocess.run([CC] + fl + ['-MMD', '-MF', str(d), '-c', str(src), '-o', str(o)], capture_output=True, text=True, errors='replace')
     return s, o, r.returncode, r.stderr
@@ -143,7 +163,7 @@ def build(files):
             elif err.strip() and '--verbose' in sys.argv: print(err, file=sys.stderr)
     return objs, failed
 
-all_files = HOST + GFX + VKB + COMPAT + PORT + ASM + VPX
+all_files = HOST + GFX + VKB + COMPAT + PORT + ASM + VPX + OPUS
 objs, failed = build(all_files)
 print(f'compiled {len(all_files)} sources, {len(failed)} failed' + (': ' + ', '.join(str(f.relative_to(DM)) for f in failed) if failed else ''))
 if failed and not a.keep_going: sys.exit(1)

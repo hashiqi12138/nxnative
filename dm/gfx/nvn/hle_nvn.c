@@ -20,6 +20,12 @@
 #include "nvn_raytrace.h"
 #include "nvn_timestamp.h"
 #include "../../host/front.h"
+// Upstream's virtual-pool bounds code uses MIN without defining it here: on Apple it arrives through a system
+// header this port does not include, so the build stopped at "call to undeclared function 'MIN'". Guarded, so a
+// platform that does define it keeps its own.
+#ifndef MIN
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#endif
 #include "nvn_dirty.h"
 #include <mach/mach_time.h>
 #include <CommonCrypto/CommonDigest.h>

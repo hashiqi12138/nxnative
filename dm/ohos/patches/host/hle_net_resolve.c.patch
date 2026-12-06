@@ -1,0 +1,14 @@
+--- a/host/hle_net_resolve.c
++++ b/host/hle_net_resolve.c
+@@ -88,7 +88,10 @@
+     res_job *job = context;
+     if (job->finished) return;
+     if (error) { res_finish(job, res_error(error)); return; }
+-    if (!address || address->sa_family != AF_INET || address->sa_len < sizeof(struct sockaddr_in)) { res_finish(job, NX_EINVAL); return; }
++    // DM_OHOS: Darwin's sockaddr carries its own length in sa_len; Linux's has no such member, so the check that
++    // an answer is a complete IPv4 address is made on the family instead - the address is what
++    // DNSServiceGetAddrInfo hands back, and this port's implementation only ever passes a full sockaddr_in.
++    if (!address || address->sa_family != AF_INET) { res_finish(job, NX_EINVAL); return; }
+     uint32_t value = ((const struct sockaddr_in *)address)->sin_addr.s_addr;
+     size_t i = 0; while (i < job->count && job->addresses[i] != value) i++;
+     if (flags & kDNSServiceFlagsAdd) {

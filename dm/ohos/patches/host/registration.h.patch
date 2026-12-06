@@ -1,6 +1,6 @@
 --- a/host/registration.h
 +++ b/host/registration.h
-@@ -4,6 +4,9 @@
+@@ -5,8 +5,11 @@
  // Every producer in a section uses the same type. Keep its natural alignment:
  // stronger per-global alignment or ASan redzones would insert gaps in the array.
  // Suppress only the entry's redzones; its functions and pointed-to data stay checked.
@@ -11,3 +11,5 @@
 -    __attribute__((used, section("__DATA," sect), aligned(_Alignof(type)), no_sanitize("address"))) \
 +    __attribute__((used, DM_SECTION(sect), aligned(_Alignof(type)), no_sanitize("address"))) \
      static const type name = __VA_ARGS__
+ 
+ // The Mach-O header of the image that holds the host: the executable in a normal build,

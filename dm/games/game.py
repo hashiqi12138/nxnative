@@ -196,6 +196,10 @@ RT_FIELDS = [
     ('id', 'DM_GAME_ID', 'str'), ('name', 'DM_GAME_NAME', 'str'), ('program_id', 'DM_GAME_PROGRAM_ID', 'u64'),
     ('nmod', 'DM_GAME_NMOD', 'int'), ('romfs_marker', 'DM_GAME_ROMFS_MARKER', 'str'),
     ('mem_reserve', 'DM_GAME_MEM_RESERVE', 'u64'), ('mem_alias', 'DM_GAME_MEM_ALIAS', 'u64'),
+    # The builtin header has carried mem_alias_align since upstream added it; this table did not, so a runtime
+    # host saw no DM_GAME_MEM_ALIAS_ALIGN at all and hle_svc.c's boundary check failed to compile. Same key,
+    # same default as the builtin line below.
+    ('mem_alias_align', 'DM_GAME_MEM_ALIAS_ALIGN', 'u64'),
     ('mem_stack', 'DM_GAME_MEM_STACK', 'u64'), ('app_pool', 'DM_GAME_APP_POOL', 'u64'),
     ('mem_used', 'DM_GAME_MEM_USED', 'u64'), ('sys_resource', 'DM_GAME_SYS_RESOURCE', 'u64'),
     ('args', 'DM_GAME_ARGS', 'str'), ('env', 'DM_GAME_ENV', 'str'), ('launch_param', 'DM_GAME_LAUNCH_PARAM', 'str'),

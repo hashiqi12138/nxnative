@@ -63,7 +63,7 @@
  #include <signal.h>
  #include <dlfcn.h>
  #include <sys/ucontext.h>
-@@ -115,8 +171,15 @@
+@@ -173,8 +229,15 @@
  void crash_off(const char *tag, uint64_t a) {   // Also used by diag.c
  #define off crash_off
      module_t *m = module_of((void *)a);
@@ -80,7 +80,7 @@
      char b[256];
      crash_fmt_addr(b, sizeof b, tag, a, m, have ? &di : NULL);
      fputs(b, stderr);
-@@ -175,6 +238,14 @@
+@@ -233,6 +296,14 @@
  }
  __attribute__((weak)) void dm_gfx_addr_note(uint64_t a, char *note, size_t n) { (void)a; if (n) note[0] = 0; }   // nvn_mtl.m provides the strong definition
  __attribute__((weak)) void dm_vm_census(FILE *f) { (void)f; }   // memstat.m provides the strong definition (tests that link crash.c alone have none)
@@ -95,7 +95,7 @@
  static int crash_read_u64(uint64_t base, int64_t byte_off, uint64_t *out) {
      if (byte_off < 0) {
          uint64_t d = (uint64_t)(-byte_off);
-@@ -220,19 +291,56 @@
+@@ -278,19 +349,56 @@
  }
  static void on_crash(int sig, siginfo_t *si, void *uc_) {
      ucontext_t *uc = uc_;
@@ -154,7 +154,7 @@
          for (int k = 0; k < 2; k++) { module_t *m = module_of((void *)at[k]);
              n += m ? snprintf(b + n, sizeof b - n, " %s=%s+%#llx", k ? "lr" : "pc", m->name, at[k] - (uint64_t)m->base) : snprintf(b + n, sizeof b - n, " %s=%#llx", k ? "lr" : "pc", at[k]); }
          n += snprintf(b + n, sizeof b - n, "\n");
-@@ -240,14 +348,17 @@
+@@ -298,14 +406,17 @@
          _exit(128 + sig);
      }
      funlockfile(stderr);
@@ -177,7 +177,7 @@
          if (a < 0x100000000ull || (a & 7) || vm_read_overwrite(mach_task_self(), (vm_address_t)a, sizeof w, (vm_address_t)w, &got) != KERN_SUCCESS || got != sizeof w) continue;
          fprintf(stderr, "[dm] *x%d:", i);
          for (int k = 0; k < 6; k++) off("", w[k]);
-@@ -256,7 +367,7 @@
+@@ -314,7 +425,7 @@
      // What the graphics layer knows of the addresses in the registers (dm_gfx_addr_note: the memory pool, a texture's storage, a GPU write the host recorded on the page). A game's own
      // data overwritten with float words (PRAGMATA's render command lists) asks whether the GPU or a host copy wrote there
      for (int i = 0; i < 29; i++) {
@@ -186,7 +186,7 @@
          if (a < 0x100000000ull) continue;
          dm_gfx_addr_note(a, note, sizeof note);
          if (note[0]) fprintf(stderr, "[dm] x%d %#llx:%s\n", i, (unsigned long long)a, note);
-@@ -267,8 +378,8 @@
+@@ -325,8 +436,8 @@
          char spec[512]; snprintf(spec, sizeof spec, "%s", getenv("DM_CRASH_PEEK"));
          for (char *tok = strtok(spec, ","); tok; tok = strtok(NULL, ",")) {
              uint64_t a = 0; char *p = tok;
@@ -197,7 +197,7 @@
              else continue;
              if (*p == '+' || *p == '-') { long long d = strtoll(p, &p, 0); a += (uint64_t)d; }
              if (*p == '*') { uint64_t v = 0; vm_size_t got = 0; if (vm_read_overwrite(mach_task_self(), (vm_address_t)a, 8, (vm_address_t)&v, &got) != KERN_SUCCESS || got != 8) { fprintf(stderr, "[dm] peek %s: %#llx unreadable\n", tok, (unsigned long long)a); continue; } a = v; }
-@@ -280,8 +391,8 @@
+@@ -338,8 +449,8 @@
              fputc('\n', stderr);
          }
      }
@@ -208,7 +208,7 @@
      // How full the address space is: an allocation that found no room (a thread's stack, a realloc, a Metal heap) aborts with the footprint far below the memory limit (issue #2444)
      dm_vm_census(stderr);
      if (g_dump_hook) g_dump_hook();
-@@ -301,6 +412,31 @@
+@@ -359,6 +470,31 @@
  }
  void crash_install(void) {
      crash_thread_init();
@@ -239,4 +239,4 @@
 +#endif
      struct sigaction sa = {.sa_sigaction = on_crash, .sa_flags = SA_SIGINFO | SA_ONSTACK};
      sigaction(SIGALRM, &sa, 0);
-     // Both watchdogs are turned on only when a test explicitly sets DM_WATCH / DM_WATCH_STALL: the product (the player launches from the desktop, no environment variables) turns on neither.
+     // Killing watchdogs are turned on only when a test explicitly sets DM_WATCH / DM_WATCH_STALL: the product (the player launches from the desktop, no environment variables) turns on neither.
