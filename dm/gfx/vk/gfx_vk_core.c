@@ -91,7 +91,13 @@ void vk_init(void) {
     if (V.qf == qn) die("[vk] no graphics + compute queue");
     uint32_t ne = 0; vkEnumerateDeviceExtensionProperties(V.pd, NULL, &ne, NULL);
     VkExtensionProperties *ex = calloc(ne, sizeof *ex); vkEnumerateDeviceExtensionProperties(V.pd, NULL, &ne, ex);
-    const char *want[] = {"VK_KHR_swapchain", "VK_ANDROID_external_memory_android_hardware_buffer", "VK_EXT_queue_family_foreign", "VK_EXT_custom_border_color",
+    const char *want[] = {"VK_KHR_swapchain",
+#if defined(DM_OHOS)
+                          "VK_OHOS_external_memory",          // the pool import (ohos_vk_platform.h; the Android AHB extension does not exist here)
+#else
+                          "VK_ANDROID_external_memory_android_hardware_buffer",
+#endif
+                          "VK_EXT_queue_family_foreign", "VK_EXT_custom_border_color",
                           "VK_EXT_robustness2", "VK_EXT_depth_clip_control", "VK_EXT_provoking_vertex", "VK_EXT_index_type_uint8", "VK_EXT_transform_feedback",
                           "VK_GOOGLE_display_timing"};
     const char *on[64]; uint32_t non = 0;
@@ -157,6 +163,9 @@ void vk_init(void) {
     vkGetPhysicalDeviceFeatures2(V.pd, &fx);
     // transform feedback (NVN BeginTransformFeedback; gfx_vk_exec.c xfb_*): Xenoblade Chronicles 3 captures particle state with it
     V.has_xfb = fxf.transformFeedback && has_ext(ex, ne, "VK_EXT_transform_feedback"); fxf.geometryStreams = 0;
+#if defined(DM_OHOS)
+    V.dev_ext_ohos_memory = has_ext(ex, ne, "VK_OHOS_external_memory") && is_on(on, non, "VK_OHOS_external_memory");   // on[] keeps only the extensions the device had
+#endif
     fr2.robustBufferAccess2 = 0; fr2.robustImageAccess2 = 0;   // nullDescriptor only: unbound slots read 0 without a dummy
     V.has_custom_border = fcb.customBorderColors && has_ext(ex, ne, "VK_EXT_custom_border_color");
     V.has_robust2 = fr2.nullDescriptor && has_ext(ex, ne, "VK_EXT_robustness2");
@@ -234,7 +243,54 @@ static const VkBufferUsageFlags POOL_USAGE0 = VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
     VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
     VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
 #define POOL_USAGE (POOL_USAGE0 | (V.has_xfb ? VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT : 0))   // any pool range may be a transform feedback buffer
-// Zero copy: the pages of [mem, mem+size) become an AHardwareBuffer's, imported as a VkBuffer. 0 on success
+// Zero copy: the pages of [mem, mem+size) become a native buffer's, imported as a VkBuffer. 0 on success.
+// Android: an AHardwareBuffer's dma-buf mapped over the pool with mmap(MAP_FIXED), imported through
+// VK_ANDROID_external_memory_android_hardware_buffer. OHOS: the same shape with the system's own objects -
+// OH_NativeBuffer_Alloc makes the buffer, OH_NativeBuffer_Map maps it anywhere, mremap(MREMAP_FIXED) moves
+// that mapping onto the pool's address (replacing the anonymous pages the game had there), and
+// VkImportNativeBufferInfoOHOS imports the same buffer as the VkBuffer's storage through
+// VK_OHOS_external_memory (vulkan_ohos.h; its two calls are libvulkan.so globals).
+#if defined(DM_OHOS)
+static int pool_zero_copy(vkpool_t *p, uint8_t *mem, uint64_t size) {
+    if (size > 0xffffffffull || !V.dev_ext_ohos_memory) return -1;
+    OH_NativeBuffer_Config c = {(int32_t)size, 1, AHARDWAREBUFFER_FORMAT_BLOB,
+        (int32_t)(DM_OHOS_NB_USAGE_DMA | DM_OHOS_NB_USAGE_CPU_READ | DM_OHOS_NB_USAGE_CPU_WRITE | DM_OHOS_NB_USAGE_CPU_READ_OFTEN), 0};
+    AHardwareBuffer *ahb = OH_NativeBuffer_Alloc(&c);
+    if (!ahb) { VKRED_ONCE(90, "[vk] zero-copy: OH_NativeBuffer_Alloc failed (%zu bytes, BLOB, DMA): %s", (size_t)size, strerror(errno)); return -11; }
+    // The dma-buf fd: OH_NativeBuffer keeps it private, but a window buffer wrapping the same buffer exposes
+    // it through BufferHandle.fd (OH_NativeWindow_GetBufferHandleFromNative). With the fd, the pages go to the
+    // pool's address with a plain mmap(MAP_FIXED) - legal for a dma-buf where mremap is not (mremap refuses to
+    // move a VM_PFNMAP vma, EINVAL on this device; mmap just builds the vma where it is told to).
+    OHNativeWindowBuffer *nwb = OH_NativeWindow_CreateNativeWindowBufferFromNativeBuffer(ahb);
+    BufferHandle *h = nwb ? OH_NativeWindow_GetBufferHandleFromNative(nwb) : NULL;
+    int fd = h ? h->fd : -1;
+    if (fd < 0) { VKRED_ONCE(90, "[vk] zero-copy: no dma-buf fd from the window buffer (handle %p)", (void *)h); if (nwb) OH_NativeWindow_DestroyNativeWindowBuffer(nwb); OH_NativeBuffer_Unreference(ahb); return -13; }
+    // copy the pool's current contents in through a throwaway mapping, then put the buffer's pages at the pool's address
+    uint8_t *tmp = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    int ok = tmp != MAP_FAILED;
+    if (!ok) VKRED_ONCE(90, "[vk] zero-copy: the dma-buf's own mmap failed: %s", strerror(errno));
+    if (ok) { memcpy(tmp, mem, size); munmap(tmp, size); }
+    void *at = mmap(mem, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+    if (at != mem) VKRED_ONCE(90, "[vk] zero-copy: MAP_FIXED over the pool failed (got %p, errno %s)", at, strerror(errno));
+    ok = ok && at == mem;
+    if (!ok) { if (nwb) OH_NativeWindow_DestroyNativeWindowBuffer(nwb); OH_NativeBuffer_Unreference(ahb); return -14; }
+    // The window buffer stays alive for the pool's life: its handle's fd is what a later remap would need, and
+    // destroying it closes nothing (the buffer holds its own reference), but keeping it costs one struct.
+    VkNativeBufferUsageOHOS ub = {VK_STRUCTURE_TYPE_NATIVE_BUFFER_USAGE_OHOS, NULL,
+        (uint64_t)(DM_OHOS_NB_USAGE_DMA | DM_OHOS_NB_USAGE_CPU_READ | DM_OHOS_NB_USAGE_CPU_WRITE | DM_OHOS_NB_USAGE_CPU_READ_OFTEN)};
+    VkNativeBufferPropertiesOHOS ap = {VK_STRUCTURE_TYPE_NATIVE_BUFFER_PROPERTIES_OHOS, &ub, 0, 0};
+    if (vkGetNativeBufferPropertiesOHOS(V.dev, ahb, &ap)) { VKRED_ONCE(90, "[vk] zero-copy: vkGetNativeBufferPropertiesOHOS failed"); if (nwb) OH_NativeWindow_DestroyNativeWindowBuffer(nwb); OH_NativeBuffer_Unreference(ahb); return -2; }
+    VkImportNativeBufferInfoOHOS imp = {VK_STRUCTURE_TYPE_IMPORT_NATIVE_BUFFER_INFO_OHOS, NULL, ahb};
+    VkMemoryDedicatedAllocateInfo ded = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, &imp, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, size, POOL_USAGE, VK_SHARING_MODE_EXCLUSIVE};
+    if (vkCreateBuffer(V.dev, &bi, NULL, &p->buf)) { if (nwb) OH_NativeWindow_DestroyNativeWindowBuffer(nwb); OH_NativeBuffer_Unreference(ahb); return -2; }
+    ded.buffer = p->buf;
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &ded, ap.allocationSize, vk_mem_type(ap.memoryTypeBits, 0, 0)};
+    if (vkAllocateMemory(V.dev, &ai, NULL, &p->mem) || vkBindBufferMemory(V.dev, p->buf, p->mem, 0)) { vkDestroyBuffer(V.dev, p->buf, NULL); if (nwb) OH_NativeWindow_DestroyNativeWindowBuffer(nwb); OH_NativeBuffer_Unreference(ahb); return -2; }
+    p->ahb = ahb; p->zero_copy = 1;
+    return 0;
+}
+#else
 static int pool_zero_copy(vkpool_t *p, uint8_t *mem, uint64_t size) {
     AHardwareBuffer_Desc d = {(uint32_t)size, 1, 1, AHARDWAREBUFFER_FORMAT_BLOB,
         AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN | AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER, 0, 0, 0};
@@ -269,6 +325,7 @@ static int pool_zero_copy(vkpool_t *p, uint8_t *mem, uint64_t size) {
     p->ahb = ahb; p->zero_copy = 1;
     return 0;
 }
+#endif
 // A zero-copy pool's dma-buf mapped again over [mem, mem+len) in one piece per chunk, read-only (nvn_dirty_defrag: the mappings its protection split never merge). 0 = done
 int vk_pool_remap_ro(void *mem, size_t len) {
     int rc = 0; uint64_t done = 0;
@@ -276,11 +333,19 @@ int vk_pool_remap_ro(void *mem, size_t len) {
     for (int i = 0; i < g_npool && !rc; i++) {
         vkpool_t *p = &g_pool[i]; if (p->base != (uint64_t)(uintptr_t)mem || p->end - p->base != len) continue;
         if (!p->zero_copy) { if (!p->shadow) { rc = -1; break; } done += p->hi - p->lo; continue; }   // a copied pool: nothing to map again (its protection stays as it is), and done, so defrag stops taking its pages busy
+#if defined(DM_OHOS)
+        // OHOS: the OH_NativeBuffer mapping the pool was given at zero-copy time is still in place (mremap put
+        // it at p->lo and nothing has unmapped it); only its protection differs from what defrag wants. Read-only
+        // is what it must come back as, and mprotect covers that without a second mapping.
+        void *at = (void *)(uintptr_t)p->lo;
+        rc = mprotect(at, p->hi - p->lo, PROT_READ) == 0 ? 0 : -1;
+#else
         int sv[2], fds[16], nfd = -1; if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv)) { rc = -1; break; }
         if (!AHardwareBuffer_sendHandleToUnixSocket(p->ahb, sv[0])) nfd = recv_fds(sv[1], fds, 16);
         close(sv[0]); close(sv[1]);
         void *at = (void *)(uintptr_t)p->lo; rc = nfd >= 1 && mmap(at, p->hi - p->lo, PROT_READ, MAP_SHARED | MAP_FIXED, fds[0], 0) == at ? 0 : -1;
         for (int k = 0; k < nfd; k++) close(fds[k]);
+#endif
         if (!rc) done += p->hi - p->lo;
     }
     pthread_rwlock_unlock(&g_pool_mu);
@@ -323,6 +388,17 @@ static void pool_add_one(const void *mem, uint64_t size, uint64_t base, uint64_t
         VKCHK(vkAllocateMemory(V.dev, &ai, NULL, &p->mem)); VKCHK(vkBindBufferMemory(V.dev, p->buf, p->mem, 0));
         void *m; VKCHK(vkMapMemory(V.dev, p->mem, 0, VK_WHOLE_SIZE, 0, &m)); p->shadow = m;
     }
+#if defined(DM_OHOS)
+    else {
+        // A zero-copy pool's pages are one physical buffer for CPU and GPU: a CPU write is visible to the GPU
+        // and a GPU write to the CPU without any host help, so the dirty-page tracker must not manage them. Its
+        // mprotect lands on the dma-buf vma and its write fault then reports a page the tracker does not own
+        // (state NONE, writable 0) - measured as the in-game crash this guards against (sig=11 in memcpy from
+        // mtl_sub_begin's copy-back, 2026-12-06). hle_nvn.c registers every pool before the backend sees it, so
+        // the registration is undone here rather than skipped there.
+        nvn_dirty_remove_range(mem);
+    }
+#endif
     g_npool++; pool_ord_make(); __atomic_fetch_add(&g_pool_gen, 1, __ATOMIC_RELEASE);
     pthread_rwlock_unlock(&g_pool_mu);
     static uint64_t zc_bytes, cp_bytes; if (zc) cp_bytes += size; else zc_bytes += size;
@@ -335,9 +411,26 @@ void mtl_pool_del(const void *mem) {
         if (i == g_npool) { pthread_rwlock_unlock(&g_pool_mu); return; }
         vkpool_t p = g_pool[i]; g_pool[i] = g_pool[--g_npool]; pool_ord_make(); __atomic_fetch_add(&g_pool_gen, 1, __ATOMIC_RELEASE);
         pthread_rwlock_unlock(&g_pool_mu);
+#if defined(DM_OHOS)
+        if (p.zero_copy) {
+            // The pool's pages are the dma-buf and the GPU's VkBuffer points at the same physical storage: putting
+            // anonymous pages back over them (pool_copy_back) would leave the buffer's contents behind and the game's
+            // next use of the address reading freed memory. The game's memory pool is being returned to it as the game
+            // gave it - an anonymous range it may reuse - and the buffer goes with the imported memory's last
+            // reference below, after the fences have waited (vk_defer_free_buffer runs past the current submission).
+            nvn_dirty_remove_range(mem);   // in case registration raced this teardown (pool_add_one removes on success)
+        } else
+#endif
         if (p.zero_copy) pool_copy_back(&p);
-        vk_defer_free_buffer(p.buf, p.mem);   // the AHardwareBuffer goes with the imported memory's last reference
-        if (p.ahb) AHardwareBuffer_release(p.ahb);
+        vk_defer_free_buffer(p.buf, p.mem);   // the native buffer goes with the imported memory's last reference
+        if (p.ahb) {
+#if defined(DM_OHOS)
+            // The dma-buf mapping the zero-copy made is torn down with the address range; drop the buffer's reference
+            OH_NativeBuffer_Unreference((OH_NativeBuffer *)p.ahb);
+#else
+            AHardwareBuffer_release(p.ahb);
+#endif
+        }
     }
 }
 vkpool_t *vk_pool_of(uint64_t addr, uint64_t len) {

@@ -4,9 +4,12 @@
  * and (c) the "NVN pool memory is GPU memory" shortcut, which is an AHardwareBuffer import on Android. On HarmonyOS:
  *   (a) OHNativeWindow, owned by the XComponent and handed over by napi_bridge.c;
  *   (b) vkCreateSurfaceOHOS (VK_OHOS_surface), from the SDK's own <vulkan/vulkan_ohos.h>;
- *   (c) not used: pool_zero_copy() fails at AHardwareBuffer_allocate() and the backend falls back to the (slower but
- *       correct) copied pools. A native-buffer import path can replace it later without touching the replay code.
- * The shims below keep the shared sources compiling unchanged; nothing here is meant to work by itself.
+ *   (c) the same shape through OH_NativeBuffer + VK_OHOS_external_memory, implemented in gfx_vk_core.c's
+ *       pool_zero_copy under DM_OHOS: OH_NativeBuffer_Alloc makes the buffer, OH_NativeBuffer_Map plus
+ *       mremap(MREMAP_FIXED) puts its pages at the pool's address (replacing the anonymous pages there), and
+ *       VkImportNativeBufferInfoOHOS imports the same buffer as the VkBuffer's storage. The Android-named
+ *       AHardwareBuffer functions below are the only shims the shared code needs for the types; the calls
+ *       themselves are OHOS branches in the shared source, not overloads here.
  */
 #pragma once
 #if !defined(DM_OHOS)
@@ -14,6 +17,7 @@
 #endif
 
 #include <native_window/external_window.h>   /* OHNativeWindow */
+#include <native_buffer/native_buffer.h>     /* OH_NativeBuffer_* */
 #include <vulkan/vulkan.h>
 #include <vulkan/vulkan_ohos.h>
 
@@ -29,23 +33,27 @@ static inline int ANativeWindow_getHeight(ANativeWindow *w) { int a = 0, b = 0; 
 static inline int ANativeWindow_setFrameRate(ANativeWindow *w, float fps, int compat) { (void)w; (void)fps; (void)compat; return 0; }
 #define ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE 0
 
-/* ---- AHardwareBuffer: not available; every call fails, so the pool stays a copied one ---- */
-typedef struct AHardwareBuffer AHardwareBuffer;
-typedef struct {
-    uint32_t width, height, layers, format;
-    uint64_t usage;
-    uint32_t stride, rfu0;
-    uint64_t rfu1;
-} AHardwareBuffer_Desc;
-#define AHARDWAREBUFFER_FORMAT_BLOB 0x21
+/* ---- AHardwareBuffer: the type the shared code names; on OHOS it IS an OH_NativeBuffer ----
+ * gfx_vk_core.c's DM_OHOS branches call the OH_NativeBuffer API directly; what remains here is the type and
+ * the format/usage constants its Android-shaped code reads. */
+typedef OH_NativeBuffer AHardwareBuffer;
+typedef struct { uint32_t width, height, layers, format; uint64_t usage; uint32_t stride, rfu0; uint64_t rfu1; } AHardwareBuffer_Desc;
+
+#define AHARDWAREBUFFER_FORMAT_BLOB 38                    /* NATIVEBUFFER_PIXEL_FMT_BLOB (buffer_common.h) */
 #define AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN 1ull
 #define AHARDWAREBUFFER_USAGE_CPU_WRITE_OFTEN 2ull
 #define AHARDWAREBUFFER_USAGE_GPU_DATA_BUFFER 0x100ull
-static inline int AHardwareBuffer_allocate(const AHardwareBuffer_Desc *d, AHardwareBuffer **out) { (void)d; if (out) *out = 0; return -1; }
-static inline void AHardwareBuffer_release(AHardwareBuffer *b) { (void)b; }
-static inline int AHardwareBuffer_sendHandleToUnixSocket(const AHardwareBuffer *b, int fd) { (void)b; (void)fd; return -1; }
 
-/* The Vulkan Android-import structures the shared sources name (dead code here: pool_zero_copy returns before them). */
+/* The OHOS usage bits the zero-copy path needs, named for the shared code's branch. */
+#define DM_OHOS_NB_USAGE_DMA         NATIVEBUFFER_USAGE_MEM_DMA
+#define DM_OHOS_NB_USAGE_CPU_READ    NATIVEBUFFER_USAGE_CPU_READ
+#define DM_OHOS_NB_USAGE_CPU_WRITE   NATIVEBUFFER_USAGE_CPU_WRITE
+#define DM_OHOS_NB_USAGE_CPU_READ_OFTEN NATIVEBUFFER_USAGE_CPU_READ_OFTEN
+
+/* The Vulkan Android-import structures the shared sources name. On OHOS the driver's VK_OHOS_external_memory
+ * (vulkan_ohos.h) provides the real import; the shared code's DM_OHOS branch builds the OHOS structs directly
+ * (VkImportNativeBufferInfoOHOS, vkGetNativeBufferPropertiesOHOS), so these Android aliases only carry the
+ * Android-shaped fields across the branch boundary. */
 typedef struct VkAndroidHardwareBufferPropertiesANDROID {
     VkStructureType sType; const void *pNext; VkDeviceSize allocationSize; uint32_t memoryTypeBits;
 } VkAndroidHardwareBufferPropertiesANDROID;
@@ -55,6 +63,3 @@ typedef struct VkImportAndroidHardwareBufferInfoANDROID {
 #define VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID ((VkStructureType)1000129000)
 #define VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID ((VkStructureType)1000129001)
 #define VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID 0x00000400ull
-static inline VkResult vkGetAndroidHardwareBufferPropertiesANDROID(VkDevice d, AHardwareBuffer *b, VkAndroidHardwareBufferPropertiesANDROID *p) {
-    (void)d; (void)b; (void)p; return VK_ERROR_INITIALIZATION_FAILED;
-}

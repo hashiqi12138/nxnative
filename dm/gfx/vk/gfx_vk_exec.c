@@ -2550,6 +2550,11 @@ static void exec_ops(const uint8_t *p) {
         // a replay stage on this backend (the Metal side skips tessellated draws too, nvn_mtl.m's draw gate);
         // BOTW sets it once at boot. Recorded and ignored, so the op does not fall into the unknown-op default.
         case OP_PATCH_SIZE: break;
+        // OP_DEPTH_BOUNDS (nvnCommandBufferSetDepthBoundsTest): the Metal replay stores it in S.dbnd and re-applies
+        // it on the encoder (nvn_mtl.m:20933); the Vulkan pipelines here do not enable the depth-bounds test, so the
+        // recorded values have no stage to apply to. Acknowledged and ignored, as OP_PATCH_SIZE above - a run once
+        // logs it once (VKRED_ONCE) and in-game BotW hits it (measured 2026-12-06), so the silence is deliberate.
+        case OP_DEPTH_BOUNDS: break;
         // OP_LINE_WIDTH (nvnLineWidth, upstream added it to the record stream after the merge base): the Metal
         // replay stores it in S.line_width and then ignores it at every draw (nvn_mtl.m:24372 et al) - Vulkan
         // draws line width from the pipeline's dynamic state, and this port's translated pipelines set none for

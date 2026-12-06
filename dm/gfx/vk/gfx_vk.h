@@ -6,7 +6,11 @@
 #define VK_NO_PROTOTYPES
 #if defined(DM_OHOS)
 #include "ohos_vk_platform.h"   /* ANativeWindow = OHNativeWindow, vkCreateSurfaceOHOS, the AHardwareBuffer stand-ins */
+/* VK_OHOS_external_memory's two entry points, loaded through the instance table like vkCreateSurfaceOHOS
+ * (VK_FNS's VK_LOADI; VK_NO_PROTOTYPES keeps vulkan_ohos.h from declaring them as imports). */
+#define DM_VK_OHOS_MEM_LIST(X) X(vkGetNativeBufferPropertiesOHOS) X(vkGetMemoryNativeBufferOHOS)
 #else
+#define DM_VK_OHOS_MEM_LIST(X)
 #define VK_USE_PLATFORM_ANDROID_KHR
 #include <android/hardware_buffer.h>
 #include <android/native_window.h>
@@ -32,7 +36,7 @@
 // the two platform calls: the window surface and the Android hardware-buffer import
 #if defined(DM_OHOS)
 #define DM_VK_SURF_LIST(X) X(vkCreateSurfaceOHOS)
-#define DM_VK_AHB_PROPS(X)
+#define DM_VK_AHB_PROPS(X) DM_VK_OHOS_MEM_LIST(X)   // VK_OHOS_external_memory's pair, instance-level (see below)
 #else
 #define DM_VK_SURF_LIST(X) X(vkCreateAndroidSurfaceKHR)
 #define DM_VK_AHB_PROPS(X) X(vkGetAndroidHardwareBufferPropertiesANDROID)
@@ -68,6 +72,9 @@ typedef struct {
     VkPhysicalDeviceProperties props; VkPhysicalDeviceMemoryProperties mem;
     VkPipelineCache pcache;
     int has_bc, has_astc, has_gs, has_depth_clip_ctl, has_custom_border, has_robust2, has_xfb, has_imageless, has_dtiming, has_dynrender, has_timeline;
+#if defined(DM_OHOS)
+    int dev_ext_ohos_memory;   // VK_OHOS_external_memory enabled: the pool import path (ohos_vk_platform.h) may run
+#endif
     float max_aniso;
 } vkdev_t;
 extern vkdev_t V;
