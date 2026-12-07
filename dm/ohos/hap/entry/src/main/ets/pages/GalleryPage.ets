@@ -1,14 +1,27 @@
 /*
- * GalleryPage.ets - the design system's proof page (S1).
+ * GalleryPage.ets - Player Media Gallery ("精彩瞬间") + Design System Showcase (Phase 2).
  *
- * It renders every token and every component state on one scroll, so the palette, type scale, spacing rhythm and
- * focus treatment can be judged before any product screen is built. It is a development page: the game library
- * replaces it as the entry point, and it stays reachable for future design work.
+ * Scans <filesDir>/games/<titleId>/reports/<ts>/frames/*.{jpg,jpeg,png} and
+ * <filesDir>/screenshots/ asynchronously with watchdog-safe yielding (setTimeout(..., 1)),
+ * renders a curated 16:9 media showcase with game filter chips + full-screen Lightbox +
+ * DocumentViewPicker export, and retains the S1 Design Token Proof view via a toggle.
  */
 
-import { Bg, Text as TextToken, Semantic, CoverPalette, Space, Font, Radius, Motion, Size, Z } from '../theme/Tokens';
+import { fileIo as fs, picker } from '@kit.CoreFileKit';
+import { router } from '@kit.ArkUI';
+import { Bg, Surface, Text as TextToken, Semantic, Platform, CoverPalette, Space, Font, Radius, Motion, Size, Z } from '../theme/Tokens';
+import { GameEntry, gamesDir, listGameNames, displayName, isSwitch2, imageUriFor } from './GameLibrary';
 
-/** A row of a colour swatch, so a token's name and value stay visible next to it. */
+interface MediaItem {
+  id: string;
+  titleId: string;
+  gameName: string;
+  filePath: string;
+  uri: string;
+  label: string;
+  mtime: number;
+}
+
 interface Swatch {
   name: string;
   value: string;
@@ -18,239 +31,444 @@ interface Swatch {
 @Entry
 @Component
 struct GalleryPage {
-  private readonly bgSwatches: Swatch[] = [
-    { name: 'bg/base', value: Bg.base, note: 'app background' },
-    { name: 'bg/elevated', value: Bg.elevated, note: 'panels, sheets' },
-    { name: 'bg/card', value: Bg.card, note: 'a card at rest' },
-    { name: 'bg/cardHover', value: Bg.cardHover, note: 'focus / press' }
-  ];
+  @State mode: string = 'media'; // 'media' | 'tokens'
+  @State items: MediaItem[] = [];
+  @State loading: boolean = true;
+  @State selectedGame: string = 'ALL';
+  @State filterGames: GameEntry[] = [];
+  @State lightbox: MediaItem | null = null;
+  @State toast: string = '';
+  private toastTimer: number = -1;
 
-  private readonly textSwatches: Swatch[] = [
-    { name: 'text/primary', value: TextToken.primary, note: '15.8:1' },
-    { name: 'text/secondary', value: TextToken.secondary, note: '6.4:1' },
-    { name: 'text/tertiary', value: TextToken.tertiary, note: '3.4:1 decorative' }
+  private readonly bgSwatches: Swatch[] = [
+    { name: 'Bg.base', value: Bg.base, note: 'obsidian app base' },
+    { name: 'Bg.elevated', value: Bg.elevated, note: 'panels, sheets' },
+    { name: 'Bg.card', value: Bg.card, note: 'card at rest' },
+    { name: 'Surface.glassDark', value: Surface.glassDark, note: 'BlurStyle.Thick modal' }
   ];
 
   private readonly semanticSwatches: Swatch[] = [
-    { name: 'accent', value: Semantic.accent, note: 'focus, primary CTA' },
-    { name: 'danger', value: Semantic.danger, note: 'destructive' },
-    { name: 'success', value: Semantic.success, note: 'runnable' },
-    { name: 'warning', value: Semantic.warning, note: 'incomplete data' }
+    { name: 'Semantic.accent', value: Semantic.accent, note: 'Switch 1 / primary CTA' },
+    { name: 'Semantic.coral', value: Semantic.coral, note: 'Switch 2 / REC / press' },
+    { name: 'Semantic.success', value: Semantic.success, note: '60 fps / runnable' },
+    { name: 'Semantic.warning', value: Semantic.warning, note: 'locked / marginal fps' }
   ];
 
-  /** One card in the gallery, so the states can be compared side by side. */
-  @Builder
-  cardSample(state: string) {
-    Column() {
-      // cover: the placeholder a pack without an icon gets
-      Stack() {
-        Column()
-          .width('100%')
-          .height(Size.cardCoverLandscape)
-          .backgroundColor(CoverPalette.forTitle('01007EF00011E000'))
-          .borderRadius({ topLeft: Radius.lg, topRight: Radius.lg })
-        Text('Z')
-          .fontSize(Font.coverInitial)
-          .fontColor('rgba(255,255,255,0.22)')
-      }
-      .width(Size.cardCoverLandscape)
-      .height(Size.cardCoverLandscape)
+  aboutToAppear(): void {
+    this.scanMedia();
+  }
 
-      Column({ space: Space.s1 }) {
-        Text('The Legend of Zelda')
-          .fontSize(Font.body)
-          .fontColor(state === 'disabled' ? TextToken.tertiary : TextToken.primary)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(state === 'disabled' ? 'incomplete' : '14.7 GB · ready')
-          .fontSize(Font.label)
-          .fontColor(state === 'disabled' ? TextToken.tertiary : TextToken.secondary)
-      }
-      .alignItems(HorizontalAlign.Start)
-      .width('100%')
-      .padding(Space.s3)
+  private showToast(msg: string): void {
+    this.toast = msg;
+    if (this.toastTimer >= 0) clearTimeout(this.toastTimer);
+    this.toastTimer = setTimeout(() => {
+      this.toast = '';
+      this.toastTimer = -1;
+    }, 2800);
+  }
+
+  /** Watchdog-safe chunked scan of captured frames and screenshots (yields with 1 ms, never 0). */
+  private scanMedia(): void {
+    const ctx = this.getUIContext().getHostContext();
+    const files: string = ctx?.filesDir ?? '';
+    if (!files.length) {
+      this.loading = false;
+      return;
     }
-    .width(Size.cardCoverLandscape)
-    .backgroundColor(Bg.card)
-    .borderRadius(Radius.lg)
-    .border({
-      width: state === 'focus' ? Size.focusRing : 0,
-      color: Semantic.borderFocus,
-      radius: Radius.lg
-    })
-    .scale({ x: state === 'focus' ? Motion.scaleFocus : (state === 'press' ? Motion.scalePress : 1),
-             y: state === 'focus' ? Motion.scaleFocus : (state === 'press' ? Motion.scalePress : 1) })
-    .shadow(state === 'focus'
-      ? { radius: Size.focusGlow, color: Semantic.accentGlow, offsetX: 0, offsetY: 0 }
-      : { radius: 0, color: 'rgba(0,0,0,0)', offsetX: 0, offsetY: 0 })
-    .opacity(state === 'disabled' ? 0.55 : 1)
+    this.loading = true;
+    const games: GameEntry[] = listGameNames(files);
+    this.filterGames = games;
+    const nameMap: Map<string, string> = new Map();
+    for (const g of games) nameMap.set(g.titleId, displayName(g));
+
+    const queue: string[] = [];
+    const base: string = gamesDir(files);
+    for (const g of games) {
+      queue.push(`${base}/${g.titleId}/reports`);
+    }
+    queue.push(`${files}/screenshots`);
+
+    const found: MediaItem[] = [];
+    const step: () => void = () => {
+      let ops: number = 0;
+      while (queue.length > 0 && ops < 40) {
+        const dir: string = queue.shift() as string;
+        ops++;
+        let entries: string[] = [];
+        try {
+          entries = fs.listFileSync(dir);
+        } catch (e) {
+          continue;
+        }
+        for (const entry of entries) {
+          const full: string = `${dir}/${entry}`;
+          try {
+            const st = fs.statSync(full);
+            if (st.isDirectory()) {
+              if (entry === 'frames' || /^\d+$/.test(entry)) {
+                queue.push(full);
+              }
+            } else if (/\.(jpe?g|png|webp)$/i.test(entry)) {
+              const m = full.match(/\/games\/([0-9A-Fa-f]{16})\//);
+              const tid: string = m ? m[1] : 'SCREENSHOT';
+              const gName: string = nameMap.get(tid) ?? (tid === 'SCREENSHOT' ? '截图' : tid);
+              found.push({
+                id: full,
+                titleId: tid,
+                gameName: gName,
+                filePath: full,
+                uri: imageUriFor(full),
+                label: entry,
+                mtime: st.mtime
+              });
+            }
+          } catch (e) {
+            // ignore vanished entries
+          }
+        }
+      }
+      if (queue.length > 0) {
+        setTimeout(step, 1);
+        return;
+      }
+      found.sort((a: MediaItem, b: MediaItem): number => b.mtime - a.mtime);
+      this.items = found;
+      this.loading = false;
+    };
+    setTimeout(step, 10);
+  }
+
+  private visibleItems(): MediaItem[] {
+    if (this.selectedGame === 'ALL') return this.items;
+    return this.items.filter((m: MediaItem): boolean => m.titleId === this.selectedGame);
+  }
+
+  private async exportImage(item: MediaItem): Promise<void> {
+    const ctx = this.getUIContext().getHostContext();
+    if (!ctx) return;
+    try {
+      const opt = new picker.DocumentSaveOptions();
+      opt.newFileNames = [`nxohos-${item.titleId}-${item.label}`];
+      const p = new picker.DocumentViewPicker(ctx);
+      const uris: string[] = await p.save(opt);
+      if (!uris || uris.length === 0) return;
+      const src = fs.openSync(item.filePath, fs.OpenMode.READ_ONLY);
+      const dst = fs.openSync(uris[0], fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      try {
+        const buf: ArrayBuffer = new ArrayBuffer(65536);
+        let got: number = fs.readSync(src.fd, buf);
+        while (got > 0) {
+          fs.writeSync(dst.fd, buf, { length: got });
+          got = fs.readSync(src.fd, buf);
+        }
+      } finally {
+        fs.closeSync(src);
+        fs.closeSync(dst);
+      }
+      this.showToast('已导出图片到所选位置');
+    } catch (e) {
+      this.showToast('导出图片失败');
+    }
   }
 
   @Builder
-  section(title: string, hint: string) {
+  mediaGrid() {
     Column({ space: Space.s3 }) {
-      Row({ space: Space.s2 }) {
-        Text(title).fontSize(Font.title).fontColor(TextToken.primary)
-        Text(hint).fontSize(Font.caption).fontColor(TextToken.tertiary)
+      // Game filter pills
+      if (this.filterGames.length > 0) {
+        Scroll() {
+          Row({ space: Space.s2 }) {
+            Button(`全部 (${this.items.length})`)
+              .fontSize(Font.caption)
+              .fontWeight(this.selectedGame === 'ALL' ? FontWeight.Bold : FontWeight.Regular)
+              .fontColor(this.selectedGame === 'ALL' ? TextToken.inverse : TextToken.secondary)
+              .backgroundColor(this.selectedGame === 'ALL' ? Semantic.accent : Bg.card)
+              .borderRadius(Radius.full)
+              .height(30)
+              .padding({ left: 12, right: 12 })
+              .onClick(() => { this.selectedGame = 'ALL'; })
+
+            ForEach(this.filterGames, (g: GameEntry) => {
+              Button(displayName(g))
+                .fontSize(Font.caption)
+                .fontWeight(this.selectedGame === g.titleId ? FontWeight.Bold : FontWeight.Regular)
+                .fontColor(this.selectedGame === g.titleId ? TextToken.inverse : TextToken.secondary)
+                .backgroundColor(this.selectedGame === g.titleId ? Semantic.accent : Bg.card)
+                .borderRadius(Radius.full)
+                .height(30)
+                .padding({ left: 12, right: 12 })
+                .onClick(() => { this.selectedGame = g.titleId; })
+            }, (g: GameEntry) => g.titleId)
+          }
+          .padding({ left: Space.s5, right: Space.s5 })
+        }
+        .scrollable(ScrollDirection.Horizontal)
+        .scrollBar(BarState.Off)
+        .width('100%')
       }
-      .width('100%')
+
+      if (this.loading) {
+        Column({ space: Space.s2 }) {
+          LoadingProgress().width(32).height(32).color(Semantic.accent)
+          Text('正在扫描游戏画面…').fontSize(Font.caption).fontColor(TextToken.secondary)
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .justifyContent(FlexAlign.Center)
+      } else if (this.visibleItems().length === 0) {
+        Column({ space: Space.s3 }) {
+          Text('还没有捕获的游戏画面')
+            .fontSize(Font.title)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(TextToken.primary)
+          Text('在游戏内打开快捷菜单点击「故障上报（存档 + 日志）」后，捕获的精彩瞬间会展示在这里。')
+            .fontSize(Font.label)
+            .fontColor(TextToken.secondary)
+            .textAlign(TextAlign.Center)
+            .constraintSize({ maxWidth: 460 })
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .justifyContent(FlexAlign.Center)
+        .padding(Space.s5)
+      } else {
+        Grid() {
+          ForEach(this.visibleItems(), (item: MediaItem) => {
+            GridItem() {
+              Stack({ alignContent: Alignment.BottomStart }) {
+                Image(item.uri)
+                  .width('100%')
+                  .height('100%')
+                  .objectFit(ImageFit.Cover)
+                  .interpolation(ImageInterpolation.High)
+
+                Column({ space: 2 }) {
+                  Row({ space: 6 }) {
+                    if (item.titleId !== 'SCREENSHOT') {
+                      Text(isSwitch2(item.titleId) ? 'S2' : 'S1')
+                        .fontSize(9)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor(isSwitch2(item.titleId) ? Platform.s2Text : Platform.s1Text)
+                        .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+                        .backgroundColor(isSwitch2(item.titleId) ? Platform.s2Bg : Platform.s1Bg)
+                        .borderRadius(4)
+                    }
+                    Text(item.gameName)
+                      .fontSize(Font.caption)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(TextToken.primary)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .layoutWeight(1)
+                  }
+                  Text(item.label)
+                    .fontSize(Font.micro)
+                    .fontColor(TextToken.secondary)
+                    .maxLines(1)
+                }
+                .width('100%')
+                .padding({ left: 10, right: 10, top: 16, bottom: 8 })
+                .linearGradient({
+                  angle: 180,
+                  colors: [['rgba(8,12,20,0.0)', 0.0], ['rgba(8,12,20,0.84)', 1.0]]
+                })
+              }
+              .width('100%')
+              .aspectRatio(16 / 9)
+              .borderRadius(Radius.md)
+              .clip(true)
+              .backgroundColor(Bg.card)
+              .border({ width: 1, color: Surface.hairlineTop, radius: Radius.md })
+              .onClick(() => { this.lightbox = item; })
+            }
+          }, (item: MediaItem) => item.id)
+        }
+        .columnsTemplate('1fr 1fr 1fr')
+        .columnsGap(Space.s3)
+        .rowsGap(Space.s3)
+        .width('100%')
+        .layoutWeight(1)
+        .padding({ left: Space.s5, right: Space.s5, bottom: Space.s5 })
+        .scrollBar(BarState.Auto)
+      }
     }
-    .alignItems(HorizontalAlign.Start)
     .width('100%')
-    .margin({ top: Space.s6 })
+    .layoutWeight(1)
   }
 
   @Builder
-  swatchRow(s: Swatch) {
-    Row({ space: Space.s3 }) {
-      Column()
-        .width(48)
-        .height(48)
-        .backgroundColor(s.value)
-        .borderRadius(Radius.sm)
-        .border({ width: 1, color: Semantic.borderSubtle, radius: Radius.sm })
-      Column({ space: 2 }) {
-        Text(s.name).fontSize(Font.label).fontColor(TextToken.primary)
-        Text(s.value).fontSize(Font.caption).fontColor(TextToken.secondary)
-        Text(s.note).fontSize(Font.caption).fontColor(TextToken.tertiary)
+  tokenShowcase() {
+    Scroll() {
+      Column({ space: Space.s4 }) {
+        Text('NXOHOS Obsidian Console Glass — Token Proof')
+          .fontSize(Font.title).fontWeight(FontWeight.Bold).fontColor(TextToken.primary)
+
+        Row({ space: Space.s3 }) {
+          ForEach(this.bgSwatches, (s: Swatch) => {
+            Column({ space: 4 }) {
+              Column()
+                .width('100%').height(40).backgroundColor(s.value).borderRadius(Radius.sm)
+                .border({ width: 1, color: Surface.hairlineTop, radius: Radius.sm })
+              Text(s.name).fontSize(Font.caption).fontColor(TextToken.primary)
+              Text(s.note).fontSize(Font.micro).fontColor(TextToken.tertiary)
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+          }, (s: Swatch) => s.name)
+        }.width('100%')
+
+        Row({ space: Space.s3 }) {
+          ForEach(this.semanticSwatches, (s: Swatch) => {
+            Column({ space: 4 }) {
+              Column()
+                .width('100%').height(36).backgroundColor(s.value).borderRadius(Radius.sm)
+              Text(s.name).fontSize(Font.caption).fontColor(TextToken.primary)
+              Text(s.note).fontSize(Font.micro).fontColor(TextToken.tertiary)
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+          }, (s: Swatch) => s.name)
+        }.width('100%')
+
+        Row({ space: Space.s2 }) {
+          ForEach(CoverPalette.colors, (c: string) => {
+            Column().width(48).height(48).backgroundColor(c).borderRadius(Radius.md)
+              .border({ width: 1, color: Surface.hairlineTop, radius: Radius.md })
+          }, (c: string) => c)
+        }
       }
+      .width('100%')
+      .padding(Space.s5)
       .alignItems(HorizontalAlign.Start)
     }
     .width('100%')
-  }
-
-  @Builder
-  buttonSample(label: string, bg: string, fg: string, border: string, disabled: boolean) {
-    Button(label)
-      .fontSize(Font.body)
-      .fontColor(fg)
-      .backgroundColor(bg)
-      .border({ width: border.length ? 1 : 0, color: border, radius: Radius.md })
-      .borderRadius(Radius.md)
-      .height(Size.buttonLg)
-      .padding({ left: Space.s5, right: Space.s5 })
-      .enabled(!disabled)
-      .opacity(disabled ? 0.4 : 1)
+    .layoutWeight(1)
   }
 
   build() {
-    Scroll() {
-      Column({ space: Space.s4 }) {
-        Text('Design system').fontSize(Font.display).fontColor(TextToken.primary)
-        Text('S1 proof page: every token and component state on one scroll.')
-          .fontSize(Font.body).fontColor(TextToken.secondary)
+    Stack() {
+      Column({ space: Space.s3 }) {
+        // Header bar
+        Row({ space: Space.s3 }) {
+          Button('← 返回')
+            .fontSize(Font.label)
+            .fontColor(TextToken.primary)
+            .backgroundColor(Bg.card)
+            .border({ width: 1, color: Surface.hairlineSoft, radius: Radius.full })
+            .borderRadius(Radius.full)
+            .height(34)
+            .padding({ left: 14, right: 14 })
+            .onClick(() => { router.back(); })
 
-        // ---- backgrounds ----
-        this.section('Background layers', 'depth from these four, not from borders')
-        ForEach(this.bgSwatches, (s: Swatch) => { this.swatchRow(s) }, (s: Swatch) => s.name)
+          Text(this.mode === 'media' ? '精彩瞬间 · 图库' : '设计系统 · Tokens')
+            .fontSize(Font.title)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(TextToken.primary)
 
-        // ---- text ----
-        this.section('Text', 'ratios against bg/base')
-        ForEach(this.textSwatches, (s: Swatch) => { this.swatchRow(s) }, (s: Swatch) => s.name)
+          Blank()
 
-        // ---- semantic ----
-        this.section('Semantic', 'focus, actions, state')
-        ForEach(this.semanticSwatches, (s: Swatch) => { this.swatchRow(s) }, (s: Swatch) => s.name)
-
-        // ---- cover palette ----
-        this.section('Placeholder covers', 'stable per title ID')
-        Row({ space: Space.s2 }) {
-          ForEach(CoverPalette.colors, (c: string) => {
-            Column()
-              .width(56)
-              .height(56)
-              .backgroundColor(c)
-              .borderRadius(Radius.sm)
-          }, (c: string) => c)
+          Row({ space: 4 }) {
+            Button('媒体图库')
+              .fontSize(Font.caption)
+              .fontColor(this.mode === 'media' ? TextToken.inverse : TextToken.secondary)
+              .backgroundColor(this.mode === 'media' ? Semantic.accent : 'rgba(0,0,0,0)')
+              .borderRadius(Radius.full)
+              .height(28)
+              .padding({ left: 12, right: 12 })
+              .onClick(() => { this.mode = 'media'; })
+            Button('设计规范')
+              .fontSize(Font.caption)
+              .fontColor(this.mode === 'tokens' ? TextToken.inverse : TextToken.secondary)
+              .backgroundColor(this.mode === 'tokens' ? Semantic.accent : 'rgba(0,0,0,0)')
+              .borderRadius(Radius.full)
+              .height(28)
+              .padding({ left: 12, right: 12 })
+              .onClick(() => { this.mode = 'tokens'; })
+          }
+          .padding(3)
+          .backgroundColor(Surface.glassCard)
+          .borderRadius(Radius.full)
+          .border({ width: 1, color: Surface.hairlineSoft })
         }
         .width('100%')
+        .height(Size.topBar)
+        .padding({ left: Space.s5, right: Space.s5 })
+        .backgroundColor(Surface.glassBar)
+        .backgroundBlurStyle(BlurStyle.Thin)
+        .border({ width: { bottom: 1 }, color: Surface.hairlineSoft })
 
-        // ---- type scale ----
-        this.section('Type scale', 'system family: it covers Chinese')
-        Text('display 32').fontSize(Font.display).fontColor(TextToken.primary)
-        Text('title 20').fontSize(Font.title).fontColor(TextToken.primary)
-        Text('body 16').fontSize(Font.body).fontColor(TextToken.primary)
-        Text('label 14').fontSize(Font.label).fontColor(TextToken.secondary)
-        Text('caption 12').fontSize(Font.caption).fontColor(TextToken.tertiary)
-
-        // ---- card states ----
-        this.section('Game card states', 'focus grows 1.06 and glows; press shrinks 0.97')
-        Row({ space: Space.s4 }) {
-          Column({ space: Space.s2 }) {
-            this.cardSample('default')
-            Text('default').fontSize(Font.caption).fontColor(TextToken.tertiary)
-          }
-          Column({ space: Space.s2 }) {
-            this.cardSample('focus')
-            Text('focus').fontSize(Font.caption).fontColor(TextToken.tertiary)
-          }
-          Column({ space: Space.s2 }) {
-            this.cardSample('press')
-            Text('press').fontSize(Font.caption).fontColor(TextToken.tertiary)
-          }
-          Column({ space: Space.s2 }) {
-            this.cardSample('disabled')
-            Text('incomplete').fontSize(Font.caption).fontColor(TextToken.tertiary)
-          }
+        if (this.mode === 'media') {
+          this.mediaGrid()
+        } else {
+          this.tokenShowcase()
         }
-        .alignItems(VerticalAlign.Top)
-
-        // ---- buttons ----
-        this.section('Buttons', 'every one is at least a 48 dp touch target')
-        Row({ space: Space.s3 }) {
-          this.buttonSample('Launch', Semantic.accent, TextToken.inverse, '', false)
-          this.buttonSample('Verify', 'transparent', TextToken.primary, Semantic.borderSubtle, false)
-          this.buttonSample('Delete', 'transparent', Semantic.danger, Semantic.danger, false)
-          this.buttonSample('Cancel', 'transparent', TextToken.secondary, '', false)
-          this.buttonSample('Disabled', Semantic.accent, TextToken.inverse, '', true)
-        }
-
-        // ---- progress ----
-        this.section('Progress', 'determinate: a long task needs a known position')
-        Column({ space: Space.s2 }) {
-          Row() {
-            Column()
-              .layoutWeight(42)
-              .height(Size.progressHeight)
-              .backgroundColor(Semantic.accent)
-              .borderRadius({ topLeft: Radius.full, bottomLeft: Radius.full })
-            Column()
-              .layoutWeight(58)
-              .height(Size.progressHeight)
-              .backgroundColor(Semantic.track)
-              .borderRadius({ topRight: Radius.full, bottomRight: Radius.full })
-          }
-          .width('100%')
-          Row() {
-            Text('6.2 GB / 14.7 GB').fontSize(Font.label).fontColor(TextToken.secondary)
-            Blank()
-            Text('about 18 min').fontSize(Font.label).fontColor(TextToken.secondary)
-          }
-          .width('100%')
-        }
-        .width('100%')
-
-        // ---- spacing rhythm ----
-        this.section('Spacing', 'a 4 dp rhythm')
-        Row({ space: Space.s3 }) {
-          ForEach([Space.s1, Space.s2, Space.s3, Space.s4, Space.s5, Space.s6], (v: number) => {
-            Column({ space: Space.s1 }) {
-              Column().width(v * 2).height(Space.s4).backgroundColor(Semantic.accent).borderRadius(2)
-              Text(`${v}`).fontSize(Font.caption).fontColor(TextToken.tertiary)
-            }
-          }, (v: number) => `${v}`)
-        }
-        .alignItems(VerticalAlign.Bottom)
-
-        Blank().height(Space.s8)
       }
       .width('100%')
-      .padding(Space.s6)
-      .alignItems(HorizontalAlign.Start)
+      .height('100%')
+
+      // Lightbox Overlay
+      if (this.lightbox !== null) {
+        Stack({ alignContent: Alignment.Center }) {
+          Column()
+            .width('100%')
+            .height('100%')
+            .backgroundColor('rgba(4,7,14,0.92)')
+            .onClick(() => { this.lightbox = null; })
+
+          Column({ space: Space.s3 }) {
+            Row({ space: Space.s3 }) {
+              Text(`${this.lightbox.gameName} · ${this.lightbox.label}`)
+                .fontSize(Font.label)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(TextToken.primary)
+                .layoutWeight(1)
+              Button('导出图片')
+                .fontSize(Font.caption)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(TextToken.inverse)
+                .backgroundColor(Semantic.accent)
+                .borderRadius(Radius.full)
+                .height(32)
+                .padding({ left: 14, right: 14 })
+                .onClick(() => {
+                  if (this.lightbox !== null) this.exportImage(this.lightbox);
+                })
+              Button('✕')
+                .fontSize(Font.label)
+                .fontColor(TextToken.primary)
+                .backgroundColor(Bg.card)
+                .borderRadius(Radius.full)
+                .width(32)
+                .height(32)
+                .onClick(() => { this.lightbox = null; })
+            }
+            .width('88%')
+
+            Image(this.lightbox.uri)
+              .width('88%')
+              .height('74%')
+              .objectFit(ImageFit.Contain)
+              .borderRadius(Radius.md)
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Center)
+        }
+        .width('100%')
+        .height('100%')
+        .zIndex(Z.modal)
+      }
+
+      if (this.toast.length > 0) {
+        Text(this.toast)
+          .fontSize(Font.caption)
+          .fontColor(TextToken.primary)
+          .backgroundColor(Surface.glassDark)
+          .border({ width: 1, color: Surface.hairlineTop, radius: Radius.full })
+          .borderRadius(Radius.full)
+          .padding({ left: 16, right: 16, top: 8, bottom: 8 })
+          .position({ bottom: 20, left: '50%' })
+          .translate({ x: '-50%' })
+          .zIndex(Z.toast)
+      }
     }
     .width('100%')
     .height('100%')
     .backgroundColor(Bg.base)
-    .scrollBar(BarState.Auto)
   }
 }

@@ -17,6 +17,9 @@
     "requestPermissions": [
       {
         "name": "ohos.permission.INTERNET"
+      },
+      {
+        "name": "ohos.permission.VIBRATE"
       }
     ],
     // P3.3: GraphicsAccelerateKit's LTPO entry point. HarmonyOS decides whether an app is a game from its store

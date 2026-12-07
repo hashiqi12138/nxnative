@@ -517,3 +517,47 @@ def test_list_carries_the_fields_the_library_reads(library_server):
         assert set(e) >= {'title', 'stamp', 'bytes', 'file'}, e
         assert e['file'].endswith('.nxpk'), e
         assert e['bytes'] > 0, e
+
+
+# ---- POST /report and GET /report/<CODE> ----
+
+def post(port, path, body, headers=None):
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+    hdrs = {'Content-Length': str(len(body)), 'Content-Type': 'application/zip'}
+    if headers:
+        hdrs.update(headers)
+    conn.request('POST', path, body=body, headers=hdrs)
+    r = conn.getresponse()
+    resp_body = r.read()
+    out = (r.status, dict(r.getheaders()), resp_body)
+    conn.close()
+    return out
+
+
+def test_post_report_stores_bundle_and_serves_by_code(server):
+    port = server[0]
+    payload = b'PK\x03\x04fake-nxreport-zip-bytes'
+    status, _hdrs, body = post(port, '/report', payload,
+                               {'X-NX-Title': '01007EF00011E000', 'X-NX-Category': 'crash'})
+    assert status == 200
+    data = json.loads(body)
+    assert data['ok'] is True
+    code = data['code']
+    assert code.startswith('D-') and len(code) == 6
+    assert data['bytes'] == len(payload)
+
+    st2, _h2, fetched = get(port, f'/report/{code}')
+    assert st2 == 200
+    assert fetched == payload
+
+    st3, _h3, _b3 = get(port, '/report/D-ZZZZ')
+    assert st3 == 404
+
+
+def test_post_report_rejects_bad_path_or_empty_body(server):
+    port = server[0]
+    st, _h, _b = post(port, '/other', b'abc')
+    assert st == 404
+    st2, _h2, body2 = post(port, '/report', b'')
+    assert st2 == 400
+    assert json.loads(body2)['ok'] is False

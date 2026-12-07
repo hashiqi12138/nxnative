@@ -1,73 +1,95 @@
 /*
- * EmptyState.ets - what a player sees before importing anything.
- *
- * The one screen where the product has to explain itself. It names the situation in plain words ("还没有游戏"),
- * says what to do about it in one line, and offers exactly one primary action. A secondary link goes to the
- * import guide for someone who does not yet have a pack.
+ * EmptyState.ets - Obsidian Console Glass dual-path onboarding state (Phase 2).
  */
 
-import { Bg, Text as TextToken, Semantic, Space, Font, Radius, Motion, Size } from '../theme/Tokens';
+import { Bg, Surface, Text as TextToken, Semantic, Space, Font, Radius, Size } from '../theme/Tokens';
 
 @Component
 export struct EmptyState {
   onAdd: () => void = () => {};
   onGuide: () => void = () => {};
 
-  /** An empty box, drawn with two strokes: no icon font, no emoji, so it renders identically everywhere. */
-  @Builder
-  emptyBox() {
-    Stack() {
-      // the open lid
-      Row()
-        .width(44)
-        .height(10)
-        .border({ width: 2, color: TextToken.tertiary, radius: 2 })
-        .margin({ bottom: 26 })
-      // the body
-      Column()
-        .width(52)
-        .height(28)
-        .border({ width: 2, color: TextToken.tertiary, radius: 2 })
-        .margin({ top: 12 })
-    }
-    .width(64)
-    .height(64)
-    .alignContent(Alignment.Center)
-  }
-
   build() {
     Column({ space: Space.s4 }) {
-      this.emptyBox()
-
-      Column({ space: Space.s2 }) {
-        Text('还没有游戏')
-          .fontSize(Font.display)
+      Column({ space: 6 }) {
+        Row({ space: 8 }) {
+          Column().width(10).height(10).borderRadius(Radius.full).backgroundColor(Semantic.accent)
+          Column().width(10).height(10).borderRadius(Radius.full).backgroundColor(Semantic.coral)
+        }
+        Text('开始你的原生主机游戏库')
+          .fontSize(Font.heroTitle)
+          .fontWeight(FontWeight.Bold)
           .fontColor(TextToken.primary)
           .textAlign(TextAlign.Center)
-        Text('导入一个游戏包（.nxpk）就可以开始玩了')
-          .fontSize(Font.body)
+        Text('导入单个 .nxpk 游戏包，或连接局域网 pack_server 极速流式下载')
+          .fontSize(Font.label)
           .fontColor(TextToken.secondary)
           .textAlign(TextAlign.Center)
       }
       .alignItems(HorizontalAlign.Center)
 
-      Button('选择游戏包')
-        .fontSize(Font.body)
-        .fontColor(TextToken.inverse)
-        .backgroundColor(Semantic.accent)
-        .borderRadius(Radius.md)
-        .height(Size.buttonLg)
-        .padding({ left: Space.s6, right: Space.s6 })
-        .margin({ top: Space.s3 })
-        .onClick(() => this.onAdd())
+      Row({ space: Space.s4 }) {
+        // Primary card: local .nxpk import
+        Column({ space: Space.s2 }) {
+          Text('本地导入')
+            .fontSize(Font.body)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(TextToken.primary)
+          Text('从手机文件管理器选择 .nxpk 容器，支持 Switch 1 与 Switch 2')
+            .fontSize(Font.caption)
+            .fontColor(TextToken.secondary)
+            .textAlign(TextAlign.Center)
+          Button('选择游戏包')
+            .fontSize(Font.label)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(TextToken.inverse)
+            .backgroundColor(Semantic.accent)
+            .borderRadius(Radius.full)
+            .height(Size.buttonMd)
+            .padding({ left: Space.s5, right: Space.s5 })
+            .margin({ top: Space.s2 })
+            .onClick(() => this.onAdd())
+        }
+        .layoutWeight(1)
+        .padding(Space.s4)
+        .backgroundColor(Surface.glassCard)
+        .borderRadius(Radius.lg)
+        .border({ width: 1, color: Semantic.accentGlow, radius: Radius.lg })
+        .alignItems(HorizontalAlign.Center)
 
-      Text('查看导入指南 →')
-        .fontSize(Font.label)
-        .fontColor(Semantic.accent)
-        .margin({ top: Space.s1 })
-        .onClick(() => this.onGuide())
+        // Secondary card: LAN download library
+        Column({ space: Space.s2 }) {
+          Text('局域网下载')
+            .fontSize(Font.body)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(TextToken.primary)
+          Text('连接电脑端 pack_server，支持 HTTP Range 断点续传与增量更新')
+            .fontSize(Font.caption)
+            .fontColor(TextToken.secondary)
+            .textAlign(TextAlign.Center)
+          Button('前往下载库 →')
+            .fontSize(Font.label)
+            .fontColor(TextToken.primary)
+            .backgroundColor(Bg.card)
+            .border({ width: 1, color: Surface.hairlineTop, radius: Radius.full })
+            .borderRadius(Radius.full)
+            .height(Size.buttonMd)
+            .padding({ left: Space.s5, right: Space.s5 })
+            .margin({ top: Space.s2 })
+            .onClick(() => this.onGuide())
+        }
+        .layoutWeight(1)
+        .padding(Space.s4)
+        .backgroundColor(Surface.glassCard)
+        .borderRadius(Radius.lg)
+        .border({ width: 1, color: Surface.hairlineTop, radius: Radius.lg })
+        .alignItems(HorizontalAlign.Center)
+      }
+      .width('100%')
+      .constraintSize({ maxWidth: 620 })
     }
-    .width(480)
+    .width('100%')
+    .padding({ left: Space.s5, right: Space.s5 })
     .alignItems(HorizontalAlign.Center)
     .justifyContent(FlexAlign.Center)
     .accessibilityGroup(true)

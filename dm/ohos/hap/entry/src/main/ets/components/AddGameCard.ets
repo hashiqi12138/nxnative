@@ -1,67 +1,69 @@
 /*
- * AddGameCard.ets - the "add a game" tile at the end of the library grid.
- *
- * It sits in the grid rather than only in the top bar because it is the next action after the installed games: a
- * player who has played everything looks right, and the way to get more is there. A dashed border separates it
- * from a real game without making it look broken.
+ * AddGameCard.ets - Frosted glass "add a game" tile matching GameCard height.
  */
 
-import { Bg, Text as TextToken, Semantic, Space, Font, Radius, Motion, Size } from '../theme/Tokens';
+import { Surface, Text as TextToken, Semantic, Space, Font, Radius, Motion, Size } from '../theme/Tokens';
 
 @Component
 export struct AddGameCard {
-  /** The cover's edge length, matching GameCard's so the grid rows line up. */
   @Prop coverSize: number = Size.cardCoverLandscape;
-  @State focused: boolean = false;
+  @Prop focused: boolean = false;
   @State pressed: boolean = false;
   onActivate: () => void = () => {};
 
   build() {
-    Column({ space: Space.s2 }) {
-      Column() {
+    Column({ space: 6 }) {
+      Column({ space: Space.s2 }) {
         Text('+')
-          .fontSize(Math.round(this.coverSize * 0.2))
-          .fontColor(TextToken.tertiary)
+          .fontSize(Math.round(this.coverSize * 0.24))
+          .fontColor(this.focused ? Semantic.accent : TextToken.secondary)
           .fontWeight(FontWeight.Lighter)
-          .lineHeight(Math.round(this.coverSize * 0.2) * 1.2)
+          .lineHeight(Math.round(this.coverSize * 0.24) * 1.1)
       }
       .width(this.coverSize)
       .height(this.coverSize)
       .flexShrink(0)
       .justifyContent(FlexAlign.Center)
       .alignItems(HorizontalAlign.Center)
+      .backgroundColor(Surface.glassCard)
+      .borderRadius(Radius.cover)
+      .border({
+        width: this.focused ? Size.focusRing : 1,
+        color: this.focused ? Semantic.accent : Surface.hairlineTop,
+        radius: Radius.cover,
+        style: BorderStyle.Dashed
+      })
+      .shadow(this.focused
+        ? { radius: 22, color: Semantic.accentGlow, offsetX: 0, offsetY: 6 }
+        : { radius: 0, color: 'rgba(0,0,0,0)', offsetX: 0, offsetY: 0 })
 
-      Text('添加游戏')
-        .fontSize(Font.body)
-        .fontColor(TextToken.secondary)
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .width(this.coverSize)
-        .textAlign(TextAlign.Center)
-      Text('选择一个 .nxpk 游戏包')
-        .fontSize(Font.label)
-        .fontColor(TextToken.tertiary)
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .width(this.coverSize)
-        .textAlign(TextAlign.Center)
+      Column({ space: 2 }) {
+        Text('添加游戏')
+          .fontSize(Font.label)
+          .fontWeight(FontWeight.Medium)
+          .fontColor(TextToken.secondary)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width(this.coverSize)
+          .textAlign(TextAlign.Center)
+        Text('选择 .nxpk 游戏包')
+          .fontSize(Font.caption)
+          .fontColor(TextToken.tertiary)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width(this.coverSize)
+          .textAlign(TextAlign.Center)
+      }
+      .width(this.coverSize)
+      .alignItems(HorizontalAlign.Center)
     }
     .width(this.coverSize)
-    .height(this.coverSize + 56)
+    .height(this.coverSize + 60)
     .alignItems(HorizontalAlign.Center)
-    .borderRadius(Radius.lg)
-    // dashed: unmistakably not a game, without reading as an error
-    .border({
-      width: this.focused ? Size.focusRing : 1,
-      color: this.focused ? TextToken.primary : Semantic.borderSubtle,
-      radius: Radius.lg,
-      style: BorderStyle.Dashed
+    .scale({
+      x: this.pressed ? Motion.scalePress : (this.focused ? Motion.scaleFocus : 1),
+      y: this.pressed ? Motion.scalePress : (this.focused ? Motion.scaleFocus : 1)
     })
-    .scale({ x: this.focused ? 1.08 : (this.pressed ? Motion.scalePress : 1),
-             y: this.focused ? 1.08 : (this.pressed ? Motion.scalePress : 1) })
-    .shadow(this.focused
-      ? { radius: 32, color: 'rgba(148,163,184,0.35)', offsetX: 0, offsetY: 0 }
-      : { radius: 0, color: 'rgba(0,0,0,0)', offsetX: 0, offsetY: 0 })
     .animation({ duration: Motion.duration(Motion.base), curve: Motion.curve })
     .onClick(() => this.onActivate())
     .onTouch((e: TouchEvent) => {

@@ -21,7 +21,7 @@ Endpoints:
     python tools/pack_server.py --pack <porter pack dir> [--manifest <dm.files.tsv>] [--nxpk <file.nxpk>]
                                [--games-dir <folder of .nxpk>] [--port 28899] [--bind 0.0.0.0]
 """
-import argparse, http.server, json, os, socketserver, sys
+import argparse, hashlib, http.server, json, os, socketserver, sys, time
 
 HEADER = 80   # the .nxpk container header: "NXPK" + version + title ID + stamp + tar size
 
@@ -120,6 +120,7 @@ def main():
     ap.add_argument('--games-dir', help='a folder of .nxpk containers the library lists at /list and serves at /packs/')
     ap.add_argument('--port', type=int, default=28899)
     ap.add_argument('--bind', default='127.0.0.1', help="0.0.0.0 makes it reachable over the LAN (the library's source)")
+    ap.add_argument('--reports-dir', default='', help='directory where POST /report stores uploaded .nxreport.zip bundles')
     a = ap.parse_args()
     # --games-dir alone is the library source (a folder of .nxpk containers, what the app's "可下载" page lists and
     # fetches): it needs no --pack. --pack names the folder the per-file legacy path serves from; without it, that path
@@ -128,6 +129,7 @@ def main():
     man = os.path.abspath(a.manifest) if a.manifest else ''
     nxpk = os.path.abspath(a.nxpk) if a.nxpk else ''
     games = os.path.abspath(a.games_dir) if a.games_dir else ''
+    reports_dir = os.path.abspath(a.reports_dir) if a.reports_dir else os.path.join(pack, '.reports')
     if not os.path.isdir(pack): sys.exit('pack_server: no such pack: %s' % pack)
     if man and not os.path.isfile(man): sys.exit('pack_server: no such manifest: %s' % man)
     if nxpk and not os.path.isfile(nxpk): sys.exit('pack_server: no such container: %s' % nxpk)
@@ -210,6 +212,56 @@ def main():
             self.end_headers()
             self.close_connection = True
 
+        def _send_json(self, status, obj):
+            body = json.dumps(obj, ensure_ascii=False).encode('utf-8')
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            if self.path != '/report':
+                self._not_found()
+                return
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+            except ValueError:
+                length = 0
+            if length <= 0 or length > 32 * 1024 * 1024:
+                self._send_json(400, {'ok': False, 'error': 'invalid Content-Length (1 B..32 MB required)'})
+                return
+            data = self.rfile.read(length)
+            if len(data) != length:
+                self._send_json(400, {'ok': False, 'error': 'short read'})
+                return
+            alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+            digest = hashlib.sha256(data + str(time.time_ns()).encode('ascii')).digest()
+            code = 'D-' + ''.join(alphabet[b % len(alphabet)] for b in digest[:4])
+            os.makedirs(reports_dir, exist_ok=True)
+            fname = f'{code}.nxreport.zip'
+            dest = os.path.join(reports_dir, fname)
+            with open(dest, 'wb') as f:
+                f.write(data)
+            meta = {
+                'code': code,
+                'file': fname,
+                'bytes': len(data),
+                'title': self.headers.get('X-NX-Title', ''),
+                'category': self.headers.get('X-NX-Category', ''),
+                'received': int(time.time()),
+            }
+            idx_path = os.path.join(reports_dir, 'index.json')
+            try:
+                with open(idx_path, 'r', encoding='utf-8') as f:
+                    idx = json.load(f)
+            except (OSError, ValueError):
+                idx = {}
+            idx[code] = meta
+            with open(idx_path, 'w', encoding='utf-8') as f:
+                json.dump(idx, f, ensure_ascii=False, indent=2)
+            self._send_json(200, {'ok': True, 'code': code, 'file': fname, 'bytes': len(data)})
+
         def do_HEAD(self):
             if self.path == '/pack.nxpk' and nxpk:
                 self._send_file(nxpk, head_only=True)
@@ -256,6 +308,15 @@ def main():
                 self.send_header('Content-Length', str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+                return
+            if self.path.startswith('/report/'):
+                code = os.path.basename(self.path[len('/report/'):]).upper()
+                if code.startswith('D-') and len(code) == 6:
+                    target = os.path.join(reports_dir, f'{code}.nxreport.zip')
+                    if os.path.isfile(target):
+                        self._send_file(target)
+                        return
+                self._not_found()
                 return
             if self.path == '/dm.files.tsv' and man:
                 self._send_file(man)

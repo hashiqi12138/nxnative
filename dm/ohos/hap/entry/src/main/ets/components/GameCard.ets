@@ -1,15 +1,14 @@
 /*
- * GameCard.ets - one game in the library grid.
+ * GameCard.ets - Obsidian Console Glass cover tile for the library grid.
  *
- * The card is the cover: a rounded square that carries only art, with the name and state centred beneath it
- * (the console home-screen language). A pack with no icon gets a diagonal gradient in its own palette hue with
- * the initial as a large, faint watermark in the corner - a texture, not a placeholder poster.
- *
- * Focus reads at arm's length: a white 2 dp ring, a glow in the focused game's own palette colour and a 1.08
- * scale. Every game brings its own ambience; nothing about the treatment is shared pink.
+ * Fixes sandbox Image() loading via fileUri.getUriFromPath() + onError fallback,
+ * upgrades fallback covers with layered gradients + Switch 1/2 platform accent bars,
+ * anchors S1/S2 & FPS pills cleanly in top corners without hardcoded pixel offsets,
+ * and allows 2-line titles so similar franchise entries stay distinguishable.
  */
 
-import { Bg, Text as TextToken, Semantic, CoverPalette, Space, Font, Radius, Motion, Size } from '../theme/Tokens';
+import { Bg, Surface, Text as TextToken, Semantic, Platform, CoverPalette, Space, Font, Radius, Motion, Size } from '../theme/Tokens';
+import { isSwitch2, imageUriFor } from '../pages/GameLibrary';
 import { BadgeSpec, BadgeFit, fitBadges } from './GameBadges';
 import dmhost from 'libdmhost.so';
 
@@ -33,7 +32,7 @@ export enum CardState {
 export struct GameCard {
   /** The display name. */
   @Prop name: string = '';
-  /** The title ID: the placeholder colour and the watermark come from it. */
+  /** The title ID: the placeholder colour, S1/S2 badge and watermark come from it. */
   @Prop titleId: string = '';
   /** A human size such as "14.7 GB". */
   @Prop sizeLabel: string = '';
@@ -43,34 +42,25 @@ export struct GameCard {
   @Prop coverSize: number = Size.cardCoverLandscape;
   /** The current state. */
   @Prop state: CardState = CardState.Idle;
-  /**
-   * The game's facts, most telling first (S5, GameBadges.badgesFor). A list rather than a state value: a game can
-   * be complete and kept and carry a save at the same time, and a single CardState could only ever say one of them.
-   */
+  /** The game's facts, most telling first (S5, GameBadges.badgesFor). */
   @Prop badges: BadgeSpec[] = [];
   /** How many badges the cover has room for; the rest become a "+N". */
   @Prop badgeSlots: number = 2;
-  /**
-   * A running job's fraction, 0..1, drawn as a bar along the bottom of the artwork; -1 for no bar.
-   *
-   * It is a separate input from `state` on purpose: a build or an install is progress on the card, not a state the
-   * card is in, and the caller can report any long job without inventing a CardState for it.
-   */
+  /** A running job's fraction, 0..1, drawn as a bar along the bottom of the artwork; -1 for no bar. */
   @Prop progress: number = -1;
-  /**
-   * The measured frame rate as a short label ("60 fps"), or '' when the game was never measured. Shown as a badge on
-   * the artwork, in the severity colour, because "can this run" is the first thing a player wants from a card and a
-   * number answers it faster than a sentence does.
-   */
+  /** The measured frame rate as a short label ("60 fps"), or '' when the game was never measured. */
   @Prop perfLabel: string = '';
   /** 'good' | 'fair' | 'poor' | 'none' — the badge's colour, from GamePerf.perfGrade. */
   @Prop perfGrade: string = 'none';
   /** Called when the card is activated (tap, or the gamepad's A). */
   onActivate: () => void = () => {};
-  /** Called on a long press (600 ms) or the gamepad's menu key. */
+  /** Called on a long press (500 ms) or the gamepad's menu key. */
   onDetails: () => void = () => {};
 
-  /** The placeholder: a diagonal gradient in the game's hue with the initial as a corner watermark. */
+  @State private imgFailed: boolean = false;
+  @State private pressed: boolean = false;
+
+  /** Layered geometric art placeholder for packs without icon.jpg (or failed image decode). */
   @Builder
   placeholderCover() {
     Stack({ alignContent: Alignment.BottomEnd }) {
@@ -78,42 +68,81 @@ export struct GameCard {
         .width('100%')
         .height('100%')
         .linearGradient({
-          angle: 160,
-          colors: [[CoverPalette.forTitle(this.titleId), 0.0],
-            [CoverPalette.darken(CoverPalette.forTitle(this.titleId), 0.55), 1.0]]
+          angle: 145,
+          colors: [
+            [CoverPalette.lighten(CoverPalette.forTitle(this.titleId), 0.10), 0.0],
+            [CoverPalette.forTitle(this.titleId), 0.45],
+            [CoverPalette.darken(CoverPalette.forTitle(this.titleId), 0.38), 1.0]
+          ]
         })
-      // The initial at 12% white: a texture in the corner, not a title in the centre.
+
+      // Top-left subtle specular sheen
+      Column()
+        .width('100%')
+        .height('100%')
+        .radialGradient({
+          center: ['18%', '14%'],
+          radius: '75%',
+          colors: [['rgba(255,255,255,0.16)', 0.0], ['rgba(255,255,255,0.0)', 1.0]]
+        })
+
+      // Monogram texture
       Text(CoverPalette.initialOf(this.name))
-        .fontSize(Math.round(this.coverSize * 0.62))
+        .fontSize(Math.round(this.coverSize * 0.56))
         .fontWeight(FontWeight.Bold)
-        .fontColor('rgba(255,255,255,0.12)')
-        .lineHeight(Math.round(this.coverSize * 0.62) * 1.1)
-        .margin({ right: this.coverSize * 0.02, bottom: -this.coverSize * 0.08 })
+        .fontColor('rgba(255,255,255,0.14)')
+        .lineHeight(Math.round(this.coverSize * 0.56) * 1.05)
+        .margin({ right: this.coverSize * 0.04, bottom: -this.coverSize * 0.06 })
+
+      // Bottom subtle scrim + micro titleId stamp
+      Row() {
+        Column()
+          .width(3)
+          .height(12)
+          .borderRadius(Radius.full)
+          .backgroundColor(isSwitch2(this.titleId) ? Semantic.coral : Semantic.accent)
+          .margin({ right: 6 })
+        Text(this.titleId.substring(0, 8))
+          .fontSize(Font.micro)
+          .fontColor('rgba(241,245,249,0.58)')
+          .letterSpacing(0.8)
+      }
+      .width('100%')
+      .padding({ left: 10, right: 10, bottom: 8, top: 14 })
+      .alignItems(VerticalAlign.Center)
+      .linearGradient({
+        angle: 180,
+        colors: [['rgba(8,12,20,0.0)', 0.0], ['rgba(8,12,20,0.68)', 1.0]]
+      })
     }
     .width('100%')
     .height('100%')
   }
 
-  /** The real cover, when the pack shipped one. */
+  /** Real cover artwork using HarmonyOS fileUri with automatic fallback on error. */
   @Builder
   realCover() {
-    Image(this.iconPath)
+    Image(imageUriFor(this.iconPath))
       .width('100%')
       .height('100%')
       .objectFit(ImageFit.Cover)
       .interpolation(ImageInterpolation.High)
+      .onError(() => {
+        this.imgFailed = true;
+      })
   }
 
-  /** The launching overlay: the wait between the tap and the first frame is 3-8 s, so it must be visible. */
+  /** Launching overlay while guest initializes (3-8 s). */
   @Builder
   launchingOverlay() {
     Column({ space: Space.s2 }) {
       LoadingProgress()
-        .width(32)
-        .height(32)
+        .width(30)
+        .height(30)
         .color(Semantic.accent)
       Text('正在启动')
         .fontSize(Font.caption)
+        .fontWeight(FontWeight.Medium)
         .fontColor(TextToken.primary)
     }
     .width('100%')
@@ -122,7 +151,7 @@ export struct GameCard {
     .backgroundColor(Bg.overlay)
   }
 
-  /** The verifying overlay: a data check, shorter than a launch but not instant. */
+  /** Verifying overlay. */
   @Builder
   verifyingOverlay() {
     Column({ space: Space.s2 }) {
@@ -140,16 +169,12 @@ export struct GameCard {
     .backgroundColor(Bg.overlay)
   }
 
-  /** The badges this card can show, and how many it had to leave out. */
-  private badgeFit(): BadgeFit {
-    return fitBadges(this.badges, this.badgeSlots);
+  /** Non-redundant status badges (skip '可运行' on cover since subtitle already states it). */
+  private coverBadges(): BadgeFit {
+    const filtered: BadgeSpec[] = this.badges.filter((b: BadgeSpec): boolean => b.text !== '可运行');
+    return fitBadges(filtered, Math.max(1, this.badgeSlots - 1));
   }
 
-  /**
-   * The perf badge's colour: green when the frame rate is comfortable, amber when it is marginal, red when it is
-   * below the 30 fps the games themselves target. A colour per grade rather than a computed ramp, so the three cases
-   * stay distinguishable at arm's length on a small badge.
-   */
   private perfColor(): string {
     if (this.perfGrade === 'good') return Semantic.success;
     if (this.perfGrade === 'fair') return Semantic.warning;
@@ -158,83 +183,96 @@ export struct GameCard {
   }
 
   build() {
-    // The card is a cover plus a centred caption beneath it; both live in one column so the grid's cells stay
-    // one rectangle (the Grid measures the cell before the children, and a caption outside the card's own bounds
-    // was the layout that lost the caption on the first pass).
-    Column({ space: Space.s2 }) {
-      Stack() {
-        if (this.iconPath.length > 0) {
+    Column({ space: 6 }) {
+      Stack({ alignContent: Alignment.TopStart }) {
+        if (this.iconPath.length > 0 && !this.imgFailed) {
           this.realCover()
         } else {
           this.placeholderCover()
         }
+
+        // Top subtle vignette so corner pills always read crisply on bright covers
+        Column()
+          .width('100%')
+          .height(36)
+          .linearGradient({
+            angle: 180,
+            colors: [['rgba(8,12,20,0.58)', 0.0], ['rgba(8,12,20,0.0)', 1.0]]
+          })
+
         if (this.state === CardState.Launching) {
           this.launchingOverlay()
         } else if (this.state === CardState.Verifying) {
           this.verifyingOverlay()
         }
-        // ---- S5: the badges, over the artwork ----
-        // NX Play puts a game's facts on its artwork rather than under it, so a badge appearing or going away does
-        // not change the card's height and the grid never reflows (GameCard.swift, "on the artwork, so a build
-        // doesn't make the card taller"). The row is the most telling facts that fit, and a "+N" for the rest.
-        if (this.badges.length > 0) {
-          Row({ space: Space.s1 }) {
-            ForEach(this.badgeFit().shown, (b: BadgeSpec) => {
-              Text(b.text)
-                .fontSize(Font.caption)
-                .fontColor(b.color)
-                .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-                .backgroundColor('rgba(0,0,0,0.55)')
-                .borderRadius(Radius.sm)
-            }, (b: BadgeSpec) => b.text)
-            if (this.badgeFit().overflow > 0) {
-              Text('+' + this.badgeFit().overflow)
-                .fontSize(Font.caption)
-                .fontColor(TextToken.secondary)
-                .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-                .backgroundColor('rgba(0,0,0,0.55)')
-                .borderRadius(Radius.sm)
-            }
-          }
-          .position({ x: 0, y: 0 })
-          .margin({ left: Space.s1, top: Space.s1 })
-          .width(this.coverSize - Space.s2)
-          .justifyContent(FlexAlign.Start)
-        }
-        // ---- the measured frame rate, top right, over the artwork ----
-        // A number answers "can this run?" faster than a sentence, and putting it on the cover keeps the card's
-        // height fixed (the same reason as the badges). '' means the game was never measured, and the badge is not
-        // drawn at all rather than showing a zero — a missing measurement must not look like a bad one.
-        if (this.perfLabel.length > 0) {
-          Text(this.perfLabel)
-            .fontSize(Font.caption)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(this.perfColor())
+
+        // Top-left: Switch 1 / Switch 2 platform pill + critical status badge
+        Row({ space: 4 }) {
+          Text(isSwitch2(this.titleId) ? 'S2' : 'S1')
+            .fontSize(Font.micro)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(isSwitch2(this.titleId) ? Platform.s2Text : Platform.s1Text)
             .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-            .backgroundColor('rgba(0,0,0,0.62)')
+            .backgroundColor(isSwitch2(this.titleId) ? Platform.s2Bg : Platform.s1Bg)
+            .border({
+              width: 1,
+              color: isSwitch2(this.titleId) ? Platform.s2Border : Platform.s1Border,
+              radius: Radius.sm
+            })
             .borderRadius(Radius.sm)
-            .position({ x: 0, y: 0 })
-            .margin({ left: this.coverSize - 76, top: Space.s1 })
-            .width(68)
-            .textAlign(TextAlign.Center)
-        }
-        // ---- S5: a running job's progress, at the bottom of the artwork ----
-        // Same reason as the badges: a launch or a build must not resize the card. Drawn from `progress` rather
-        // than from CardState, so the caller can report any long job, not only the launch.
-        if (this.progress >= 0 && this.progress < 1) {
-          Column() {
-            Row() {
-              Column()
-                .width(`${Math.max(2, Math.round(this.progress * 100))}%`)
-                .height(3)
-                .backgroundColor(Semantic.accent)
-            }
-            .width('100%')
-            .height(3)
-            .backgroundColor('rgba(0,0,0,0.45)')
+
+          ForEach(this.coverBadges().shown, (b: BadgeSpec) => {
+            Text(b.text)
+              .fontSize(Font.micro)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(b.color)
+              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+              .backgroundColor(Surface.pillBg)
+              .border({ width: 1, color: Semantic.borderSubtle, radius: Radius.sm })
+              .borderRadius(Radius.sm)
+          }, (b: BadgeSpec) => b.text)
+
+          if (this.coverBadges().overflow > 0) {
+            Text('+' + this.coverBadges().overflow)
+              .fontSize(Font.micro)
+              .fontColor(TextToken.secondary)
+              .padding({ left: 5, right: 5, top: 2, bottom: 2 })
+              .backgroundColor(Surface.pillBg)
+              .borderRadius(Radius.sm)
           }
-          .position({ x: 0, y: this.coverSize - 3 })
-          .width(this.coverSize)
+        }
+        .margin({ left: 6, top: 6 })
+
+        // Top-right: measured FPS pill (properly corner-aligned, zero hardcoded coverSize math)
+        if (this.perfLabel.length > 0) {
+          Row({ space: 4 }) {
+            Circle({ width: 5, height: 5 })
+              .fill(this.perfColor())
+            Text(this.perfLabel)
+              .fontSize(Font.micro)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(this.perfColor())
+          }
+          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+          .backgroundColor(Surface.pillBg)
+          .border({ width: 1, color: Semantic.borderSubtle, radius: Radius.sm })
+          .borderRadius(Radius.sm)
+          .alignSelf(ItemAlign.End)
+          .position({ right: 6, top: 6 })
+        }
+
+        // Bottom edge: running job progress bar
+        if (this.progress >= 0 && this.progress < 1) {
+          Row() {
+            Column()
+              .width(`${Math.max(2, Math.round(this.progress * 100))}%`)
+              .height(3)
+              .backgroundColor(Semantic.accent)
+          }
+          .width('100%')
+          .height(3)
+          .backgroundColor('rgba(0,0,0,0.48)')
+          .position({ left: 0, bottom: 0 })
         }
       }
       .width(this.coverSize)
@@ -245,57 +283,56 @@ export struct GameCard {
       .border({
         width: this.state === CardState.Focus || this.state === CardState.Verifying ? Size.focusRing : 1,
         color: this.state === CardState.Verifying ? Semantic.warning
-          : (this.state === CardState.Focus ? TextToken.primary : Semantic.borderSubtle),
+          : (this.state === CardState.Focus
+            ? (isSwitch2(this.titleId) ? Platform.s2Text : TextToken.primary)
+            : Surface.hairlineTop),
         radius: Radius.cover
       })
       .shadow(this.state === CardState.Focus
-        ? { radius: 30, color: CoverPalette.rgba(CoverPalette.forTitle(this.titleId), 0.50), offsetX: 0, offsetY: 6 }
-        : { radius: 10, color: 'rgba(0,0,0,0.32)', offsetX: 0, offsetY: 4 })
-      // an incomplete pack reads as dimmed: the cover still shows what the game is, the state line says why
-      .opacity(this.state === CardState.Incomplete ? 0.42 : 1)
+        ? { radius: 26, color: CoverPalette.rgba(CoverPalette.forTitle(this.titleId), 0.52), offsetX: 0, offsetY: 8 }
+        : { radius: 12, color: 'rgba(0,0,0,0.38)', offsetX: 0, offsetY: 4 })
+      .opacity(this.state === CardState.Incomplete ? 0.45 : 1)
 
-      // ---- caption, centred under the cover ----
-      Text(this.name.length > 0 ? this.name : this.titleId)
-        .fontSize(Font.body)
-        .fontColor(this.state === CardState.Incomplete ? TextToken.tertiary : TextToken.primary)
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .width(this.coverSize)
-        .textAlign(TextAlign.Center)
-      Text(this.state === CardState.Incomplete
-        ? `${this.sizeLabel} · 数据不完整`
-        : `${this.sizeLabel} · 可运行`)
-        .fontSize(Font.label)
-        .fontColor(TextToken.secondary)
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .width(this.coverSize)
-        .textAlign(TextAlign.Center)
+      // Caption block: 2-line title + concise size/status line (preserves 'GB · 可运行' for nxctl)
+      Column({ space: 2 }) {
+        Text(this.name.length > 0 ? this.name : this.titleId)
+          .fontSize(Font.label)
+          .fontWeight(this.state === CardState.Focus ? FontWeight.Bold : FontWeight.Medium)
+          .fontColor(this.state === CardState.Incomplete ? TextToken.tertiary : TextToken.primary)
+          .lineHeight(18)
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width(this.coverSize)
+          .textAlign(TextAlign.Center)
+        Text(this.state === CardState.Incomplete
+          ? `${this.sizeLabel} · 数据不完整`
+          : `${this.sizeLabel} · 可运行`)
+          .fontSize(Font.caption)
+          .fontColor(TextToken.secondary)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width(this.coverSize)
+          .textAlign(TextAlign.Center)
+      }
+      .width(this.coverSize)
+      .alignItems(HorizontalAlign.Center)
     }
     .width(this.coverSize)
-    .height(this.coverSize + 56)
+    .height(this.coverSize + 60)
     .alignItems(HorizontalAlign.Center)
-    // A white ring stays out of every game's way; the glow carries the game's own hue, so focus changes the
-    // room's light rather than painting the same pink over every title.
     .scale({
-      x: this.state === CardState.Focus ? Motion.scaleFocus : (this.state === CardState.Press ? Motion.scalePress : 1),
-      y: this.state === CardState.Focus ? Motion.scaleFocus : (this.state === CardState.Press ? Motion.scalePress : 1)
+      x: this.pressed ? Motion.scalePress : (this.state === CardState.Focus ? Motion.scaleFocus : 1),
+      y: this.pressed ? Motion.scalePress : (this.state === CardState.Focus ? Motion.scaleFocus : 1)
     })
     .animation({ duration: Motion.duration(Motion.base), curve: Motion.curve })
+    .onTouch((e: TouchEvent) => {
+      if (e.type === TouchType.Down) this.pressed = true;
+      else if (e.type === TouchType.Up || e.type === TouchType.Cancel) this.pressed = false;
+    })
     .onClick(() => {
-      if (this.state === CardState.Incomplete || this.state === CardState.Launching) return;
+      if (this.state === CardState.Launching) return;
       this.onActivate();
     })
-    // Long press opens the detail sheet.
-    //
-    // parallelGesture, not gesture: the card sits inside a Grid that is itself inside a scroll container, and a plain
-    // `.gesture()` loses the long press to that parent's pan recogniser — the press is cancelled before the 500 ms
-    // threshold is reached (measured 2026-11-23: `uitest uiInput longClick` and a held `swipe` on the Celeste card
-    // both produced nothing, while a tap worked). A parallel recogniser competes with the pan instead of being
-    // cancelled by it, so a hold is recognised and a drag still scrolls.
-    //
-    // onActionEnd, not onAction: the action has to run on the release, or ArkUI also routes that release through
-    // onClick and the tap handler runs behind the sheet.
     .parallelGesture(
       LongPressGesture({ repeat: false, duration: 500 })
         .onAction(() => {

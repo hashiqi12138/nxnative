@@ -20,7 +20,18 @@ import { runSaveSelfTest, SelfTestResult } from './SaveSelfTest';
 import { listInputDevices, DeviceRow, PAD_KEY_CANDIDATES, PadKeyMap } from './ControllerProbe';
 import { preferences } from '@kit.ArkData';
 import { PREF_SOURCE, normalizeSource } from './RemoteLibrary';
+import {
+  BuildInfo,
+  LocalReportEntry,
+  PREF_DIAG_RELAY,
+  getBuildInfo,
+  readRecentLogs,
+  copyToClipboard,
+  listLocalReports,
+  exportReportWithPicker
+} from '../common/DiagReport';
 import { router } from '@kit.ArkUI';
+import { common } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 
@@ -64,6 +75,13 @@ export struct SettingsPage {
   // P3.3: the library's remote source, as typed and as saved ('' = none)
   @State sourceText: string = '';
   @State sourceSaved: string = '';
+  // P1/P2: Diagnostic Center state
+  @State buildInfo: BuildInfo = getBuildInfo();
+  @State relayText: string = '';
+  @State relaySaved: string = '';
+  @State diagLogs: string[] = [];
+  @State diagLogsRedOnly: boolean = false;
+  @State localReports: LocalReportEntry[] = [];
   private toastTimer: number = -1;
   private prefs: preferences.Preferences | null = null;
 
@@ -88,6 +106,10 @@ export struct SettingsPage {
       const lib = await preferences.getPreferences(ctx, PREF_LIBRARY);
       const src = lib.getSync(PREF_SOURCE, '') as string;
       if (typeof src === 'string' && src.length) { this.sourceSaved = src; this.sourceText = src; }
+      const relay = lib.getSync(PREF_DIAG_RELAY, '') as string;
+      if (typeof relay === 'string' && relay.length) { this.relaySaved = relay; this.relayText = relay; }
+      this.buildInfo = getBuildInfo();
+      this.localReports = listLocalReports(ctx.filesDir);
       const av = lib.getSync('audioVolume', 100) as number;
       const am = lib.getSync('audioMuted', false) as boolean;
       const fv = lib.getSync('fpsVisible', true) as boolean;
@@ -116,6 +138,68 @@ export struct SettingsPage {
     } catch (e) {
       this.toast = '保存失败：' + (e instanceof Error ? e.message : JSON.stringify(e));
     }
+  }
+
+  /** Save optional opt-in cloud diagnostic relay URL (empty = disabled, LAN pack_server only). */
+  private async saveRelay(): Promise<void> {
+    try {
+      const ctx = this.getUIContext().getHostContext();
+      if (!ctx) return;
+      let norm: string = this.relayText.trim().replace(/\/+$/, '');
+      if (norm.length > 0 && !/^https?:\/\//i.test(norm)) norm = 'https://' + norm;
+      const lib = await preferences.getPreferences(ctx, PREF_LIBRARY);
+      lib.putSync(PREF_DIAG_RELAY, norm);
+      await lib.flush();
+      this.relaySaved = norm;
+      this.relayText = norm;
+      this.showToast(norm.length ? ('诊断中继已保存：' + norm) : '诊断中继已清除（仅手动导出或局域网上传）');
+    } catch (e) {
+      this.showToast('保存失败：' + (e instanceof Error ? e.message : JSON.stringify(e)));
+    }
+  }
+
+  private refreshDiagLogs(redOnly: boolean): void {
+    this.diagLogsRedOnly = redOnly;
+    this.diagLogs = readRecentLogs(redOnly, 60);
+    if (this.diagLogs.length === 0) {
+      this.showToast(redOnly ? '当前没有 [RED] 错误日志' : '当前运行尚无内存日志');
+    }
+  }
+
+  private async copyBuildSummary(): Promise<void> {
+    const b: BuildInfo = this.buildInfo;
+    const text: string = `nx2ohos ${b.versionName} (${b.versionCode}) git:${b.gitSha}\nDevice: ${b.deviceModel}\nOS: ${b.osFullName}\nArch: ${b.arch}`;
+    const ok: boolean = await copyToClipboard(text);
+    this.showToast(ok ? '已复制设备与构建信息到剪贴板' : '复制失败');
+  }
+
+  private async exportLocalReport(entry: LocalReportEntry): Promise<void> {
+    const ctx = this.getUIContext().getHostContext() as common.Context | undefined;
+    if (!ctx || entry.zipPath.length === 0) {
+      this.showToast('该历史记录没有 .zip 压缩包（可使用 PC nxreport pull 收集）');
+      return;
+    }
+    try {
+      const ok: boolean = await exportReportWithPicker(ctx, entry.zipPath, entry.titleId, entry.gameName);
+      if (ok) this.showToast('已导出诊断包');
+    } catch (e) {
+      this.showToast('导出失败：' + (e instanceof Error ? e.message : JSON.stringify(e)));
+    }
+  }
+
+  private runSaveTestNow(): void {
+    const ctx = this.getUIContext().getHostContext();
+    const files: string = ctx?.filesDir ?? '';
+    if (this.saves.length === 0) {
+      this.showToast('没有存档可测');
+      return;
+    }
+    const titleId: string = this.saves[0].titleId;
+    setTimeout(() => {
+      const r: SelfTestResult = runSaveSelfTest(files, titleId);
+      this.selfTestLines = r.lines;
+      this.showToast(r.ok ? '存档自检通过' : '存档自检失败（见下方详情）');
+    }, 40);
   }
 
   /** The installed game's title ID, or 'default' - the same rule Index.ets uses. */
@@ -653,15 +737,117 @@ export struct SettingsPage {
             }
           }.width('100%').padding({ top: Space.s2, bottom: Space.s3 })
 
+          // ---- 诊断与反馈中心 (P1/P2) ----
+          this.heading('诊断与反馈')
+          Column({ space: Space.s2 }) {
+            Text('可选诊断上传中继（留空则仅本地保存或上传至上方局域网 pack_server；绝不自动后台上传）。')
+              .fontSize(Font.caption).fontColor(TextToken.secondary).width('100%')
+            Row({ space: Space.s2 }) {
+              TextInput({ text: this.relayText, placeholder: 'https://your-diag-relay.workers.dev（可选）' })
+                .fontSize(Font.label)
+                .layoutWeight(1)
+                .type(InputType.Normal)
+                .onChange((v: string) => { this.relayText = v; })
+              Button('保存')
+                .fontSize(Font.label)
+                .onClick(() => this.saveRelay())
+            }.width('100%')
+            if (this.relaySaved.length > 0) {
+              Text('已配置中继：' + this.relaySaved)
+                .fontSize(Font.caption).fontColor(TextToken.secondary).width('100%')
+            }
+
+            Row({ space: Space.s2 }) {
+              Button('查看最近日志')
+                .fontSize(Font.caption)
+                .fontColor(TextToken.primary)
+                .backgroundColor(Bg.card)
+                .border({ width: 1, color: Semantic.borderSubtle, radius: Radius.md })
+                .borderRadius(Radius.md)
+                .height(34)
+                .onClick(() => this.refreshDiagLogs(false))
+              Button('仅看 [RED]')
+                .fontSize(Font.caption)
+                .fontColor(Semantic.warning)
+                .backgroundColor(Bg.card)
+                .border({ width: 1, color: Semantic.borderSubtle, radius: Radius.md })
+                .borderRadius(Radius.md)
+                .height(34)
+                .onClick(() => this.refreshDiagLogs(true))
+              Button('存档自检')
+                .fontSize(Font.caption)
+                .fontColor(TextToken.secondary)
+                .backgroundColor(Bg.card)
+                .border({ width: 1, color: Semantic.borderSubtle, radius: Radius.md })
+                .borderRadius(Radius.md)
+                .height(34)
+                .onClick(() => this.runSaveTestNow())
+            }.width('100%').padding({ top: Space.s1 })
+
+            if (this.diagLogs.length > 0) {
+              Column({ space: 2 }) {
+                ForEach(this.diagLogs, (l: string) => {
+                  Text(l)
+                    .fontSize(11)
+                    .fontColor(l.indexOf('[RED]') >= 0 ? Semantic.warning : TextToken.tertiary)
+                    .width('100%')
+                    .textAlign(TextAlign.Start)
+                }, (l: string, i: number) => 'dl' + i)
+              }
+              .width('100%')
+              .padding(Space.s2)
+              .backgroundColor(Bg.card)
+              .borderRadius(Radius.md)
+            }
+
+            if (this.localReports.length > 0) {
+              Text(`本地诊断报告 (${this.localReports.length})`)
+                .fontSize(Font.label)
+                .fontColor(TextToken.secondary)
+                .width('100%')
+                .padding({ top: Space.s2 })
+              ForEach(this.localReports.slice(0, 6), (rep: LocalReportEntry) => {
+                Row({ space: Space.s2 }) {
+                  Column({ space: 2 }) {
+                    Text(`${rep.gameName}${rep.category.length > 0 ? ' · ' + rep.category : ''}`)
+                      .fontSize(Font.caption)
+                      .fontColor(TextToken.primary)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    Text(`${new Date(rep.whenMs).toISOString().replace('T', ' ').substring(0, 16)}${rep.bytes > 0 ? ' · ' + humanSize(rep.bytes) : ''}`)
+                      .fontSize(11)
+                      .fontColor(TextToken.tertiary)
+                  }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+
+                  Button('导出')
+                    .fontSize(Font.caption)
+                    .fontColor(TextToken.primary)
+                    .backgroundColor(Bg.card)
+                    .border({ width: 1, color: Semantic.borderSubtle, radius: Radius.sm })
+                    .borderRadius(Radius.sm)
+                    .height(30)
+                    .padding({ left: 10, right: 10 })
+                    .onClick(() => { this.exportLocalReport(rep); })
+                }.width('100%').padding({ top: 4, bottom: 4 })
+              }, (rep: LocalReportEntry) => rep.titleId + '_' + rep.id)
+            }
+          }.width('100%').padding({ top: Space.s2, bottom: Space.s3 })
+
           // ---- 关于 ----
           this.heading('关于')
           Row() {
             Text('版本').fontSize(Font.label).fontColor(TextToken.secondary).width(120).textAlign(TextAlign.Start)
-            Text('1.0.0 (1000000)').fontSize(Font.label).fontColor(TextToken.primary).layoutWeight(1).textAlign(TextAlign.End)
+            Text(`${this.buildInfo.versionName} (${this.buildInfo.versionCode}) · ${this.buildInfo.gitSha}`)
+              .fontSize(Font.label).fontColor(TextToken.primary).layoutWeight(1).textAlign(TextAlign.End)
           }.width('100%').padding({ top: Space.s2, bottom: Space.s2 })
             .onClick(() => this.onVersionTap())
-          // The self test's lines, shown only after it has run: five taps on the version row.
-          // The controller probe's answer (three taps on the version row).
+          Row() {
+            Text('设备').fontSize(Font.label).fontColor(TextToken.secondary).width(120).textAlign(TextAlign.Start)
+            Text(`${this.buildInfo.deviceModel} · ${this.buildInfo.arch}`)
+              .fontSize(Font.label).fontColor(TextToken.tertiary).layoutWeight(1).textAlign(TextAlign.End)
+          }.width('100%').padding({ top: Space.s2, bottom: Space.s2 })
+          // The self test's lines, shown only after it has run.
+          // The controller probe's answer.
           if (this.padLines.length > 0) {
             Column({ space: 2 }) {
               ForEach(this.padLines, (l: string) => {
@@ -690,11 +876,11 @@ export struct SettingsPage {
           }
           Row() {
             Text('日志').fontSize(Font.label).fontColor(TextToken.secondary).width(120).textAlign(TextAlign.Start)
-            Text('游戏目录下的 log.txt').fontSize(Font.label).fontColor(TextToken.primary).layoutWeight(1).textAlign(TextAlign.End)
+            Text('游戏目录下的 host.log / crash.txt').fontSize(Font.label).fontColor(TextToken.primary).layoutWeight(1).textAlign(TextAlign.End)
           }.width('100%').padding({ top: Space.s2, bottom: Space.s2 })
           Row() {
             Blank()
-            Button('复制日志路径')
+            Button('复制设备与构建信息')
               .fontSize(Font.label)
               .fontColor(TextToken.secondary)
               .backgroundColor('rgba(0,0,0,0)')
@@ -702,7 +888,7 @@ export struct SettingsPage {
               .borderRadius(Radius.md)
               .height(Size.buttonMd)
               .padding({ left: Space.s5, right: Space.s5 })
-              .onClick(() => this.showToast('日志在游戏数据目录下：log.txt'))
+              .onClick(() => { this.copyBuildSummary(); })
           }
           .width('100%')
           .padding({ top: Space.s2 })

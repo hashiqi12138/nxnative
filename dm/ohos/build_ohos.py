@@ -109,9 +109,27 @@ INC = (['-include', str(DM / 'compat/include/darwin_compat.h')]
            DM / 'compat/include', DM / 'ohos/include', DM / 'ohos', DM / 'gfx/vk', DM / 'host',
            DM / 'gfx/nvn', DM / 'gfx/tex', DM / 'gfx/nvn/include', gen / NAME,
            DM / 'third_party/libvpx', DM / 'third_party/stb_vorbis', DM / 'third_party/opus/include')])
+def _read_git_sha():
+    try:
+        git_dir = DM.parent / '.git'
+        if git_dir.is_file():
+            txt = git_dir.read_text(encoding='utf-8', errors='replace').strip()
+            if txt.startswith('gitdir:'):
+                git_dir = (git_dir.parent / txt.split(':', 1)[1].strip()).resolve()
+        head = (git_dir / 'HEAD').read_text(encoding='utf-8', errors='replace').strip()
+        if head.startswith('ref:'):
+            ref = git_dir / head.split(':', 1)[1].strip()
+            if ref.is_file():
+                head = ref.read_text(encoding='utf-8', errors='replace').strip()
+        return head[:12] if head and all(c in '0123456789abcdefABCDEF' for c in head[:7]) else 'dev'
+    except OSError:
+        return 'dev'
+
+GIT_SHA = _read_git_sha()
+
 CFLAGS = [TARGET, f'--sysroot={SYSROOT}', f'-O{a.O}'] + DBG + ['-fPIC', '-fno-omit-frame-pointer', '-ffixed-x18', '-Wall', '-Wno-unused-function', '-Wno-unused-variable',
           '-Wno-unused-but-set-variable', '-Wno-format', '-Wno-deprecated-declarations', '-Wno-gnu-folding-constant', '-Werror=implicit-function-declaration',
-          '-Werror=return-type', '-Werror=incompatible-pointer-types', '-Werror=int-conversion', '-D_GNU_SOURCE', '-DDM_OHOS=1', '-fno-strict-aliasing',
+          '-Werror=return-type', '-Werror=incompatible-pointer-types', '-Werror=int-conversion', '-D_GNU_SOURCE', '-DDM_OHOS=1', f'-DDM_GIT_SHA="{GIT_SHA}"', '-fno-strict-aliasing',
           '-fvisibility=hidden'] + (['-DDM_RELEASE=1'] if a.release else [])
 VPX_FLAGS = [TARGET, f'--sysroot={SYSROOT}', '-O2'] + DBG + ['-fPIC', '-ffixed-x18', f'-I{DM / "third_party/libvpx"}', f'-I{DM / "third_party/libvpx/config"}', '-w']
 # libopus is configured by its own build system upstream; this is the equivalent of what its configure produces on

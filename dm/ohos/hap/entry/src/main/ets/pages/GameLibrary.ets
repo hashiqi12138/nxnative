@@ -10,7 +10,7 @@
  * path both feed it).
  */
 
-import { fileIo as fs } from '@kit.CoreFileKit';
+import { fileIo as fs, fileUri } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import dmhost from 'libdmhost.so';
@@ -99,6 +99,25 @@ export function displayName(g: GameEntry): string {
   if (g.nameZh.length > 0) return g.nameZh;
   if (g.name.length > 0) return g.name;
   return g.titleId;
+}
+
+/** True for Switch 2 (Ounce) titles (0400..., matching dm/host/dm.h & nxguards.py). */
+export function isSwitch2(titleId: string): boolean {
+  return titleId.toUpperCase().startsWith('0400');
+}
+
+/**
+ * Convert a sandbox file path into a URI ArkUI Image() can render reliably on HarmonyOS API 12-20.
+ * Returns '' if the path is empty or unreadable.
+ */
+export function imageUriFor(path: string): string {
+  if (!path || path.length === 0) return '';
+  if (path.startsWith('file://')) return path;
+  try {
+    return fileUri.getUriFromPath(path);
+  } catch (e) {
+    return 'file://' + path;
+  }
 }
 
 /**

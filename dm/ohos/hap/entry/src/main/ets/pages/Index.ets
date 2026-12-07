@@ -21,15 +21,22 @@ import { promptAction } from '@kit.ArkUI';
 import { resourceManager } from '@kit.LocalizationKit';
 import { preferences } from '@kit.ArkData';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { InGameHud } from '../components/InGameHud';
+import { InGameDrawer } from '../components/InGameDrawer';
+import { PadEditBar } from '../components/PadEditBar';
+import { DiagHud } from '../components/DiagHud';
+import { ReportSheet } from '../components/ReportSheet';
+import { exitToLibrary as runExitToLibrary } from '../common/ExitFlow';
 import { padBitFor } from './ControllerProbe';
-import { Bg, Text as TextToken, Semantic, Space, Font, Radius, Size } from '../theme/Tokens';
+import { Bg, Surface, Text as TextToken, Semantic, Space, Font, Radius, Size, Z } from '../theme/Tokens';
+import { vibrator } from '@kit.SensorServiceKit';
 import { http } from '@kit.NetworkKit';
 import { picker } from '@kit.CoreFileKit';
 import { router } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { importPack, readPackHeader, readStamp, writeStamp, removeTree, PackInfo, ImportProgress } from './PackImport';
 import { packSave, saveDir, SaveProgress } from './SaveData';
-import { GameEntry, gamesDir, listGames, deleteGame, humanSize } from './GameLibrary';
+import { GameEntry, gamesDir, listGames, deleteGame, humanSize, displayName } from './GameLibrary';
 
 // The dev data import's loopback port (P2.1): devpush.py serves the pack here and `hdc fport` forwards the
 // device's 127.0.0.1:IMPORT_PORT to it, so a 14 GB pack reaches the sandbox without a HAP module.
@@ -64,14 +71,13 @@ interface ReportState {
   note: string;
 }
 
-// Stick zone centers/radii, normalized to the overlay's width (height follows the aspect ratio; hit tests are circular in vp space).
-// Redesigned ergonomic 20:9 thumb-arc stick zones (zero overlap with ABXY or centre viewport)
-const LS_CX: number = 0.11;
-const LS_CY: number = 0.52;
-const LS_R: number = 0.082;
-const RS_CX: number = 0.80;
+// Zero-overlap ergonomic 20:9 thumb-arc stick zones (height-bounded in drawStick & inStick)
+const LS_CX: number = 0.115;
+const LS_CY: number = 0.50;
+const LS_R: number = 0.074;
+const RS_CX: number = 0.785;
 const RS_CY: number = 0.78;
-const RS_R: number = 0.072;
+const RS_R: number = 0.066;
 
 // The overlay's touch zones. Priority = array order (first match wins), sticks last so a finger aimed at a button never grabs a stick.
 enum PadRole { LS, RS, A, B, X, Y, L, R, ZL, ZR, Plus, Minus, Up, Down, Left, Right, L3, R3 }
@@ -126,40 +132,50 @@ struct Index {
   // ---- P1.4 pad configuration: per-game default from the pack, user layout persisted in preferences ----
   // The zones are the drawn/hit geometry. cx/cy are normalized to the overlay (0..1), r to the width; the y arm is r * aspect.
   // Zones are mutable here: the user's layout (edit mode) moves them, and preferences persist the result per game.
+  // Height-bounded zero-overlap 20:9 default zones (verified clear on 842x373 and 1280x720).
   private zones: PadZone[] = [
-    { role: PadRole.A, cx: 0.94, cy: 0.49, r: 0.038, bit: DM_BTN_A, label: 'A' },
-    { role: PadRole.B, cx: 0.89, cy: 0.60, r: 0.038, bit: DM_BTN_B, label: 'B' },
-    { role: PadRole.X, cx: 0.89, cy: 0.38, r: 0.038, bit: DM_BTN_X, label: 'X' },
-    { role: PadRole.Y, cx: 0.84, cy: 0.49, r: 0.038, bit: DM_BTN_Y, label: 'Y' },
-    { role: PadRole.ZL, cx: 0.065, cy: 0.14, r: 0.036, bit: DM_BTN_ZL, label: 'ZL' },
-    { role: PadRole.ZR, cx: 0.935, cy: 0.14, r: 0.036, bit: DM_BTN_ZR, label: 'ZR' },
-    { role: PadRole.L, cx: 0.075, cy: 0.26, r: 0.033, bit: DM_BTN_L, label: 'L' },
-    { role: PadRole.R, cx: 0.925, cy: 0.26, r: 0.033, bit: DM_BTN_R, label: 'R' },
-    { role: PadRole.Plus, cx: 0.58, cy: 0.08, r: 0.028, bit: DM_BTN_PLUS, label: '+' },
-    { role: PadRole.Minus, cx: 0.42, cy: 0.08, r: 0.028, bit: DM_BTN_MINUS, label: '−' },
-    { role: PadRole.Up, cx: 0.16, cy: 0.71, r: 0.031, bit: DM_BTN_UP, label: '▲' },
-    { role: PadRole.Down, cx: 0.16, cy: 0.89, r: 0.031, bit: DM_BTN_DOWN, label: '▼' },
-    { role: PadRole.Left, cx: 0.115, cy: 0.80, r: 0.031, bit: DM_BTN_LEFT, label: '◀' },
-    { role: PadRole.Right, cx: 0.205, cy: 0.80, r: 0.031, bit: DM_BTN_RIGHT, label: '▶' },
-    { role: PadRole.L3, cx: 0.045, cy: 0.86, r: 0.026, bit: DM_BTN_L3, label: 'L3' },
-    { role: PadRole.R3, cx: 0.955, cy: 0.86, r: 0.026, bit: DM_BTN_R3, label: 'R3' },
+    { role: PadRole.A, cx: 0.945, cy: 0.51, r: 0.032, bit: DM_BTN_A, label: 'A' },
+    { role: PadRole.B, cx: 0.895, cy: 0.63, r: 0.032, bit: DM_BTN_B, label: 'B' },
+    { role: PadRole.X, cx: 0.895, cy: 0.39, r: 0.032, bit: DM_BTN_X, label: 'X' },
+    { role: PadRole.Y, cx: 0.845, cy: 0.51, r: 0.032, bit: DM_BTN_Y, label: 'Y' },
+    { role: PadRole.ZL, cx: 0.065, cy: 0.13, r: 0.032, bit: DM_BTN_ZL, label: 'ZL' },
+    { role: PadRole.ZR, cx: 0.935, cy: 0.13, r: 0.032, bit: DM_BTN_ZR, label: 'ZR' },
+    { role: PadRole.L, cx: 0.065, cy: 0.25, r: 0.030, bit: DM_BTN_L, label: 'L' },
+    { role: PadRole.R, cx: 0.935, cy: 0.25, r: 0.030, bit: DM_BTN_R, label: 'R' },
+    { role: PadRole.Plus, cx: 0.63, cy: 0.92, r: 0.024, bit: DM_BTN_PLUS, label: '+' },
+    { role: PadRole.Minus, cx: 0.37, cy: 0.92, r: 0.024, bit: DM_BTN_MINUS, label: '−' },
+    { role: PadRole.Up, cx: 0.175, cy: 0.705, r: 0.024, bit: DM_BTN_UP, label: 'UP' },
+    { role: PadRole.Down, cx: 0.175, cy: 0.895, r: 0.024, bit: DM_BTN_DOWN, label: 'DN' },
+    { role: PadRole.Left, cx: 0.133, cy: 0.80, r: 0.024, bit: DM_BTN_LEFT, label: 'LT' },
+    { role: PadRole.Right, cx: 0.217, cy: 0.80, r: 0.024, bit: DM_BTN_RIGHT, label: 'RT' },
+    { role: PadRole.L3, cx: 0.048, cy: 0.88, r: 0.022, bit: DM_BTN_L3, label: 'L3' },
+    { role: PadRole.R3, cx: 0.952, cy: 0.88, r: 0.022, bit: DM_BTN_R3, label: 'R3' },
   ];
-  // Sticks stay geometric constants of the layout; only the button zones are user-movable (a moved stick needs its
-  // own dead-zone math and is P2 polish; the profile's layout decides whether they show at all).
-  private padLayout: string = 'full';       // 'full' (sticks + buttons) | 'touch' (buttons only, profile-keyed)
-  // @State, not private: the editor's steppers show these numbers, and a plain field would update the canvas
-  // through drawPad() while leaving the label frozen at its first value (measured: four taps, still "100%").
-  @State padOpacity: number = 1.0;         // user opacity multiplier for the drawn guide (0.3..1)
-  @State padScale: number = 1.0;           // user size multiplier for every zone radius
-  @State editMode: boolean = false;         // layout editing on: touches move zones instead of pressing them
-  /** The "leave the game?" question is up: the guest keeps running behind it until the answer is yes. */
+  private padLayout: string = 'full';
+  @State padOpacity: number = 1.0;
+  @State padScale: number = 1.0;
+  @State stickDeadzone: number = 0.06;
+  @State hapticsEnabled: boolean = true;
+  @State floatingStick: boolean = false;
+  @State editMode: boolean = false;
+  @State activeEditLabel: string = '';
   @State confirmExit: boolean = false;
+  @State exiting: boolean = false;
   @State quickMenuOpen: boolean = false;
-  @State recording: boolean = true;         // the input recorder is on from launch (front_ohos.c)
+  @State reportSheetOpen: boolean = false;
+  @State recording: boolean = true;
   @State padVisible: boolean = true;
   @State audioVolume: number = 100;
   @State audioMuted: boolean = false;
   @State hudRightCorner: boolean = true;
+  @State hudMode: number = 1; // 0 = Off, 1 = Compact, 2 = Pro (DiagHud)
+  private physicalPadDim: boolean = false;
+  private idleDim: boolean = false;
+  private idleTimer: number = -1;
+  private lsOriginX: number = LS_CX;
+  private lsOriginY: number = LS_CY;
+  private rsOriginX: number = RS_CX;
+  private rsOriginY: number = RS_CY;
   /** The settings page asked for the pad editor: startOnce turns edit mode on once the pad has loaded. */
   private pendingEditOnLoad: boolean = false;
   // ---- P2.1 import surface: the launcher shows when the sandbox holds no pack, and the import runs here ----
@@ -259,6 +275,10 @@ struct Index {
       this.exitEditMode(true);
       return true;
     }
+    if (this.reportSheetOpen) {
+      this.reportSheetOpen = false;
+      return true;
+    }
     if (this.quickMenuOpen) {
       this.quickMenuOpen = false;
       return true;
@@ -300,25 +320,30 @@ struct Index {
    * flushed, audio is suspended, and the graphics pipeline is drained and its archive written, all before _exit(0).
    * terminateSelf() below is the fallback for the case where that drain is stuck past its own deadline.
    */
-  private exitToLibrary(): void {
+  /** Graceful off-UI-thread teardown + restartApp directly back to LibraryPage (via ExitFlow). */
+  private async exitToLibrary(): Promise<void> {
+    if (this.exiting) return;
+    this.exiting = true;
     this.confirmExit = false;
-    dmhost.log('library: leaving the game; graceful exit then terminate');
-    try {
-      dmhost.stopGame();   // does not return when the graceful exit succeeds
-    } catch (e) {
-      const why: string = e instanceof Error ? e.message : JSON.stringify(e);
-      dmhost.log(`library: stopGame threw: ${why}`);
-    }
-    try {
-      const ctx = this.getUIContext().getHostContext();
-      const abilityCtx = ctx as common.UIAbilityContext;
-      abilityCtx.terminateSelf().catch((e: Error) => {
-        dmhost.log(`library: terminateSelf failed: ${e.message}`);
-      });
-    } catch (e) {
-      const why: string = e instanceof Error ? e.message : JSON.stringify(e);
-      dmhost.log(`library: terminateSelf threw: ${why}`);
-    }
+    this.quickMenuOpen = false;
+    this.reportSheetOpen = false;
+    if (this.fpsTimer >= 0) { clearInterval(this.fpsTimer); this.fpsTimer = -1; }
+    if (this.dumpTimer >= 0) { clearInterval(this.dumpTimer); this.dumpTimer = -1; }
+    if (this.idleTimer >= 0) { clearTimeout(this.idleTimer); this.idleTimer = -1; }
+    this.padButtons = 0;
+    this.keyBits = 0;
+    this.lx = 0;
+    this.ly = 0;
+    this.rx = 0;
+    this.ry = 0;
+    dmhost.setPad(0, 0, 0, 0, 0);
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    await runExitToLibrary(ctx, this.selectedTitle);
+  }
+
+  private activeGameName(): string {
+    const hit: GameEntry | undefined = this.games.find((g: GameEntry): boolean => g.titleId === this.selectedTitle);
+    return hit !== undefined ? displayName(hit) : this.selectedTitle;
   }
 
   /** Launch one library entry. */
@@ -348,6 +373,9 @@ struct Index {
   private static readonly PREF_ZONES = 'zones';
   private static readonly PREF_OPACITY = 'opacity';
   private static readonly PREF_SCALE = 'scale';
+  private static readonly PREF_DEADZONE = 'deadzone';
+  private static readonly PREF_HAPTICS = 'haptics';
+  private static readonly PREF_FLOATING_STICK = 'floatingStick';
 
   // The default zones as packed (the literal above); restoring the default layout in edit mode starts from here.
   // ArkTS strict mode has no object spread: copy the fields explicitly into a new PadZone each.
@@ -396,8 +424,14 @@ struct Index {
         }
         const op: preferences.ValueType = this.prefs.getSync(Index.PREF_OPACITY, 1.0);
         const sc: preferences.ValueType = this.prefs.getSync(Index.PREF_SCALE, 1.0);
+        const dz: preferences.ValueType = this.prefs.getSync(Index.PREF_DEADZONE, 0.06);
+        const hp: preferences.ValueType = this.prefs.getSync(Index.PREF_HAPTICS, true);
+        const fsStick: preferences.ValueType = this.prefs.getSync(Index.PREF_FLOATING_STICK, false);
         if (typeof op === 'number' && op > 0) this.padOpacity = op;
         if (typeof sc === 'number' && sc > 0) this.padScale = sc;
+        if (typeof dz === 'number' && dz >= 0.02 && dz <= 0.25) this.stickDeadzone = dz;
+        if (typeof hp === 'boolean') this.hapticsEnabled = hp;
+        if (typeof fsStick === 'boolean') this.floatingStick = fsStick;
       }
     } catch (e) {
       // preferences unavailable: the compiled defaults stand, edits just do not survive
@@ -414,6 +448,9 @@ struct Index {
       this.prefs.putSync(Index.PREF_ZONES, JSON.stringify(saved));
       this.prefs.putSync(Index.PREF_OPACITY, this.padOpacity);
       this.prefs.putSync(Index.PREF_SCALE, this.padScale);
+      this.prefs.putSync(Index.PREF_DEADZONE, this.stickDeadzone);
+      this.prefs.putSync(Index.PREF_HAPTICS, this.hapticsEnabled);
+      this.prefs.putSync(Index.PREF_FLOATING_STICK, this.floatingStick);
       this.prefs.flush();
       dmhost.log(`pad layout saved (${this.zones.length} zones, x${this.padScale.toFixed(2)}, ${(this.padOpacity * 100) | 0}%)`);
     } catch (e) {
@@ -431,77 +468,133 @@ struct Index {
     [1, DM_BTN_PLUS],                                                                     // Esc
   ]);
 
-  // The overlay's normalized hit test: a touch point (x/w, y/h, origin top-left). Buttons and the dpad live in zones[];
-  // the sticks have their own geometry and are tested separately after them, so a finger aimed at a button never grabs a stick.
-  private hitZone(x: number, y: number): PadZone | null {
+  /** Height-bounded pixel radius matching both hitZone() and drawPad() 1:1 on 20:9 displays. */
+  private zoneRadiusPx(r: number, w: number, h: number): number {
+    return Math.min(r * w, r * 2.15 * h) * this.padScale;
+  }
+
+  private stickRadiusPx(r: number, w: number, h: number): number {
+    return Math.min(r * w, r * 2.15 * h);
+  }
+
+  private isPillRole(role: PadRole): boolean {
+    return role === PadRole.ZL || role === PadRole.ZR || role === PadRole.L || role === PadRole.R ||
+      role === PadRole.Plus || role === PadRole.Minus;
+  }
+
+  private isDpadRole(role: PadRole): boolean {
+    return role === PadRole.Up || role === PadRole.Down || role === PadRole.Left || role === PadRole.Right;
+  }
+
+  private isFaceRole(role: PadRole): boolean {
+    return role === PadRole.A || role === PadRole.B || role === PadRole.X || role === PadRole.Y;
+  }
+
+  private effectiveOpacity(): number {
+    if (this.editMode) return Math.max(0.85, this.padOpacity);
+    let op: number = this.padOpacity;
+    if (this.physicalPadDim) op *= 0.16;
+    else if (this.idleDim) op *= 0.62;
+    return Math.max(0.08, Math.min(1.0, op));
+  }
+
+  private bumpTouchActivity(): void {
+    let redraw: boolean = false;
+    if (this.physicalPadDim) { this.physicalPadDim = false; redraw = true; }
+    if (this.idleDim) { this.idleDim = false; redraw = true; }
+    if (this.idleTimer >= 0) { clearTimeout(this.idleTimer); this.idleTimer = -1; }
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = -1;
+      if (this.fingerZones.size === 0 && !this.editMode && this.isGame) {
+        this.idleDim = true;
+        this.drawPad();
+      }
+    }, 4000);
+    if (redraw) this.drawPad();
+  }
+
+  private triggerHaptic(): void {
+    if (!this.hapticsEnabled) return;
+    try {
+      vibrator.startVibration({ type: 'preset', effectId: 'haptic.effect.soft', count: 1 }, { usage: 'touch' })
+        .catch(() => {});
+    } catch (e) {
+      // device or permission unavailable: silent no-op
+    }
+  }
+
+  // Height-bounded pixel hit test matching drawPad() 1:1 (including contoured pill shoulders).
+  private hitZone(x: number, y: number, w: number, h: number): PadZone | null {
+    const px: number = x * w;
+    const py: number = y * h;
     for (const z of this.zones) {
-      const dx = (x - z.cx) / z.r;
-      const dy = (y - z.cy) / (z.r * this.aspect);
-      if (dx * dx + dy * dy <= 1.0) return z;
+      const zcx: number = z.cx * w;
+      const zcy: number = z.cy * h;
+      const pr: number = this.zoneRadiusPx(z.r, w, h);
+      if (this.isPillRole(z.role)) {
+        const hw: number = pr * 1.25;
+        const hh: number = pr * 0.72;
+        if (Math.abs(px - zcx) <= hw && Math.abs(py - zcy) <= hh) return z;
+      } else {
+        const dx: number = px - zcx;
+        const dy: number = py - zcy;
+        if (dx * dx + dy * dy <= pr * pr * 1.12) return z;
+      }
     }
     return null;
   }
 
-  private inStick(x: number, y: number, cx: number, cy: number, r: number): boolean {
-    const dx = (x - cx) / r;
-    const dy = (y - cy) / (r * this.aspect);
-    return dx * dx + dy * dy <= 1.0;
+  private inStick(x: number, y: number, cx: number, cy: number, r: number, w: number, h: number): boolean {
+    const dx: number = x * w - cx * w;
+    const dy: number = y * h - cy * h;
+    const pr: number = this.stickRadiusPx(r, w, h);
+    return dx * dx + dy * dy <= pr * pr;
   }
 
   private handleTouch(event: TouchEvent): void {
-    if (this.quickMenuOpen || this.confirmExit) return;
+    if (this.quickMenuOpen || this.confirmExit || this.reportSheetOpen || this.exiting) return;
+    this.bumpTouchActivity();
     const ty: number = event.type;
-    // Normalize by the component's own vp size (touches are reported in vp). onAreaChange keeps overlayW/H in sync for drawing,
-    // but the live value here is authoritative. area.width is a Length (string | number): a percentage string turns into NaN here,
-    // and NaN > 0 is false, so the fallback below also catches that.
     const aw: number = event.target.area.width as number;
     const ah: number = event.target.area.height as number;
     const w: number = aw > 0 ? aw : this.overlayW;
     const h: number = ah > 0 ? ah : this.overlayH;
-    // changedTouches carries only the fingers that moved in this event, and carries their current position; touches is the whole set.
     const changed: TouchObject[] = event.changedTouches ?? [];
     const all: TouchObject[] = event.touches ?? [];
 
-    // ---- edit mode: touches move zones instead of pressing them (P1.4) ----
+    // ---- edit mode: Canvas is beneath PadEditBar so ArkUI naturally routes toolbar taps ----
     if (this.editMode) {
-      // The editor panel floats over the top of the screen. A touch inside it belongs to the panel's own
-      // controls (the steppers, 完成, 恢复默认): swallowing it here is why the steppers looked dead.
-      const panelH: number = 300;   // the panel's own height in vp, from its content
-      if (ty === TouchType.Down && changed.length > 0) {
-        const t0: TouchObject = changed[0];
-        if (t0.y < panelH && t0.x < 420 + Space.s4) {
-          return;
-        }
-      }
       if (ty === TouchType.Down) {
         for (const t of changed) {
           const x: number = t.x / w;
           const y: number = t.y / h;
-          const zone = this.hitZone(x, y);
+          const zone = this.hitZone(x, y, w, h);
           if (zone) {
-            // A second finger on the dragged zone resizes it: track both, the pinch distance changes r.
             if (this.editZone === zone && this.editPinch === -1 && t.id !== this.editDragFinger) {
               this.editPinch = t.id;
               this.editPinchStart = this.editDist(t, all, w, h) / Math.max(zone.r, 0.001);
             } else if (!this.editZone) {
               this.editZone = zone;
+              this.activeEditLabel = zone.label;
               this.editDragFinger = t.id;
+              this.drawPad();
             }
-          } else {
-            // empty space: nothing to edit, but the touch must not reach the game either
           }
         }
       } else if (ty === TouchType.Move) {
         if (this.editZone) {
           for (const t of all) {
             if (t.id === this.editDragFinger) {
-              // the zone's center follows the finger (clamped into the overlay)
-              this.editZone.cx = Math.min(0.99, Math.max(0.01, t.x / w));
-              this.editZone.cy = Math.min(0.99, Math.max(0.01, t.y / h));
+              let nx: number = Math.min(0.98, Math.max(0.02, t.x / w));
+              let ny: number = Math.min(0.96, Math.max(0.06, t.y / h));
+              // Gentle snap to horizontal/vertical centerlines
+              if (Math.abs(nx - 0.5) < 0.012) nx = 0.5;
+              if (Math.abs(ny - 0.5) < 0.016) ny = 0.5;
+              this.editZone.cx = nx;
+              this.editZone.cy = ny;
             } else if (t.id === this.editPinch) {
-              // the pinch finger's distance to the drag finger scales the radius
               const d: number = this.editDist(t, all, w, h);
-              const nr: number = Math.min(0.15, Math.max(0.02, d / Math.max(this.editPinchStart, 0.001)));
+              const nr: number = Math.min(0.12, Math.max(0.018, d / Math.max(this.editPinchStart, 0.001)));
               this.editZone.r = nr;
             }
           }
@@ -509,11 +602,16 @@ struct Index {
         }
       } else if (ty === TouchType.Up || ty === TouchType.Cancel) {
         for (const t of changed) {
-          if (t.id === this.editDragFinger) { this.editZone = null; this.editDragFinger = -1; }
+          if (t.id === this.editDragFinger) {
+            this.editZone = null;
+            this.activeEditLabel = '';
+            this.editDragFinger = -1;
+            this.drawPad();
+          }
           if (t.id === this.editPinch) this.editPinch = -1;
         }
       }
-      return;   // edit mode never reaches the game
+      return;
     }
 
     // ---- play mode ----
@@ -521,9 +619,6 @@ struct Index {
       for (const t of changed) {
         const x: number = t.x / w;
         const y: number = t.y / h;
-        // The library's door while a game runs: hold the top-left corner (a 70x70 vp square, clear of every pad
-        // zone) for 1.2 s. The guest owns the native thread, so this only draws the panel over it; Play on an
-        // entry then takes effect on the next app start.
         if (this.isGame && this.longPressTimer === -1 && t.x < 70 && t.y < 70) {
           this.longPressTimer = setTimeout(() => {
             this.longPressTimer = -1;
@@ -532,43 +627,48 @@ struct Index {
             this.openLibrary();
           }, 1200);
         }
-        const zone = this.hitZone(x, y);
+        const zone = this.hitZone(x, y, w, h);
         if (zone) {
+          const wasDown: boolean = (this.padButtons & zone.bit) !== 0;
           this.fingerZones.set(t.id, zone.role);
           this.fingerButtons.set(t.id, zone.bit);
           this.padButtons |= zone.bit;
-          // A press-and-hold on a zone enters edit mode (P1.4): hold past LONG_PRESS_MS with no move, and the layout editor opens
+          if (!wasDown) this.triggerHaptic();
           if (this.longPressTimer === -1 && this.isGame) {
             const zRole: PadRole = zone.role;
             this.longPressTimer = setTimeout(() => {
               this.longPressTimer = -1;
-              // the hold must still own this finger and nothing else may have joined
               if (this.fingerZones.size === 1 && this.fingerZones.get(t.id) === zRole) {
                 for (const r of this.fingerZones.keys()) { this.fingerZones.delete(r); this.fingerButtons.delete(r); }
                 this.padButtons = 0;
                 this.pushPad();
                 this.editMode = true;
                 this.editZone = null;
+                this.activeEditLabel = '';
                 this.editDragFinger = -1;
                 this.editPinch = -1;
-                dmhost.log('pad layout editor on (drag to move, second finger to resize, +/End to save)');
+                dmhost.log('pad layout editor on');
               }
             }, Index.LONG_PRESS_MS);
           }
-        } else if (this.inStick(x, y, LS_CX, LS_CY, LS_R)) {
+        } else if (this.inStick(x, y, LS_CX, LS_CY, LS_R, w, h) ||
+          (this.floatingStick && x < 0.42 && y > 0.30 && this.lsOwner === -1)) {
           this.lsOwner = t.id;
+          this.lsOriginX = this.floatingStick ? x : LS_CX;
+          this.lsOriginY = this.floatingStick ? y : LS_CY;
           this.fingerZones.set(t.id, PadRole.LS);
           this.updateStickFromFinger(t);
-        } else if (this.inStick(x, y, RS_CX, RS_CY, RS_R)) {
+        } else if (this.inStick(x, y, RS_CX, RS_CY, RS_R, w, h) ||
+          (this.floatingStick && x > 0.58 && y > 0.38 && this.rsOwner === -1)) {
           this.rsOwner = t.id;
+          this.rsOriginX = this.floatingStick ? x : RS_CX;
+          this.rsOriginY = this.floatingStick ? y : RS_CY;
           this.fingerZones.set(t.id, PadRole.RS);
           this.updateStickFromFinger(t);
         }
       }
     } else if (ty === TouchType.Move) {
-      // A move cancels the pending long-press (the finger went somewhere else)
       if (this.longPressTimer !== -1) { clearTimeout(this.longPressTimer); this.longPressTimer = -1; }
-      // Move events list the whole touch set; update each stick from its owning finger.
       for (const t of all) {
         if (t.id === this.lsOwner) this.updateStickFromFinger(t);
         if (t.id === this.rsOwner) this.updateStickFromFinger(t);
@@ -582,16 +682,19 @@ struct Index {
         if (role === PadRole.LS || role === PadRole.RS) {
           if (t.id === this.lsOwner) {
             this.lsOwner = -1;
+            this.lsOriginX = LS_CX;
+            this.lsOriginY = LS_CY;
             this.lx = 0;
             this.ly = 0;
           }
           if (t.id === this.rsOwner) {
             this.rsOwner = -1;
+            this.rsOriginX = RS_CX;
+            this.rsOriginY = RS_CY;
             this.rx = 0;
             this.ry = 0;
           }
         } else {
-          // Rebuild padButtons from every remaining finger so a shared button clears only when all of its fingers lift.
           this.padButtons = 0;
           for (const bit of this.fingerButtons.values()) this.padButtons |= bit;
         }
@@ -628,23 +731,23 @@ struct Index {
   private stickAxes(x: number, y: number, cx: number, cy: number, r: number, w: number, h: number): number[] {
     const px: number = cx * w;
     const py: number = cy * h;
-    const pr: number = r * w;      // the radius is normalized to the width, so both arms use the same pixel radius
+    const pr: number = this.stickRadiusPx(r, w, h);
     const nx: number = (x - px) / pr;
     const ny: number = (y - py) / pr;
     const n: number = Math.sqrt(nx * nx + ny * ny);
-    if (n < 0.05) return [0, 0];   // dead zone: a resting thumb must not drift
-    // Clamp to the unit circle: direction is kept, magnitude saturates at full deflection.
-    const k: number = (n > 1.0 ? 1.0 / n : 1.0) * DM_STICK_MAX;
+    if (n < this.stickDeadzone) return [0, 0];
+    const scaled: number = Math.min(1.0, (n - this.stickDeadzone) / Math.max(0.1, 1.0 - this.stickDeadzone));
+    const k: number = (scaled / n) * DM_STICK_MAX;
     return [Math.round(nx * k), Math.round(ny * k)];
   }
 
   private updateStickFromFinger(t: TouchObject): void {
     if (t.id === this.lsOwner) {
-      const a: number[] = this.stickAxes(t.x, t.y, LS_CX, LS_CY, LS_R, this.overlayW, this.overlayH);
+      const a: number[] = this.stickAxes(t.x, t.y, this.lsOriginX, this.lsOriginY, LS_R, this.overlayW, this.overlayH);
       this.lx = a[0];
-      this.ly = -a[1];   // the pad's y is up-positive; the screen's is down-positive
+      this.ly = -a[1];
     } else if (t.id === this.rsOwner) {
-      const a: number[] = this.stickAxes(t.x, t.y, RS_CX, RS_CY, RS_R, this.overlayW, this.overlayH);
+      const a: number[] = this.stickAxes(t.x, t.y, this.rsOriginX, this.rsOriginY, RS_R, this.overlayW, this.overlayH);
       this.rx = a[0];
       this.ry = -a[1];
     }
@@ -706,7 +809,10 @@ struct Index {
       const fv = lib.getSync('fpsVisible', true) as boolean;
       if (typeof av === 'number') this.audioVolume = Math.max(0, Math.min(100, av));
       if (typeof am === 'boolean') this.audioMuted = am;
-      if (typeof fv === 'boolean') this.fpsVisible = fv;
+      if (typeof fv === 'boolean') {
+        this.fpsVisible = fv;
+        this.hudMode = fv ? 1 : 0;
+      }
       dmhost.setAudioVolume(this.audioVolume);
       dmhost.setAudioMuted(this.audioMuted);
     }).catch(() => {});
@@ -720,6 +826,7 @@ struct Index {
   aboutToDisappear(): void {
     if (this.fpsTimer >= 0) { clearInterval(this.fpsTimer); this.fpsTimer = -1; }
     if (this.dumpTimer >= 0) { clearInterval(this.dumpTimer); this.dumpTimer = -1; }
+    if (this.idleTimer >= 0) { clearTimeout(this.idleTimer); this.idleTimer = -1; }
   }
 
   /**
@@ -825,8 +932,45 @@ struct Index {
     }
   }
 
-  // The pad is drawn only to show where the zones are: the game reads no touch, so the overlay is a capture-safe translucent guide.
-  // The user's opacity multiplies every alpha (P1.4); the size multiplier pads every radius at draw time (zones stay normalized).
+  /** Rounded capsule path for contoured shoulder bumpers & system pills (API 12-safe). */
+  private pathPill(c: CanvasRenderingContext2D, cx: number, cy: number, hw: number, hh: number): void {
+    const r: number = Math.min(hh, hw);
+    const x0: number = cx - hw;
+    const y0: number = cy - hh;
+    const x1: number = cx + hw;
+    const y1: number = cy + hh;
+    c.beginPath();
+    c.moveTo(x0 + r, y0);
+    c.lineTo(x1 - r, y0);
+    c.arcTo(x1, y0, x1, y0 + r, r);
+    c.lineTo(x1, y1 - r);
+    c.arcTo(x1, y1, x1 - r, y1, r);
+    c.lineTo(x0 + r, y1);
+    c.arcTo(x0, y1, x0, y1 - r, r);
+    c.lineTo(x0, y0 + r);
+    c.arcTo(x0, y0, x0 + r, y0, r);
+    c.closePath();
+  }
+
+  /** Crisp vector chevron for D-pad directions (never triggers system color emoji substitution). */
+  private drawChevron(c: CanvasRenderingContext2D, role: PadRole, cx: number, cy: number, sz: number, fill: string): void {
+    c.save();
+    c.translate(cx, cy);
+    if (role === PadRole.Right) c.rotate(Math.PI / 2);
+    else if (role === PadRole.Down) c.rotate(Math.PI);
+    else if (role === PadRole.Left) c.rotate(-Math.PI / 2);
+    c.beginPath();
+    c.moveTo(0, -sz * 0.62);
+    c.lineTo(sz * 0.58, sz * 0.44);
+    c.lineTo(0, sz * 0.20);
+    c.lineTo(-sz * 0.58, sz * 0.44);
+    c.closePath();
+    c.fillStyle = fill;
+    c.fill();
+    c.restore();
+  }
+
+  /** Universal-contrast Dual-Rim Frosted Glass gamepad renderer (legible on white AND black frames). */
   private drawPad(): void {
     const w: number = this.overlayW;
     const h: number = this.overlayH;
@@ -834,96 +978,179 @@ struct Index {
     const c: CanvasRenderingContext2D = this.ctx;
     c.clearRect(0, 0, w, h);
     if (!this.padVisible && !this.editMode) return;
-    const op: number = this.padOpacity;
+    const op: number = this.effectiveOpacity();
+
+    // Edit-mode symmetry guides
+    if (this.editMode) {
+      c.save();
+      c.strokeStyle = 'rgba(56,189,248,0.28)';
+      c.lineWidth = 1;
+      c.setLineDash([4, 4]);
+      c.beginPath();
+      c.moveTo(w * 0.5, 0); c.lineTo(w * 0.5, h);
+      c.moveTo(0, h * 0.5); c.lineTo(w, h * 0.5);
+      c.stroke();
+      c.restore();
+    }
+
     const drawSticks: boolean = this.padLayout !== 'touch';
     if (drawSticks) {
-      this.drawStick(c, w, h, LS_CX, LS_CY, LS_R, this.lx, this.ly, this.lsOwner !== -1);
-      this.drawStick(c, w, h, RS_CX, RS_CY, RS_R, this.rx, this.ry, this.rsOwner !== -1);
+      this.drawStick(c, w, h, this.lsOriginX, this.lsOriginY, LS_R, this.lx, this.ly, this.lsOwner !== -1, op);
+      this.drawStick(c, w, h, this.rsOriginX, this.rsOriginY, RS_R, this.rx, this.ry, this.rsOwner !== -1, op);
     }
+
     for (const z of this.zones) {
       const px: number = z.cx * w;
       const py: number = z.cy * h;
-      // A pressed zone shrinks a little and fills with the product's accent: on a bright game frame a white
-      // highlight washes out, and a pink one reads as "this is the control I am touching" on any backdrop.
       const down: boolean = (this.padButtons & z.bit) !== 0;
-      const pr: number = z.r * this.padScale * w * (down ? 0.92 : 1);
-      c.beginPath();
-      c.arc(px, py, pr, 0, Math.PI * 2);
-      if (down) {
-        c.fillStyle = `rgba(244,63,94,${0.46 * op})`;
+      const isEditingThis: boolean = this.editMode && this.editZone === z;
+      const pr: number = this.zoneRadiusPx(z.r, w, h) * (down ? 0.91 : 1.0);
+      const isFace: boolean = this.isFaceRole(z.role);
+
+      // Build button shape (contoured pill for shoulders/system, circle for face/dpad/L3/R3)
+      if (this.isPillRole(z.role)) {
+        this.pathPill(c, px, py, pr * 1.24, pr * 0.70);
       } else {
-        c.fillStyle = `rgba(255,255,255,${(this.editMode ? 0.18 : 0.10) * op})`;
+        c.beginPath();
+        c.arc(px, py, pr, 0, Math.PI * 2);
+      }
+
+      // Layer 1: Dark frosted glass backing (ensures visibility on bright white scenes)
+      if (down) {
+        c.fillStyle = isFace ? `rgba(244,63,94,${0.56 * op})` : `rgba(56,189,248,${0.52 * op})`;
+      } else if (isEditingThis) {
+        c.fillStyle = `rgba(56,189,248,${0.30 * op})`;
+      } else {
+        c.fillStyle = `rgba(8,12,20,${(this.editMode ? 0.56 : 0.44) * op})`;
       }
       c.fill();
-      c.strokeStyle = down
-        ? `rgba(244,63,94,${0.95 * op})`
-        : `rgba(255,255,255,${(this.editMode ? 0.80 : 0.35) * op})`;
-      c.lineWidth = down ? 2 : 1;
+
+      // Layer 2a: Outer dark contrast rim
+      c.strokeStyle = `rgba(0,0,0,${0.54 * op})`;
+      c.lineWidth = down ? 3.5 : 2.5;
       c.stroke();
-      c.fillStyle = down ? `rgba(255,255,255,${op})` : `rgba(255,255,255,${0.60 * op})`;
-      c.font = `${Math.round(pr * 1.0)}px sans-serif`;
-      c.textAlign = 'center';
-      c.textBaseline = 'middle';
-      c.fillText(z.label, px, py);
+
+      // Layer 2b: Inner specular highlight rim (or accent glow on press)
+      if (this.isPillRole(z.role)) {
+        this.pathPill(c, px, py, pr * 1.24 - 1, pr * 0.70 - 1);
+      } else {
+        c.beginPath();
+        c.arc(px, py, Math.max(2, pr - 1), 0, Math.PI * 2);
+      }
+      c.strokeStyle = down
+        ? (isFace ? `rgba(251,113,133,${0.98 * op})` : `rgba(125,211,252,${0.98 * op})`)
+        : (isEditingThis ? `rgba(56,189,248,${0.95 * op})` : `rgba(255,255,255,${(this.editMode ? 0.78 : 0.46) * op})`);
+      c.lineWidth = down || isEditingThis ? 2 : 1.2;
+      c.stroke();
+
+      // Layer 3: Crisp vector glyph (D-pad) or high-contrast label with dark drop shadow
+      const glyphColor: string = down ? `rgba(255,255,255,${op})` : `rgba(241,245,249,${0.90 * op})`;
+      if (this.isDpadRole(z.role)) {
+        this.drawChevron(c, z.role, px, py, pr * 0.72, glyphColor);
+      } else {
+        c.save();
+        c.shadowColor = `rgba(0,0,0,${0.72 * op})`;
+        c.shadowBlur = 3;
+        c.fillStyle = glyphColor;
+        const fontPx: number = Math.round(pr * (this.isPillRole(z.role) ? 0.78 : 0.88));
+        c.font = `bold ${fontPx}px sans-serif`;
+        c.textAlign = 'center';
+        c.textBaseline = 'middle';
+        c.fillText(z.label, px, py);
+        c.restore();
+      }
     }
   }
 
-  // Leave edit mode: save by default (the drag ends are the layout the user wanted); Del+End discards.
   private exitEditMode(save: boolean): void {
     this.editMode = false;
     this.editZone = null;
+    this.activeEditLabel = '';
     this.editDragFinger = -1;
     this.editPinch = -1;
     if (save) {
       this.savePadConfig();
     } else {
-      // restore the pack default for every role
       for (const z of this.zones) {
         const d = this.defaultZones.find(q => q.role === z.role);
         if (d) { z.cx = d.cx; z.cy = d.cy; z.r = d.r; }
       }
       this.padOpacity = 1.0;
       this.padScale = 1.0;
+      this.stickDeadzone = 0.06;
       if (this.prefs) {
         try {
           this.prefs.deleteSync(Index.PREF_ZONES);
           this.prefs.deleteSync(Index.PREF_OPACITY);
           this.prefs.deleteSync(Index.PREF_SCALE);
+          this.prefs.deleteSync(Index.PREF_DEADZONE);
           this.prefs.flush();
           dmhost.log('pad layout restored to the pack default');
-        } catch (e) { /* preferences read-only here: the in-memory restore stands */ }
+        } catch (e) { /* ignore */ }
       }
     }
     this.drawPad();
   }
 
+  /** Dual-rim analog stick respecting padOpacity + cardinal gate ticks + tactile thumbcap. */
   private drawStick(c: CanvasRenderingContext2D, w: number, h: number, cx: number, cy: number, r: number,
-                    vx: number, vy: number, active: boolean): void {
+                    vx: number, vy: number, active: boolean, op: number): void {
     const px: number = cx * w;
     const py: number = cy * h;
-    const pr: number = r * w;
+    const pr: number = this.stickRadiusPx(r, w, h);
+
+    // Outer dark frosted well
     c.beginPath();
     c.arc(px, py, pr, 0, Math.PI * 2);
-    c.fillStyle = active ? 'rgba(56,189,248,0.14)' : 'rgba(255,255,255,0.08)';
+    c.fillStyle = active ? `rgba(8,12,20,${0.48 * op})` : `rgba(8,12,20,${0.34 * op})`;
     c.fill();
-    c.strokeStyle = active ? 'rgba(56,189,248,0.82)' : 'rgba(255,255,255,0.35)';
-    c.lineWidth = active ? 2 : 1;
+    c.strokeStyle = `rgba(0,0,0,${0.50 * op})`;
+    c.lineWidth = 2.5;
     c.stroke();
-    // The knob follows the stick value; ly is up-positive, the screen y is down-positive, so the knob's y is inverted.
-    const kx: number = px + (vx / DM_STICK_MAX) * pr * 0.6;
-    const ky: number = py - (vy / DM_STICK_MAX) * pr * 0.6;
-    // A thumb on the stick grows the knob and gives it a halo: the ring alone is too quiet to feel like input.
-    const knob: number = pr * (active ? 0.40 : 0.35);
+
+    // Inner specular gate ring
+    c.beginPath();
+    c.arc(px, py, Math.max(4, pr - 1), 0, Math.PI * 2);
+    c.strokeStyle = active ? `rgba(56,189,248,${0.88 * op})` : `rgba(255,255,255,${0.38 * op})`;
+    c.lineWidth = active ? 2 : 1.2;
+    c.stroke();
+
+    // Subtle cardinal ticks (N/S/E/W)
+    c.strokeStyle = `rgba(255,255,255,${0.26 * op})`;
+    c.lineWidth = 1.2;
+    const tickIn: number = pr * 0.84;
+    const tickOut: number = pr * 0.96;
+    c.beginPath();
+    c.moveTo(px, py - tickIn); c.lineTo(px, py - tickOut);
+    c.moveTo(px, py + tickIn); c.lineTo(px, py + tickOut);
+    c.moveTo(px - tickIn, py); c.lineTo(px - tickOut, py);
+    c.moveTo(px + tickIn, py); c.lineTo(px + tickOut, py);
+    c.stroke();
+
+    // Thumbcap
+    const kx: number = px + (vx / DM_STICK_MAX) * pr * 0.58;
+    const ky: number = py - (vy / DM_STICK_MAX) * pr * 0.58;
+    const knob: number = pr * (active ? 0.39 : 0.34);
     if (active) {
       c.beginPath();
-      c.arc(kx, ky, knob + 4, 0, Math.PI * 2);
-      c.fillStyle = 'rgba(56,189,248,0.26)';
+      c.arc(kx, ky, knob + 5, 0, Math.PI * 2);
+      c.fillStyle = `rgba(56,189,248,${0.28 * op})`;
       c.fill();
     }
     c.beginPath();
     c.arc(kx, ky, knob, 0, Math.PI * 2);
-    c.fillStyle = active ? 'rgba(255,255,255,0.85)' : 'rgba(255,255,255,0.30)';
+    c.fillStyle = active ? `rgba(241,245,249,${0.90 * op})` : `rgba(226,232,240,${0.48 * op})`;
     c.fill();
+    c.strokeStyle = `rgba(0,0,0,${0.48 * op})`;
+    c.lineWidth = 1.5;
+    c.stroke();
+
+    // Inner concave cap ring
+    c.beginPath();
+    c.arc(kx, ky, knob * 0.62, 0, Math.PI * 2);
+    c.strokeStyle = active ? `rgba(56,189,248,${0.55 * op})` : `rgba(255,255,255,${0.32 * op})`;
+    c.lineWidth = 1;
+    c.stroke();
   }
 
   private onKey(event: KeyEvent): void {
@@ -955,6 +1182,9 @@ struct Index {
     // Start logged 2311 and 2312); padBitFor maps them to the Switch bits dm_input.h expects.
     const padBit: number = padBitFor(key);
     if (padBit !== 0) {
+      if (!this.physicalPadDim && down) {
+        this.physicalPadDim = true;
+      }
       this.keyBits = down ? (this.keyBits | padBit) : (this.keyBits & ~padBit);
       this.pushPad();
       if (down) dmhost.log(`pad key: code=${key} bit=${padBit}`);
@@ -1642,410 +1872,205 @@ struct Index {
           dmhost.stopDemo();
           dmhost.surfaceLost();
         })
-      // The translucent pad guide over the surface. It is drawn once the Canvas is sized (onReady) and again whenever the
-      // layout size changes (onAreaChange); touches and keys are handled on the Stack, so the guide never needs to know them.
+      // Touch capture lives on Canvas (beneath PadEditBar / HUD / Drawer / Dialogs) so ArkUI routes toolbar taps cleanly.
       Canvas(this.ctx)
         .width('100%')
         .height('100%')
         .onReady(() => this.drawPad())
-      // ---- P3.1 the frame-rate badge: a corner pill over the game. Tapping it toggles the display; while the game
-      // runs it shows two numbers: the last second's rate (live) and the 10-second mean (stable). The pill is a hit
-      // target in its own right, so it works whether the pad guide is on or off.
-      // The badge belongs to a running game: it used to draw over the library and the self-test scene as well, where
-      // the numbers mean nothing (0 fps on a static page) and the pill covered the library header.
-      // Top-center subtle Quick Menu pill during gameplay
-      if (this.isGame && !this.editMode && !this.quickMenuOpen) {
-        Button('菜单')
-          .fontSize(Font.caption)
-          .fontColor(TextToken.primary)
-          .backgroundColor('rgba(13,19,31,0.72)')
-          .border({ width: 1, color: 'rgba(56,189,248,0.55)', radius: Radius.full })
-          .borderRadius(Radius.full)
-          .height(28)
-          .padding({ left: 16, right: 16 })
-          .align(Alignment.Top)
-          .position({ x: '50%', y: 10 })
-          .translate({ x: '-50%' })
-          .onClick(() => { this.recording = this.recState(); this.quickMenuOpen = true; })
-      }
+        .onTouch((event: TouchEvent) => this.handleTouch(event))
 
-      if (this.fpsVisible && this.isGame && !this.editMode) {
-        Text(`${this.fpsNow} fps · ${this.fpsAvgMs} ms`)
-          .fontSize(12)
-          .fontColor(this.fpsNow >= 25 ? Semantic.success : Semantic.warning)
-          .padding({ left: 10, right: 10, top: 4, bottom: 4 })
-          .backgroundColor('rgba(11,15,23,0.72)')
-          .border({ width: 1, color: Semantic.borderSubtle, radius: Radius.full })
-          .borderRadius(Radius.full)
-          .position(this.hudRightCorner ? { x: '84%', y: 10 } : { x: 14, y: 10 })
-          .onClick(() => this.fpsToggle())
-      }
-      // The in-page game library that used to live here is gone: pages/LibraryPage owns the library now, and this
-      // page only owns the game surface. When there is no game to start, startOnce hands control back to it.
-      // one line at the bottom, over the surface: what this build is doing, and proof for a screenshot that the window itself is on screen
+      // Top-center low-profile dynamic menu capsule (DiagHud owns the corner telemetry pill)
+      InGameHud({
+        visible: this.isGame && !this.editMode && !this.quickMenuOpen && !this.reportSheetOpen && !this.exiting,
+        recording: this.recording,
+        fpsVisible: false,
+        hudRightCorner: this.hudRightCorner,
+        hudMode: 0,
+        fpsNow: this.fpsNow,
+        fpsAvgMs: this.fpsAvgMs,
+        fpsAvg10: this.fpsAvg10,
+        frameNumber: 0,
+        onOpenMenu: () => {
+          this.recording = this.recState();
+          this.quickMenuOpen = true;
+        },
+        onCycleHud: () => {
+          this.hudMode = (this.hudMode + 1) % 3;
+          this.fpsVisible = this.hudMode > 0;
+        }
+      })
+
+      // Live Diagnostic / FPS Telemetry HUD (Off / Compact / Pro)
+      DiagHud({
+        visible: this.isGame && !this.editMode && !this.exiting && this.hudMode > 0,
+        mode: this.hudMode,
+        rightCorner: this.hudRightCorner,
+        onCycleMode: () => {
+          this.hudMode = (this.hudMode + 1) % 3;
+          this.fpsVisible = this.hudMode > 0;
+        },
+        onOpenLogs: () => {
+          this.quickMenuOpen = false;
+          this.reportSheetOpen = true;
+        }
+      })
+
       if (!this.isGame) {
         Text(this.status)
           .fontSize(12)
           .fontColor('#808080')
           .align(Alignment.BottomStart)
           .margin({ left: 12, bottom: 8 })
-        // A development door to the design-system proof page: tapping the status line opens it. The library
-        // replaces this entry point once S2 lands; until then the gallery has to be reachable on the device.
-        .onClick(() => {
-          router.pushUrl({ url: 'pages/GalleryPage' }).catch((e: Error) => {
-            dmhost.log(`gallery: ${e.message}`);
-          });
-        })
+          .onClick(() => {
+            router.pushUrl({ url: 'pages/GalleryPage' }).catch((e: Error) => {
+              dmhost.log(`gallery: ${e.message}`);
+            });
+          })
       }
-      // ---- P1.4 layout editor. Drag a zone to move it, a second finger to resize; the sliders tune the whole pad
-      // (opacity, scale). "完成" keeps the layout, "恢复默认" restores the pack's own. Esc/Enter also finish, for a
-      // keyboard. The copy is the product's, not a debug panel's: this is a screen a player reaches by accident.
-      if (this.editMode) {
-        Column({ space: Space.s4 }) {
-          Row() {
-            Column({ space: Space.s1 }) {
-              Text('按键布局')
-                .fontSize(Font.title)
-                .fontColor(TextToken.primary)
-                .width('100%')
-                .textAlign(TextAlign.Start)
-              Text('拖动按键移动位置 · 双指捏合调整大小')
-                .fontSize(Font.caption)
-                .fontColor(TextToken.secondary)
-                .width('100%')
-                .textAlign(TextAlign.Start)
-            }
-            .layoutWeight(1)
-            .alignItems(HorizontalAlign.Start)
-            Button('完成')
-              .fontSize(Font.label)
-              .fontColor(TextToken.inverse)
-              .backgroundColor(Semantic.accent)
-              .borderRadius(Radius.md)
-              .height(Size.buttonMd)
-              .padding({ left: Space.s5, right: Space.s5 })
-              .onClick(() => this.exitEditMode(true))
-          }
-          .width('100%')
 
-          Row({ space: Space.s3 }) {
-            Text('不透明度')
-              .fontSize(Font.label)
-              .fontColor(TextToken.secondary)
-              .width(72)
-              .textAlign(TextAlign.Start)
-            // Stepper instead of a Slider: the Slider's floating value bubble renders as a stray "100.000000"
-            // text node over the game, and a stepper is also what a gamepad can drive without a drag gesture.
-            Button('−')
-              .fontSize(Font.body)
-              .fontColor(TextToken.primary)
-              .backgroundColor('rgba(255,255,255,0.10)')
-              .borderRadius(Radius.sm)
-              .width(40)
-              .height(36)
-              .onClick(() => {
-                this.padOpacity = Math.max(0.2, Math.round((this.padOpacity - 0.1) * 10) / 10);
-                this.drawPad();
-              })
-            Text(`${Math.round(this.padOpacity * 100)}%`)
-              .fontSize(Font.label)
-              .fontColor(TextToken.primary)
-              .layoutWeight(1)
-              .textAlign(TextAlign.Center)
-            Button('+')
-              .fontSize(Font.body)
-              .fontColor(TextToken.primary)
-              .backgroundColor('rgba(255,255,255,0.10)')
-              .borderRadius(Radius.sm)
-              .width(40)
-              .height(36)
-              .onClick(() => {
-                this.padOpacity = Math.min(1.0, Math.round((this.padOpacity + 0.1) * 10) / 10);
-                this.drawPad();
-              })
-          }
-          .width('100%')
+      // Slim floating Pad Editor toolbar (above Canvas, zero coordinate hit-test hack)
+      PadEditBar({
+        visible: this.editMode,
+        padOpacity: this.padOpacity,
+        padScale: this.padScale,
+        stickDeadzone: this.stickDeadzone,
+        activeZoneLabel: this.activeEditLabel,
+        onOpacityDelta: (d: number) => {
+          this.padOpacity = Math.min(1.0, Math.max(0.2, Math.round((this.padOpacity + d) * 10) / 10));
+          this.drawPad();
+        },
+        onScaleDelta: (d: number) => {
+          this.padScale = Math.min(1.6, Math.max(0.6, Math.round((this.padScale + d) * 100) / 100));
+          this.drawPad();
+        },
+        onDeadzoneDelta: (d: number) => {
+          this.stickDeadzone = Math.min(0.20, Math.max(0.02, Math.round((this.stickDeadzone + d) * 100) / 100));
+          this.savePadConfig();
+        },
+        onReset: () => this.exitEditMode(false),
+        onDone: () => this.exitEditMode(true)
+      })
 
-          Row({ space: Space.s3 }) {
-            Text('整体大小')
-              .fontSize(Font.label)
-              .fontColor(TextToken.secondary)
-              .width(72)
-              .textAlign(TextAlign.Start)
-            Button('−')
-              .fontSize(Font.body)
-              .fontColor(TextToken.primary)
-              .backgroundColor('rgba(255,255,255,0.10)')
-              .borderRadius(Radius.sm)
-              .width(40)
-              .height(36)
-              .onClick(() => {
-                this.padScale = Math.max(0.6, Math.round((this.padScale - 0.05) * 100) / 100);
-                this.drawPad();
-              })
-            Text(`${this.padScale.toFixed(2)}×`)
-              .fontSize(Font.label)
-              .fontColor(TextToken.primary)
-              .layoutWeight(1)
-              .textAlign(TextAlign.Center)
-            Button('+')
-              .fontSize(Font.body)
-              .fontColor(TextToken.primary)
-              .backgroundColor('rgba(255,255,255,0.10)')
-              .borderRadius(Radius.sm)
-              .width(40)
-              .height(36)
-              .onClick(() => {
-                this.padScale = Math.min(1.6, Math.round((this.padScale + 0.05) * 100) / 100);
-                this.drawPad();
-              })
-          }
-          .width('100%')
-
-          Row() {
-            Button('恢复默认')
-              .fontSize(Font.label)
-              .fontColor(TextToken.secondary)
-              .backgroundColor('rgba(0,0,0,0)')
-              .border({ width: 1, color: Semantic.borderSubtle, radius: Radius.md })
-              .borderRadius(Radius.md)
-              .height(Size.buttonSm + 8)
-              .padding({ left: Space.s4, right: Space.s4 })
-              .onClick(() => this.exitEditMode(false))
-            Blank()
-          }
-          .width('100%')
+      // Frosted slide-over Quick Drawer
+      InGameDrawer({
+        visible: this.quickMenuOpen,
+        gameTitle: this.activeGameName(),
+        audioVolume: this.audioVolume,
+        audioMuted: this.audioMuted,
+        padVisible: this.padVisible,
+        padOpacity: this.padOpacity,
+        padScale: this.padScale,
+        stickDeadzone: this.stickDeadzone,
+        hapticsEnabled: this.hapticsEnabled,
+        floatingStick: this.floatingStick,
+        hudMode: this.hudMode,
+        hudRightCorner: this.hudRightCorner,
+        recording: this.recording,
+        onClose: () => { this.quickMenuOpen = false; },
+        onVolumeDelta: (d: number) => {
+          this.audioVolume = Math.min(100, Math.max(0, this.audioVolume + d));
+          this.audioMuted = this.audioVolume === 0;
+          this.applyGameAudio();
+        },
+        onToggleMute: () => {
+          this.audioMuted = !this.audioMuted;
+          this.applyGameAudio();
+        },
+        onTogglePadVisible: (v: boolean) => {
+          this.padVisible = v;
+          this.drawPad();
+        },
+        onOpacityDelta: (d: number) => {
+          this.padOpacity = Math.min(1.0, Math.max(0.2, Math.round((this.padOpacity + d) * 10) / 10));
+          this.savePadConfig();
+          this.drawPad();
+        },
+        onScaleDelta: (d: number) => {
+          this.padScale = Math.min(1.6, Math.max(0.6, Math.round((this.padScale + d) * 100) / 100));
+          this.savePadConfig();
+          this.drawPad();
+        },
+        onDeadzoneDelta: (d: number) => {
+          this.stickDeadzone = Math.min(0.20, Math.max(0.02, Math.round((this.stickDeadzone + d) * 100) / 100));
+          this.savePadConfig();
+        },
+        onToggleHaptics: (v: boolean) => {
+          this.hapticsEnabled = v;
+          this.savePadConfig();
+        },
+        onToggleFloatingStick: (v: boolean) => {
+          this.floatingStick = v;
+          this.savePadConfig();
+        },
+        onOpenPadEditor: () => {
+          this.quickMenuOpen = false;
+          this.padVisible = true;
+          this.editMode = true;
+          this.drawPad();
+        },
+        onSetHudMode: (m: number) => {
+          this.hudMode = m;
+          this.fpsVisible = m > 0;
+        },
+        onSetHudCorner: (right: boolean) => {
+          this.hudRightCorner = right;
+        },
+        onToggleRecording: () => { this.toggleRecording(); },
+        onOpenReport: () => {
+          this.quickMenuOpen = false;
+          this.reportSheetOpen = true;
+        },
+        onRequestExit: () => {
+          this.quickMenuOpen = false;
+          this.confirmExit = true;
         }
-        .align(Alignment.Top)
-        .width(420)
-        .margin({ top: Space.s4 })
-        .padding(Space.s5)
-        .borderRadius(Radius.lg)
-        .backgroundColor('rgba(19,28,46,0.94)')
-      }
-      // ---- In-Game Right-Side Quick Drawer: Audio, Virtual Pad, HUD, Safe Exit ----
-      if (this.quickMenuOpen) {
-        Stack({ alignContent: Alignment.End }) {
-          Column()
-            .width('100%')
-            .height('100%')
-            .backgroundColor('rgba(0,0,0,0.48)')
-            .onClick(() => { this.quickMenuOpen = false; })
+      })
 
-          Scroll() {
-            Column({ space: Space.s4 }) {
-              Row() {
-                Text('游戏快捷菜单')
-                  .fontSize(Font.title)
-                  .fontWeight(FontWeight.Bold)
-                  .fontColor(TextToken.primary)
-                  .layoutWeight(1)
-                Button('继续')
-                  .fontSize(Font.caption)
-                  .fontColor(TextToken.inverse)
-                  .backgroundColor(Semantic.accent)
-                  .borderRadius(Radius.full)
-                  .height(32)
-                  .padding({ left: 14, right: 14 })
-                  .onClick(() => { this.quickMenuOpen = false; })
-              }.width('100%')
+      // In-game structured diagnostic report sheet
+      ReportSheet({
+        visible: this.reportSheetOpen,
+        titleId: this.selectedTitle,
+        gameName: this.activeGameName(),
+        inGame: true,
+        onClose: () => { this.reportSheetOpen = false; }
+      })
 
-              // 1. 声音控制（步进器避开鸿蒙 Slider 浮窗数字 bug，直连 libdmhost 音频增益）
-              Column({ space: Space.s2 }) {
-                Row() {
-                  Text('游戏声音').fontSize(Font.label).fontWeight(FontWeight.Bold).fontColor(TextToken.primary)
-                  Blank()
-                  Text(this.audioMuted ? '已静音' : `${this.audioVolume}%`)
-                    .fontSize(Font.label)
-                    .fontColor(this.audioMuted ? Semantic.coral : Semantic.accent)
-                }.width('100%')
-
-                Row({ space: Space.s2 }) {
-                  Button('−')
-                    .fontSize(Font.body).fontColor(TextToken.primary)
-                    .backgroundColor(Bg.card).borderRadius(Radius.sm).width(42).height(36)
-                    .onClick(() => {
-                      this.audioVolume = Math.max(0, this.audioVolume - 10);
-                      this.audioMuted = this.audioVolume === 0;
-                      this.applyGameAudio();
-                    })
-                  Button(this.audioMuted ? '取消静音' : '一键静音')
-                    .fontSize(Font.caption)
-                    .fontColor(this.audioMuted ? Semantic.coral : TextToken.primary)
-                    .backgroundColor(this.audioMuted ? Semantic.coralSoft : Bg.card)
-                    .borderRadius(Radius.sm).layoutWeight(1).height(36)
-                    .onClick(() => {
-                      this.audioMuted = !this.audioMuted;
-                      this.applyGameAudio();
-                    })
-                  Button('+')
-                    .fontSize(Font.body).fontColor(TextToken.primary)
-                    .backgroundColor(Bg.card).borderRadius(Radius.sm).width(42).height(36)
-                    .onClick(() => {
-                      this.audioVolume = Math.min(100, this.audioVolume + 10);
-                      this.audioMuted = false;
-                      this.applyGameAudio();
-                    })
-                }.width('100%')
-              }
-              .width('100%')
-              .padding({ top: Space.s3 })
-              .border({ width: { top: 1 }, color: Semantic.borderSubtle })
-
-              // 2. 虚拟手柄快调
-              Column({ space: Space.s2 }) {
-                Row() {
-                  Text('显示虚拟按键').fontSize(Font.label).fontColor(TextToken.primary)
-                  Blank()
-                  Toggle({ type: ToggleType.Switch, isOn: this.padVisible })
-                    .selectedColor(Semantic.accent)
-                    .onChange((v: boolean) => {
-                      this.padVisible = v;
-                      this.drawPad();
-                    })
-                }.width('100%')
-
-                Row({ space: Space.s2 }) {
-                  Text('透明度').fontSize(Font.caption).fontColor(TextToken.secondary).width(48)
-                  Button('−').fontSize(Font.body).fontColor(TextToken.primary)
-                    .backgroundColor(Bg.card).borderRadius(Radius.sm).width(36).height(32)
-                    .onClick(() => {
-                      this.padOpacity = Math.max(0.2, Math.round((this.padOpacity - 0.1) * 10) / 10);
-                      this.drawPad();
-                    })
-                  Text(`${Math.round(this.padOpacity * 100)}%`).fontSize(Font.caption).fontColor(TextToken.primary)
-                    .layoutWeight(1).textAlign(TextAlign.Center)
-                  Button('+').fontSize(Font.body).fontColor(TextToken.primary)
-                    .backgroundColor(Bg.card).borderRadius(Radius.sm).width(36).height(32)
-                    .onClick(() => {
-                      this.padOpacity = Math.min(1.0, Math.round((this.padOpacity + 0.1) * 10) / 10);
-                      this.drawPad();
-                    })
-                }.width('100%')
-
-                Button('可视化编辑按键布局')
-                  .width('100%').height(38).fontSize(Font.label)
-                  .fontColor(TextToken.primary).backgroundColor(Bg.card).borderRadius(Radius.md)
-                  .onClick(() => {
-                    this.quickMenuOpen = false;
-                    this.padVisible = true;
-                    this.editMode = true;
-                    this.drawPad();
-                  })
-              }
-              .width('100%')
-              .padding({ top: Space.s3 })
-              .border({ width: { top: 1 }, color: Semantic.borderSubtle })
-
-              // 3. 性能浮窗
-              Column({ space: Space.s2 }) {
-                Row() {
-                  Text('显示帧率浮窗').fontSize(Font.label).fontColor(TextToken.primary)
-                  Blank()
-                  Toggle({ type: ToggleType.Switch, isOn: this.fpsVisible })
-                    .selectedColor(Semantic.accent)
-                    .onChange((v: boolean) => {
-                      if (v !== this.fpsVisible) this.fpsToggle();
-                    })
-                }.width('100%')
-
-                Row({ space: Space.s2 }) {
-                  Button('停靠左上')
-                    .layoutWeight(1).height(32).fontSize(Font.caption)
-                    .fontColor(!this.hudRightCorner ? TextToken.inverse : TextToken.secondary)
-                    .backgroundColor(!this.hudRightCorner ? Semantic.accent : Bg.card)
-                    .borderRadius(Radius.sm)
-                    .onClick(() => { this.hudRightCorner = false; })
-                  Button('停靠右上')
-                    .layoutWeight(1).height(32).fontSize(Font.caption)
-                    .fontColor(this.hudRightCorner ? TextToken.inverse : TextToken.secondary)
-                    .backgroundColor(this.hudRightCorner ? Semantic.accent : Bg.card)
-                    .borderRadius(Radius.sm)
-                    .onClick(() => { this.hudRightCorner = true; })
-                }.width('100%')
-              }
-              .width('100%')
-              .padding({ top: Space.s3 })
-              .border({ width: { top: 1 }, color: Semantic.borderSubtle })
-
-              // 4. 输入录制开关：开机即录；停止时把时间线截断在当前位置，上报包只带这一段
-              Column({ space: Space.s2 }) {
-                Row() {
-                  Text('输入录制').fontSize(Font.label).fontColor(TextToken.primary)
-                  Blank()
-                  Text(this.recording ? '录制中' : '已停止')
-                    .fontSize(Font.label)
-                    .fontColor(this.recording ? Semantic.success : TextToken.secondary)
-                  Button(this.recording ? '停止' : '开始')
-                    .height(30).fontSize(Font.caption)
-                    .fontColor(this.recording ? Semantic.coral : TextToken.primary)
-                    .backgroundColor(Bg.card).borderRadius(Radius.sm)
-                    .padding({ left: 12, right: 12 })
-                    .onClick(() => { this.toggleRecording(); })
-                }.width('100%')
-                Text('停止后时间线在当前位置截断；上报包只带这段输入')
-                  .fontSize(Font.caption).fontColor(TextToken.secondary).width('100%')
-              }
-              .width('100%')
-              .padding({ top: Space.s3 })
-              .border({ width: { top: 1 }, color: Semantic.borderSubtle })
-
-              // 5. 上报问题：把当前存档、日志、崩溃报告与截图收进一个投稿包，供 PC 端 nxreport pull 收集
-              Button('上报问题（存档+日志）')
-                .width('100%').height(42).fontSize(Font.label).fontWeight(FontWeight.Medium)
-                .fontColor(TextToken.primary).backgroundColor(Bg.card)
-                .border({ width: 1, color: Semantic.borderSubtle, radius: Radius.md })
-                .borderRadius(Radius.md)
-                .margin({ top: Space.s2 })
-                .onClick(() => { this.reportProblem(); })
-
-              // 6. 安全退出
-              Button('退出游戏')
-                .width('100%').height(42).fontSize(Font.label).fontWeight(FontWeight.Medium)
-                .fontColor(Semantic.danger).backgroundColor('rgba(239,68,68,0.14)')
-                .border({ width: 1, color: Semantic.danger, radius: Radius.md })
-                .borderRadius(Radius.md)
-                .margin({ top: Space.s2 })
-                .onClick(() => {
-                  this.quickMenuOpen = false;
-                  this.confirmExit = true;
-                })
-            }
-            .padding(Space.s4)
-          }
-          .width(320)
-          .height('100%')
-          .backgroundColor(Bg.drawerGlass)
-          .border({ width: { left: 1 }, color: Semantic.borderSubtle })
-        }
-        .width('100%')
-        .height('100%')
-      }
-
-      // ---- S5: leaving the game ends the process, so ask first and say what it costs ----
+      // Safe exit confirmation (returns smoothly to LibraryPage via ExitFlow)
       ConfirmDialog({
         visible: this.confirmExit,
         title: '退出游戏？',
-        body: '将关闭游戏并退出应用，下次打开回到游戏库。未保存的进度会丢失。',
+        body: '将保存并退出当前游戏并返回游戏库。未保存的游戏内进度会丢失。',
         confirmLabel: '退出',
         cancelLabel: '继续游戏',
         destructive: true,
-        onConfirm: () => this.exitToLibrary(),
+        onConfirm: () => { this.exitToLibrary(); },
         onCancel: () => { this.confirmExit = false; }
       })
+
+      // Dark exiting transition scrim (prevents white flash during restartApp)
+      if (this.exiting) {
+        Column({ space: Space.s3 }) {
+          LoadingProgress().width(36).height(36).color(Semantic.accent)
+          Text('正在保存并返回游戏库…')
+            .fontSize(Font.body)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(TextToken.primary)
+        }
+        .width('100%')
+        .height('100%')
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+        .backgroundColor(Bg.base)
+        .zIndex(Z.toast)
+      }
     }
     .width('100%')
     .height('100%')
     .backgroundColor(Color.Black)
-    // The Stack is the input layer: it takes the focus (the first focusable on load, and on touch) so a keyboard reaches onKeyEvent,
-    // its onTouch feeds the pad, and onAreaChange keeps the overlay's vp size in sync for both hit tests and drawing.
     .focusable(true)
     .focusOnTouch(true)
     .defaultFocus(true)
-    // In edit mode the overlay must not starve the panel's own controls: the steppers, 完成 and 恢复默认 are
-    // children of this Stack, and a Stack that takes the touch for itself leaves them dead (measured).
-    .hitTestBehavior((this.editMode || this.quickMenuOpen || this.confirmExit) ? HitTestMode.Transparent : HitTestMode.Default)
-    .onAreaChange((oldValue: Area, newValue: Area) => {
+    .onAreaChange((_oldValue: Area, newValue: Area) => {
       const w = newValue.width as number;
       const h = newValue.height as number;
       if (w > 0 && h > 0) {
@@ -2053,12 +2078,9 @@ struct Index {
         this.overlayH = h;
         this.aspect = h / w;
         this.drawPad();
-        // The badge's poll starts with the pad: the readout belongs to a running game, and the timer is cleared
-        // when the badge is toggled off (fpsToggle) and on disappear (aboutToDisappear).
         if (this.fpsTimer < 0 && this.fpsVisible) this.fpsTimer = setInterval(() => this.fpsPoll(), 500);
       }
     })
-    .onTouch((event: TouchEvent) => this.handleTouch(event))
     .onKeyEvent((event: KeyEvent) => this.onKey(event))
   }
 }

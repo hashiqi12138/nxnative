@@ -1,36 +1,48 @@
 /*
- * Tokens.ets - NXOHOS upgraded console design tokens.
+ * Tokens.ets - NXOHOS "Obsidian Console Glass" design tokens (Phase 2).
  * Backwards-compatible with all existing S1/S2/S4/S5 imports while elevating surface depth,
- * OLED pure-black gameplay framing, and cyan/coral handheld console accents.
+ * frosted glass elevation (HarmonyOS API 12-20 BlurStyle), Switch 1/2 platform accents,
+ * and universal-contrast dual-rim virtual gamepad visuals.
  */
 
 export class Bg {
-  static readonly base: string = '#0B0F17';
-  static readonly rail: string = '#0E1420';
-  static readonly elevated: string = '#131C2E';
-  static readonly card: string = '#182235';
-  static readonly cardHover: string = '#22314A';
-  static readonly overlay: string = 'rgba(4,8,16,0.74)';
-  static readonly drawerGlass: string = 'rgba(13,19,31,0.94)';
+  static readonly base: string = '#080C14';
+  static readonly rail: string = '#0C1220';
+  static readonly elevated: string = '#111827';
+  static readonly card: string = '#162033';
+  static readonly cardHover: string = '#1E2D45';
+  static readonly overlay: string = 'rgba(4,7,14,0.76)';
+  static readonly drawerGlass: string = 'rgba(11,15,23,0.84)';
   static readonly oledBlack: string = '#000000';
+}
+
+export class Surface {
+  static readonly glassBar: string = 'rgba(8,12,20,0.68)';
+  static readonly glassLight: string = 'rgba(22,32,51,0.68)';
+  static readonly glassDark: string = 'rgba(8,12,20,0.82)';
+  static readonly glassCard: string = 'rgba(17,24,39,0.78)';
+  static readonly hairlineTop: string = 'rgba(255,255,255,0.14)';
+  static readonly hairlineSoft: string = 'rgba(255,255,255,0.08)';
+  static readonly pillBg: string = 'rgba(8,12,20,0.72)';
 }
 
 export class Text {
   static readonly primary: string = '#F1F5F9';
   static readonly secondary: string = '#9FB0C7';
   static readonly tertiary: string = '#64748B';
-  static readonly inverse: string = '#0B0F17';
+  static readonly inverse: string = '#080C14';
 }
 
 export class Semantic {
   static readonly accent: string = '#38BDF8';
   static readonly accentHover: string = '#7DD3FC';
-  static readonly accentGlow: string = 'rgba(56,189,248,0.34)';
+  static readonly accentGlow: string = 'rgba(56,189,248,0.36)';
   static readonly accentSoft: string = 'rgba(56,189,248,0.16)';
   static readonly coral: string = '#F43F5E';
   static readonly coralSoft: string = 'rgba(244,63,94,0.22)';
   static readonly danger: string = '#EF4444';
   static readonly dangerHover: string = '#F87171';
+  static readonly dangerSoft: string = 'rgba(239,68,68,0.16)';
   static readonly success: string = '#22C55E';
   static readonly successSoft: string = 'rgba(34,197,94,0.18)';
   static readonly warning: string = '#F59E0B';
@@ -39,6 +51,25 @@ export class Semantic {
   static readonly borderStrong: string = 'rgba(255,255,255,0.20)';
   static readonly borderFocus: string = '#38BDF8';
   static readonly track: string = 'rgba(255,255,255,0.10)';
+}
+
+export class Platform {
+  static readonly s1Text: string = '#38BDF8';
+  static readonly s1Bg: string = 'rgba(56,189,248,0.18)';
+  static readonly s1Border: string = 'rgba(56,189,248,0.48)';
+  static readonly s2Text: string = '#FB7185';
+  static readonly s2Bg: string = 'rgba(244,63,94,0.22)';
+  static readonly s2Border: string = 'rgba(244,63,94,0.58)';
+}
+
+export class PadVisual {
+  static readonly fillIdle: string = 'rgba(8,12,20,0.46)';
+  static readonly rimOuter: string = 'rgba(0,0,0,0.56)';
+  static readonly rimInner: string = 'rgba(255,255,255,0.48)';
+  static readonly fillActiveCoral: string = 'rgba(244,63,94,0.54)';
+  static readonly fillActiveCyan: string = 'rgba(56,189,248,0.48)';
+  static readonly strokeActiveCoral: string = 'rgba(251,113,133,0.96)';
+  static readonly strokeActiveCyan: string = 'rgba(125,211,252,0.96)';
 }
 
 export class CoverPalette {
@@ -76,6 +107,14 @@ export class CoverPalette {
     const to2: (n: number) => string = (n: number): string => n.toString(16).padStart(2, '0');
     return `#${to2(r)}${to2(g)}${to2(b)}`;
   }
+
+  static lighten(hex: string, f: number): string {
+    const r: number = Math.min(255, Math.round(parseInt(hex.substring(1, 3), 16) + (255 - parseInt(hex.substring(1, 3), 16)) * f));
+    const g: number = Math.min(255, Math.round(parseInt(hex.substring(3, 5), 16) + (255 - parseInt(hex.substring(3, 5), 16)) * f));
+    const b: number = Math.min(255, Math.round(parseInt(hex.substring(5, 7), 16) + (255 - parseInt(hex.substring(5, 7), 16)) * f));
+    const to2: (n: number) => string = (n: number): string => n.toString(16).padStart(2, '0');
+    return `#${to2(r)}${to2(g)}${to2(b)}`;
+  }
 }
 
 export class Space {
@@ -92,6 +131,8 @@ export class Space {
 export class Font {
   static readonly display: number = 30;
   static readonly displayLine: number = 38;
+  static readonly heroTitle: number = 22;
+  static readonly heroTitleLine: number = 28;
   static readonly title: number = 20;
   static readonly titleLine: number = 28;
   static readonly body: number = 16;
@@ -100,6 +141,7 @@ export class Font {
   static readonly labelLine: number = 20;
   static readonly caption: number = 12;
   static readonly captionLine: number = 16;
+  static readonly micro: number = 10;
   static readonly coverInitial: number = 56;
   static readonly coverInitialLine: number = 64;
 }
@@ -108,7 +150,7 @@ export class Radius {
   static readonly sm: number = 8;
   static readonly md: number = 12;
   static readonly lg: number = 16;
-  static readonly cover: number = 20;
+  static readonly cover: number = 18;
   static readonly full: number = 999;
 }
 
@@ -117,7 +159,7 @@ export class Motion {
   static readonly base: number = 200;
   static readonly slow: number = 320;
   static readonly scalePress: number = 0.96;
-  static readonly scaleFocus: number = 1.06;
+  static readonly scaleFocus: number = 1.05;
   static readonly curve: Curve = Curve.FastOutSlowIn;
   static enabled: boolean = true;
 
@@ -135,12 +177,12 @@ export class Z {
 }
 
 export class Size {
-  static readonly topBar: number = 64;
-  static readonly cardCoverLandscape: number = 248;
+  static readonly topBar: number = 58;
+  static readonly cardCoverLandscape: number = 172;
   static readonly cardCoverPortrait: number = 96;
   static readonly cardRowPortrait: number = 112;
-  static readonly buttonLg: number = 48;
-  static readonly buttonMd: number = 40;
+  static readonly buttonLg: number = 46;
+  static readonly buttonMd: number = 38;
   static readonly buttonSm: number = 32;
   static readonly touchTarget: number = 48;
   static readonly progressHeight: number = 8;

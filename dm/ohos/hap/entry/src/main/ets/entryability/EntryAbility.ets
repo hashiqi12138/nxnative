@@ -4,6 +4,7 @@ import { window } from '@kit.ArkUI';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { http } from '@kit.NetworkKit';
 import { packSave, importSave, saveDir, backupDir, readSaveHeader, saveSize, SaveProgress } from '../pages/SaveData';
+import { KEY_LAST_EXITED_TITLE, KEY_LAST_RESTART_AT } from '../common/ExitFlow';
 
 /** What an agent command leaves behind for the PC side to read (files/games/<title>/.nx2a-diag.json). */
 interface DiagMarker {
@@ -21,7 +22,27 @@ interface DiagMarker {
 export default class EntryAbility extends UIAbility {
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(0x0000, 'dmhost', 'Ability onCreate');
+    this.recordRestartState(want);
     this.runAgentCommand(want);
+  }
+
+  /** Capture restartApp handoff params so LibraryPage focuses the exited title and ExitFlow tracks the 3s cooldown. */
+  private recordRestartState(want: Want): void {
+    const params = want.parameters;
+    let restartedAt: number = Date.now();
+    let lastTitle: string = '';
+    if (params) {
+      const fromExit = params['nx2a.fromGameExit'];
+      const t = params['nx2a.lastTitle'];
+      const ts = params['nx2a.restartedAt'];
+      if (typeof ts === 'number' && ts > 0) restartedAt = ts;
+      if (fromExit === true && typeof t === 'string' && t.length > 0) lastTitle = t;
+    }
+    AppStorage.setOrCreate(KEY_LAST_RESTART_AT, restartedAt);
+    if (lastTitle.length > 0) {
+      AppStorage.setOrCreate(KEY_LAST_EXITED_TITLE, lastTitle);
+      hilog.info(0x0000, 'dmhost', 'Ability onCreate: returned from game %{public}s', lastTitle);
+    }
   }
 
   /**

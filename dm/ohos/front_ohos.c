@@ -23,8 +23,26 @@ void dm_ohos_surface_size(int *w, int *h) {
     pthread_mutex_unlock(&g_win_mu);
     if (w) *w = a; if (h) *h = b;
 }
-// gfx_vk_present_ohos.c: dropped from a --gfx null build (build_ohos.py), which still links this file
+// gfx_vk_present_ohos.c / opengtx_ohos.c: dropped from a --gfx null build (build_ohos.py), which still links this file
 void dm_ohos_window_resized(void) __attribute__((weak));
+void dm_opengtx_shutdown(void) __attribute__((weak));
+void dm_host_teardown(const char *why);
+void dm_ohos_front_surface_lost(void);
+
+// Pre-restart teardown called from napi_bridge.c's async worker thread before ArkTS calls restartApp(want).
+// Flushes host state, drains graphics, deactivates OpenGTX, releases the native surface/swapchain, and removes
+// any active replay scratch file.
+void dm_ohos_prepare_exit(const char *why) {
+    dm_host_teardown(why ? why : "user quit");
+    if (dm_opengtx_shutdown) dm_opengtx_shutdown();
+    dm_ohos_front_surface_lost();
+    const char *root = getenv("DM_ROOT");
+    if (root && *root) {
+        char active[1240];
+        snprintf(active, sizeof active, "%s/replay.keys.active", root);
+        unlink(active);
+    }
+}
 
 // Called by napi_bridge.c when the XComponent's ArkTS side reports (and repaints) its surface. w/h are the surface's pixels.
 void dm_ohos_front_set_surface(uint64_t surface_id, int w, int h) {
@@ -102,8 +120,10 @@ static int copy_whole(const char *src, const char *dst) {
 
 // Start the host: argv[1] is the directory the modules were placed in (load_modules reads the NSOs from there); the module names come
 // from the game profile. Called on the thread napi_bridge.c created; returns when the game exits.
+void dm_ohos_diag_prepare_launch(const char *root) __attribute__((weak));
 void dm_ohos_game_start(const char *root, const char *save, const char *temp) {
     mkdirs(root);
+    if (dm_ohos_diag_prepare_launch) dm_ohos_diag_prepare_launch(root);
     setenv("DM_ROOT", root, 1);
     snprintf(g_buf[0], sizeof g_buf[0], "%s/RomFS", root);  setenv("DM_ROMFS", g_buf[0], 1);
     // The save belongs to the game, not to the app: DM_SAVE is <save>/<title id>, taken from the root's last

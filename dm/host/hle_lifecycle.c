@@ -26,30 +26,47 @@ static void exit_end(void (*then)(void *), void *arg) {
     if (then) then(arg);   // returns only if it failed (prog_exec logs why)
     _exit(0);
 }
-// The OHOS port's teardown: everything dm_host_shutdown does, and then it RETURNS instead of ending the process.
-//
-// Why this exists: on OHOS the guest runs on a thread napi_bridge.c created (front_ohos.c:46 `front_run` is just
-// `guest()`), so once the game is torn down that thread can end and the process can go on hosting the library. The
-// `_exit(0)` in exit_end is what made "exit the game" mean "exit the app" — nothing else required it.
-//
-// g_exit_taken is set so a SIGTERM arriving during the teardown does not run it twice; the deadline thread (OHOS has
-// one, see dm_host_shutdown_then) is NOT started here, because its whole job is to _exit when the teardown is stuck,
-// and returning is the point. A teardown that gets stuck therefore blocks its caller, which is the guest thread —
-// napi_bridge.c's stopGame runs it on a thread of its own for exactly that reason.
+#if defined(DM_OHOS)
+// The OHOS port's pre-restart teardown: flushes host state, drains graphics with a bounded timeout,
+// writes the pipeline archive/cache, and RETURNS so ArkTS can invoke ApplicationContext.restartApp(want)
+// cleanly on the main thread (reclaiming VA, guest threads, musl keys, and Vulkan state in a fresh process).
 static _Atomic int g_teardown_done;
-void dm_host_teardown(const char *why) {
-    if (atomic_exchange(&g_teardown_done, 1)) return;   // already done: a second call is a no-op, not a second teardown
-    uint64_t t0 = now_ns(); LOG("received %s: teardown (returning, the process stays up)", why);
-    atomic_store(&g_exit_taken, 1);   // a SIGTERM during the teardown must not start another one
-    hlecount_flush();                               // the save counter
-    dm_rec_finish();                                // the held state and the buffered steps (hle_hid.c)
-    dm_cheats_exit();                               // a clean exit: no safe mode for the cheats at the next launch
-    dm_audio_suspend(1);
-    dm_gfx_quit_begin();                            // no more prewarm compiles; what the pipeline archive holds starts writing now
-    dm_gfx_suspend(1);                              // drain the graphics pipeline (nvn_mtl.m); inline, so the caller waits for it
-    dm_gfx_quit(ms_left(t0, DM_QUIT_ARCH_MS));      // what the archive has not written yet, within the time a quit gives it
-    LOG("teardown done (%.3f s), the process stays up", (now_ns() - t0) / 1e9);
+static _Atomic int g_td_drained;
+static void *teardown_drain_thread(void *a) {
+    (void)a;
+    dm_gfx_suspend(1);
+    atomic_store(&g_td_drained, 1);
+    return NULL;
 }
+void dm_host_teardown(const char *why) {
+    if (atomic_exchange(&g_teardown_done, 1)) return;   // already done: a second call is a no-op
+    uint64_t t0 = now_ns(); LOG("received %s: teardown (preparing for restartApp)", why);
+    atomic_store(&g_exit_taken, 1);   // a SIGTERM during teardown must not start a second shutdown
+    hlecount_flush();                 // DM_HLECOUNT
+    dm_rec_finish();                  // DM_REC: held state and buffered steps (hle_hid.c)
+    dm_cheats_exit();                 // clean exit: no safe mode for cheats at next launch
+    dm_audio_suspend(1);
+    dm_gfx_quit_begin();              // stop prewarm compiles and start writing pipeline archive
+    atomic_store(&g_td_drained, 0);
+    pthread_t dr;
+    if (pthread_create(&dr, NULL, teardown_drain_thread, NULL) == 0) {
+        pthread_detach(dr);
+        for (int left = ms_left(t0, EXIT_DRAIN_MS); left > 0 && !atomic_load(&g_td_drained); left = ms_left(t0, EXIT_DRAIN_MS)) {
+            int step = left > 20 ? 20 : left;
+            struct timespec ts = {step / 1000, (long)(step % 1000) * 1000000};
+            nanosleep(&ts, NULL);
+        }
+        if (!atomic_load(&g_td_drained))
+            LOG("[RED] teardown: graphics not suspended in %.1f s, continuing with archive write", EXIT_DRAIN_MS / 1e3);
+    } else {
+        dm_gfx_suspend(1);
+    }
+    int arch_budget = ms_left(t0, 2500);
+    dm_gfx_quit(arch_budget);
+    dm_session_events_end_quit();
+    LOG("teardown done (%.3f s), ready for restartApp", (now_ns() - t0) / 1e9);
+}
+#endif
 static int ms_left(uint64_t t0, int budget_ms) { int64_t left = budget_ms - (int64_t)((now_ns() - t0) / 1000000); return left > 0 ? (int)left : 0; }
 #if defined(__APPLE__)
 void dm_host_shutdown_then(const char *why, void (*then)(void *), void *arg) {
