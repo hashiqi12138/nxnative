@@ -125,6 +125,10 @@ void dm_ohos_game_start(const char *root, const char *save, const char *temp) {
     // env.txt with no overwrite, so a pack may still choose DM_AUDIO=0 (tests / replay).
     setenv("DM_AUDIO", "1", 0);
     snprintf(g_buf[2], sizeof g_buf[2], "%s/env.txt", root); env_file(g_buf[2]);
+    // hle_hid.c's DM_CTL polls a file the PC appends commands to. The shell cannot create a file in this
+    // sandbox (SELinux allows overwriting an existing one only), so create it here; an empty file costs
+    // nothing and lets `hdc file send` deliver a runtime command such as "dump" or "env ...".
+    { const char *ctl = getenv("DM_CTL"); if (ctl && *ctl) { FILE *f = fopen(ctl, "a"); if (f) fclose(f); } }
     // Input recording is on by default (env.txt may override it: DM_REC= disables): player 1's physical
     // input lands beside the pack as DM_KEYS steps, so a crash report can be replayed frame for frame
     // even though seconds from host start drift. A replay.keys the PC placed is used for this launch

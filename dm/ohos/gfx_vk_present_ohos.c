@@ -7,12 +7,17 @@
 #include "gfx_vk.h"
 #include "nvn_mtl.h"
 #include <native_window/external_window.h>
+#include <dirent.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
+uint64_t dm_guest_frame(void);   // hle_os.c: presented guest frames (what DM_KEYS timestamps)
 extern pthread_mutex_t g_vk_queue_mu;   // gfx_vk_core.c: the one queue
 extern void dm_ohos_surface_size(int *, int *);   // front_ohos.c: the XComponent's surface size (OHOS has no ANativeWindow)
 void dm_perf_frame(double period); void dm_perf_frame_cost(int64_t replay_ns, int64_t gpu_ns); void dm_perf_pin_replay(void);
@@ -262,6 +267,317 @@ static void shot_write(void) {
     for (long i = 0; i < (long)g_shot_w * g_shot_h; i++) fwrite(s + i * 4, 1, 3, f);   // RGBA/BGRA → RGB (the channel order is read off the dump)
     fclose(f); VKLOG("shot: %s (%dx%d)", p, g_shot_w, g_shot_h); g_shot_n++;
 }
+
+// ---- run capture: a timeline on disk, and a rolling ring in GPU memory -----------------------------
+// The report needs the frames *between* the moments a person remembers, not only the one on screen when
+// they tap the button. DM_FRAMES=0 turns this off; otherwise every present feeds two histories:
+//   timeline  one frame a second, 320x180 RGB PPM in <DM_ROOT>/frames_tl, the newest
+//             DM_FRAMES_TL_SECS seconds (default 1800) kept. The readback is written when that present
+//             slot's fence is waited on its next reuse, so the present thread never waits for it.
+//   ring      the last DM_FRAMES_RING_SECS seconds (default 20) at DM_FRAMES_RING_HZ (default 10),
+//             640x360 RGBA, the layers of one GPU image. Nothing is read back until a report asks:
+//             a 10 fps history therefore costs no CPU and no disk on the hot path.
+// dm_ohos_frames_dump(dir) moves the timeline into <dir>/timeline and writes the ring as <dir>/ring.rgba
+// plus <dir>/index.json; <dir>/frames.json is written last, the same completeness marker as state.json.
+enum { CAP_TL_W = 320, CAP_TL_H = 180, CAP_RING_W = 640, CAP_RING_H = 360, CAP_RING_MAX = 240, CAP_SLOTS = 8 };
+static struct {
+    int init, on, failed;
+    char tl_dir[600];
+    int tl_hz, tl_keep, tl_n, tl_head;
+    uint64_t *tl_hist;                       // presented frame of each PPM still on disk, oldest first
+    double tl_last;
+    VkImage tl_img[CAP_SLOTS]; VkDeviceMemory tl_mem[CAP_SLOTS];
+    VkBuffer tl_buf[CAP_SLOTS]; VkDeviceMemory tl_bmem[CAP_SLOTS]; void *tl_map[CAP_SLOTS];
+    int tl_ready[CAP_SLOTS], tl_pend[CAP_SLOTS]; uint64_t tl_pend_frame[CAP_SLOTS];
+    int ring_hz, ring_layers, ring_ready; uint32_t ring_head; uint64_t ring_seq; double ring_last;
+    VkImage ring_img; VkDeviceMemory ring_mem;
+    uint64_t ring_present[CAP_RING_MAX]; double ring_ms[CAP_RING_MAX];
+    VkCommandBuffer dump_cb; VkFence dump_fence;
+    pthread_mutex_t dump_mu;
+} g_cap = {.dump_mu = PTHREAD_MUTEX_INITIALIZER};
+static pthread_mutex_t g_cap_init_mu = PTHREAD_MUTEX_INITIALIZER;
+static double cap_now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6; }
+static int cap_env_int(const char *name, int def, int lo, int hi) {
+    const char *e = getenv(name); int v = e && *e ? atoi(e) : def;
+    return v < lo ? lo : v > hi ? hi : v;
+}
+static int cap_image(uint32_t w, uint32_t h, uint32_t layers, VkFormat fmt, VkImage *img, VkDeviceMemory *mem) {
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, NULL, 0, VK_IMAGE_TYPE_2D, fmt, {w, h, 1}, 1, layers,
+                            VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_TILING_OPTIMAL,
+                            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                            VK_SHARING_MODE_EXCLUSIVE, 0, NULL, VK_IMAGE_LAYOUT_UNDEFINED};
+    if (vkCreateImage(V.dev, &ci, NULL, img)) { *img = VK_NULL_HANDLE; return 0; }
+    VkMemoryRequirements rq; vkGetImageMemoryRequirements(V.dev, *img, &rq);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, rq.size,
+        vk_mem_type(rq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0)};
+    if (vkAllocateMemory(V.dev, &ai, NULL, mem) || vkBindImageMemory(V.dev, *img, *mem, 0)) {
+        vkDestroyImage(V.dev, *img, NULL); *img = VK_NULL_HANDLE;
+        if (*mem) { vkFreeMemory(V.dev, *mem, NULL); *mem = VK_NULL_HANDLE; }
+        return 0;
+    }
+    return 1;
+}
+static int cap_buffer(VkDeviceSize n, VkBuffer *buf, VkDeviceMemory *mem, void **map) {
+    VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, n, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE};
+    if (vkCreateBuffer(V.dev, &bi, NULL, buf)) { *buf = VK_NULL_HANDLE; return 0; }
+    VkMemoryRequirements rq; vkGetBufferMemoryRequirements(V.dev, *buf, &rq);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, rq.size,
+        vk_mem_type(rq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)};
+    if (vkAllocateMemory(V.dev, &ai, NULL, mem) || vkBindBufferMemory(V.dev, *buf, *mem, 0) ||
+        vkMapMemory(V.dev, *mem, 0, VK_WHOLE_SIZE, 0, map)) {
+        vkDestroyBuffer(V.dev, *buf, NULL); *buf = VK_NULL_HANDLE;
+        if (*mem) { vkFreeMemory(V.dev, *mem, NULL); *mem = VK_NULL_HANDLE; }
+        return 0;
+    }
+    return 1;
+}
+static void cap_ring_barrier(VkCommandBuffer cb, VkImageLayout from, VkImageLayout to) {
+    VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+        VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, from, to,
+        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, g_cap.ring_img,
+        {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, (uint32_t)g_cap.ring_layers}};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+}
+static void cap_init(void) {
+    pthread_mutex_lock(&g_cap_init_mu);
+    if (g_cap.init) { pthread_mutex_unlock(&g_cap_init_mu); return; }
+    g_cap.init = 1;
+    const char *e = getenv("DM_FRAMES");
+    if (e && (!strcmp(e, "0") || !strcmp(e, "off"))) { pthread_mutex_unlock(&g_cap_init_mu); return; }
+    const char *root = getenv("DM_ROOT");
+    if (!root || !*root) { pthread_mutex_unlock(&g_cap_init_mu); return; }
+    g_cap.on = 1;
+    g_cap.tl_hz = cap_env_int("DM_FRAMES_TL_HZ", 1, 1, 10);
+    g_cap.tl_keep = cap_env_int("DM_FRAMES_TL_SECS", 1800, 30, 7200);
+    g_cap.ring_hz = cap_env_int("DM_FRAMES_RING_HZ", 10, 1, 30);
+    int ring_secs = cap_env_int("DM_FRAMES_RING_SECS", 20, 2, 60);
+    int layers = g_cap.ring_hz * ring_secs; if (layers > CAP_RING_MAX) layers = CAP_RING_MAX;
+    if ((uint32_t)layers > V.props.limits.maxImageArrayLayers) layers = (int)V.props.limits.maxImageArrayLayers;
+    snprintf(g_cap.tl_dir, sizeof g_cap.tl_dir, "%s/frames_tl", root);
+    mkdir(g_cap.tl_dir, 0755);
+    {   // a previous run's timeline names restart at present 0: drop them, one run's history per launch
+        DIR *d = opendir(g_cap.tl_dir);
+        if (d) { struct dirent *de; char old[800];
+            while ((de = readdir(d))) if (!strncmp(de->d_name, "tl_", 3)) {
+                snprintf(old, sizeof old, "%s/%s", g_cap.tl_dir, de->d_name); unlink(old);
+            }
+            closedir(d);
+        }
+    }
+    g_cap.tl_hist = calloc((size_t)g_cap.tl_keep, sizeof *g_cap.tl_hist);
+    int tl_ok = g_cap.tl_hist != NULL;
+    for (int k = 0; k < CAP_SLOTS && tl_ok; k++) {
+        tl_ok = cap_image(CAP_TL_W, CAP_TL_H, 1, VK_FORMAT_R8G8B8A8_UNORM, &g_cap.tl_img[k], &g_cap.tl_mem[k]) &&
+                cap_buffer((VkDeviceSize)CAP_TL_W * CAP_TL_H * 4, &g_cap.tl_buf[k], &g_cap.tl_bmem[k], &g_cap.tl_map[k]);
+        if (!tl_ok) VKLOG("[RED] frames: timeline slot %d could not be created; the timeline is off", k);
+    }
+    if (!tl_ok) g_cap.tl_hz = 0;
+    if (layers >= 2) {
+        VkDeviceSize mb = (VkDeviceSize)CAP_RING_W * CAP_RING_H * 4 * layers >> 20;
+        if (cap_image(CAP_RING_W, CAP_RING_H, (uint32_t)layers, VK_FORMAT_R8G8B8A8_UNORM, &g_cap.ring_img, &g_cap.ring_mem)) {
+            g_cap.ring_layers = layers;
+            VKLOG("frames: timeline %d fps %dx%d in %s (last %d s); ring %d fps %dx%d, last %d s in GPU memory (%llu MB)",
+                  g_cap.tl_hz, CAP_TL_W, CAP_TL_H, g_cap.tl_dir, g_cap.tl_keep, g_cap.ring_hz, CAP_RING_W, CAP_RING_H,
+                  ring_secs, (unsigned long long)mb);
+        } else {
+            VKLOG("[RED] frames: ring image (%ux%u x %d layers, %llu MB) could not be allocated; the ring is off",
+                  CAP_RING_W, CAP_RING_H, layers, (unsigned long long)mb);
+        }
+    }
+    if (g_ppool) {
+        VkCommandBufferAllocateInfo ai2 = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, g_ppool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+        VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        if (vkAllocateCommandBuffers(V.dev, &ai2, &g_cap.dump_cb) || vkCreateFence(V.dev, &fi, NULL, &g_cap.dump_fence)) {
+            g_cap.dump_cb = VK_NULL_HANDLE; g_cap.dump_fence = VK_NULL_HANDLE;
+            VKLOG("[RED] frames: no dump command buffer; the ring cannot be exported");
+        }
+    }
+    pthread_mutex_unlock(&g_cap_init_mu);
+}
+// A frame's history for this present. Recorded into the present's own command buffer: the timeline copy
+// is read back after that slot's fence is waited (cap_tl_write), the ring copy never leaves the GPU.
+static void cap_record(VkCommandBuffer cb, vkimg_t *im, uint32_t slot) {
+    double now = cap_now_ms();
+    uint32_t sw = im->w, sh = im->h;
+    if (!sw || !sh) return;
+    if (g_cap.tl_hz && g_cap.tl_img[slot] && !g_cap.tl_pend[slot] && now - g_cap.tl_last >= 1000.0 / g_cap.tl_hz) {
+        int k = (int)slot;
+        barrier(cb, g_cap.tl_img[k], g_cap.tl_ready[k] ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        g_cap.tl_ready[k] = 1;
+        VkImageBlit b = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)sw, (int32_t)sh, 1}},
+                         {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {CAP_TL_W, CAP_TL_H, 1}}};
+        if (vk_window_bottom_up()) { b.srcOffsets[0].y = (int32_t)sh; b.srcOffsets[1].y = 0; }
+        vkCmdBlitImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, g_cap.tl_img[k], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_NEAREST);
+        barrier(cb, g_cap.tl_img[k], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkBufferImageCopy rc = {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {CAP_TL_W, CAP_TL_H, 1}};
+        vkCmdCopyImageToBuffer(cb, g_cap.tl_img[k], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_cap.tl_buf[k], 1, &rc);
+        barrier(cb, g_cap.tl_img[k], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        g_cap.tl_pend[k] = 1; g_cap.tl_pend_frame[k] = g_shot_total; g_cap.tl_last = now;
+    }
+    if (g_cap.ring_img && g_cap.ring_layers && now - g_cap.ring_last >= 1000.0 / g_cap.ring_hz) {
+        uint32_t layer = g_cap.ring_head;
+        if (!g_cap.ring_ready) {   // one transition for the whole array; later writes are ordered by the queue and the dump's barrier back
+            cap_ring_barrier(cb, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            g_cap.ring_ready = 1;
+        }
+        VkImageBlit b = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)sw, (int32_t)sh, 1}},
+                         {VK_IMAGE_ASPECT_COLOR_BIT, 0, layer, 1}, {{0, 0, 0}, {CAP_RING_W, CAP_RING_H, 1}}};
+        if (vk_window_bottom_up()) { b.srcOffsets[0].y = (int32_t)sh; b.srcOffsets[1].y = 0; }
+        vkCmdBlitImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, g_cap.ring_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_NEAREST);
+        g_cap.ring_present[layer] = ++g_cap.ring_seq; g_cap.ring_ms[layer] = now; g_cap.ring_last = now;
+        g_cap.ring_head = (layer + 1) % (uint32_t)g_cap.ring_layers;
+    }
+}
+// The slot's fence was just waited: its timeline readback is complete. 320x180 RGB, one row buffer.
+static void cap_tl_write(int slot) {
+    if (!g_cap.tl_pend[slot] || !g_cap.tl_map[slot]) return;
+    g_cap.tl_pend[slot] = 0;
+    uint64_t frame = g_cap.tl_pend_frame[slot];
+    char p[700]; snprintf(p, sizeof p, "%s/tl_%010llu.ppm", g_cap.tl_dir, (unsigned long long)frame);
+    FILE *f = fopen(p, "wb");
+    if (!f) { VKLOG("frames: cannot write %s (errno %d)", p, errno); return; }
+    fprintf(f, "P6\n%d %d\n255\n", CAP_TL_W, CAP_TL_H);
+    const unsigned char *s = (const unsigned char *)g_cap.tl_map[slot];
+    unsigned char line[CAP_TL_W * 3];
+    for (int y = 0; y < CAP_TL_H; y++) {
+        const unsigned char *src = s + (size_t)y * CAP_TL_W * 4;
+        for (int x = 0; x < CAP_TL_W; x++) { line[x * 3] = src[x * 4]; line[x * 3 + 1] = src[x * 4 + 1]; line[x * 3 + 2] = src[x * 4 + 2]; }
+        fwrite(line, 1, sizeof line, f);
+    }
+    fclose(f);
+    if (g_cap.tl_n < g_cap.tl_keep) { g_cap.tl_hist[(g_cap.tl_head + g_cap.tl_n) % g_cap.tl_keep] = frame; g_cap.tl_n++; return; }
+    uint64_t old = g_cap.tl_hist[g_cap.tl_head];
+    char q[700]; snprintf(q, sizeof q, "%s/tl_%010llu.ppm", g_cap.tl_dir, (unsigned long long)old);
+    unlink(q);
+    g_cap.tl_hist[g_cap.tl_head] = frame; g_cap.tl_head = (g_cap.tl_head + 1) % g_cap.tl_keep;
+}
+// Move the timeline into the report folder. Called with g_present_mu held: no writer can add a file here.
+static int cap_timeline_export(const char *dir) {
+    if (!g_cap.tl_hist || !g_cap.tl_n) return 0;
+    char sub[700]; snprintf(sub, sizeof sub, "%s/timeline", dir); mkdir(sub, 0755);
+    int moved = 0;
+    for (int i = 0; i < g_cap.tl_n; i++) {
+        uint64_t frame = g_cap.tl_hist[(g_cap.tl_head + i) % g_cap.tl_keep];
+        char from[700], to[800];
+        snprintf(from, sizeof from, "%s/tl_%010llu.ppm", g_cap.tl_dir, (unsigned long long)frame);
+        snprintf(to, sizeof to, "%s/tl_%010llu.ppm", sub, (unsigned long long)frame);
+        if (!rename(from, to)) { moved++; continue; }
+        FILE *a = fopen(from, "rb");
+        if (!a) continue;
+        FILE *b = fopen(to, "wb");
+        if (b) {
+            char buf[65536]; size_t n;
+            while ((n = fread(buf, 1, sizeof buf, a)) > 0) fwrite(buf, 1, n, b);
+            fclose(b); moved++;
+        }
+        fclose(a); unlink(from);
+    }
+    g_cap.tl_n = 0; g_cap.tl_head = 0;
+    return moved;
+}
+// The ring, read back after the queue is drained. 640x360 RGBA per layer, one contiguous file; the
+// PC side converts and judges the frames, so a flash (a bright or torn frame between two normal ones)
+// is measurable instead of guessed. Returns the number of layers written, -1 on failure.
+static int cap_ring_export(const char *dir) {
+    if (!g_cap.ring_img || !g_cap.ring_layers || !g_cap.ring_ready) return 0;
+    VkDeviceSize frame_bytes = (VkDeviceSize)CAP_RING_W * CAP_RING_H * 4;
+    VkDeviceSize total = frame_bytes * (VkDeviceSize)g_cap.ring_layers;
+    VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; void *map = NULL;
+    if (!cap_buffer(total, &buf, &mem, &map)) { VKLOG("[RED] frames: cannot allocate %llu MB for the ring readback", (unsigned long long)(total >> 20)); return -1; }
+    int ok = 0;
+    pthread_mutex_lock(&g_present_mu);
+    pthread_mutex_lock(&g_vk_queue_mu);
+    vkDeviceWaitIdle(V.dev);
+    if (g_cap.dump_cb && g_cap.dump_fence) {
+        VkCommandBuffer cb = g_cap.dump_cb;
+        vkResetCommandBuffer(cb, 0);
+        VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        vkBeginCommandBuffer(cb, &bi);
+        cap_ring_barrier(cb, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        for (uint32_t i = 0; i < (uint32_t)g_cap.ring_layers; i++) {
+            VkBufferImageCopy rc = {frame_bytes * i, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, i, 1}, {0, 0, 0}, {CAP_RING_W, CAP_RING_H, 1}};
+            vkCmdCopyImageToBuffer(cb, g_cap.ring_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &rc);
+        }
+        cap_ring_barrier(cb, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        vkEndCommandBuffer(cb);
+        vkResetFences(V.dev, 1, &g_cap.dump_fence);
+        VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &cb, 0, NULL};
+        ok = vkQueueSubmit(V.q, 1, &si, g_cap.dump_fence) == VK_SUCCESS;
+        pthread_mutex_unlock(&g_vk_queue_mu);
+        if (ok) ok = vkWaitForFences(V.dev, 1, &g_cap.dump_fence, VK_TRUE, 1000ULL * 1000 * 1000) == VK_SUCCESS;
+    } else {
+        pthread_mutex_unlock(&g_vk_queue_mu);
+    }
+    pthread_mutex_unlock(&g_present_mu);   // the game runs again; the staging buffer is ours
+    int written = -1;
+    if (ok) {
+        char p[800]; snprintf(p, sizeof p, "%s/ring.rgba", dir);
+        FILE *f = fopen(p, "wb");
+        if (f) {
+            size_t n = fwrite(map, 1, (size_t)total, f);
+            fclose(f);
+            if (n == (size_t)total) written = g_cap.ring_layers;
+            else VKLOG("[RED] frames: ring.rgba short write (%zu of %llu)", n, (unsigned long long)total);
+        }
+    }
+    // the mapping dies with the memory: vkFreeMemory unbinds nothing, but no command references this buffer now
+    vkDestroyBuffer(V.dev, buf, NULL); vkFreeMemory(V.dev, mem, NULL);
+    return written;
+}
+static void cap_write_index(const char *dir, int moved, int ring) {
+    char p[800]; snprintf(p, sizeof p, "%s/index.json", dir);
+    FILE *f = fopen(p, "wb");
+    if (!f) return;
+    fprintf(f, "{\n  \"format\": \"nxohos.frames.v1\",\n  \"present\": %llu,\n  \"guest_frame\": %llu,\n",
+            (unsigned long long)g_shot_total, (unsigned long long)dm_guest_frame());
+    fprintf(f, "  \"timeline\": {\"dir\": \"timeline\", \"count\": %d, \"width\": %d, \"height\": %d, \"hz\": %d},\n",
+            moved, CAP_TL_W, CAP_TL_H, g_cap.tl_hz);
+    fprintf(f, "  \"ring\": {\"file\": \"ring.rgba\", \"count\": %d, \"width\": %d, \"height\": %d, \"hz\": %d, \"frames\": [", ring, CAP_RING_W, CAP_RING_H, g_cap.ring_hz);
+    // chronological order (ring_seq), one entry per slot that has been written
+    int idx[CAP_RING_MAX], n = 0;
+    for (int i = 0; i < g_cap.ring_layers; i++) if (g_cap.ring_present[i]) {
+        int j = n++;
+        while (j > 0 && g_cap.ring_present[idx[j - 1]] > g_cap.ring_present[i]) { idx[j] = idx[j - 1]; j--; }
+        idx[j] = i;
+    }
+    for (int i = 0; i < n; i++) {
+        int s = idx[i];
+        fprintf(f, "%s{\"slot\": %d, \"present\": %llu, \"ms\": %.1f}", i ? ", " : "",
+                s, (unsigned long long)g_cap.ring_present[s], g_cap.ring_ms[s]);
+    }
+    fprintf(f, "]}\n}\n");
+    fclose(f);
+}
+// Export both histories into `dir`. Called from a worker thread (napi dumpFrames): the ring readback is
+// hundreds of MB, which must not run on the UI thread. frames.json is written last.
+int dm_ohos_frames_dump(const char *dir) {
+    if (!dir || !*dir) return 0;
+    cap_init();
+    if (!g_cap.on) return 0;
+    pthread_mutex_lock(&g_cap.dump_mu);
+    mkdir(dir, 0755);
+    char pending[800]; snprintf(pending, sizeof pending, "%s/.frames-pending", dir);
+    FILE *pf = fopen(pending, "wb"); if (pf) fclose(pf);
+    int moved;
+    pthread_mutex_lock(&g_present_mu);
+    moved = cap_timeline_export(dir);
+    pthread_mutex_unlock(&g_present_mu);
+    int ring = cap_ring_export(dir);
+    cap_write_index(dir, moved, ring > 0 ? ring : 0);
+    char done[800]; snprintf(done, sizeof done, "%s/frames.json", dir);
+    FILE *df = fopen(done, "wb");
+    if (df) {
+        fprintf(df, "{\"format\": \"nxohos.frames.v1\", \"when\": %.0f, \"timeline\": %d, \"ring\": %d}\n",
+                (double)time(NULL), moved, ring > 0 ? ring : 0);
+        fclose(df);
+    }
+    unlink(pending);
+    VKLOG("frames: dumped %d timeline frame(s), %d ring layer(s) into %s", moved, ring > 0 ? ring : 0, dir);
+    pthread_mutex_unlock(&g_cap.dump_mu);
+    return moved + (ring > 0 ? ring : 0);
+}
+
 static void barrier(VkCommandBuffer cb, VkImage img, VkImageLayout from, VkImageLayout to) {
     VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, from, to,
                               VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
@@ -314,6 +630,7 @@ static void record_frame(VkCommandBuffer cb, vkimg_t *im, uint32_t idx, uint32_t
         vkCmdCopyImageToBuffer(cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_sb, 1, &rc);
         barrier(cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
     }
+    if (g_cap.on) cap_record(cb, im, slot);   // timeline + ring, recorded into this frame's own submit
     barrier(cb, g_simg[idx], xeg ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     if (g_ptq) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_ptq, 2 * slot + 1);
 }
@@ -339,6 +656,7 @@ static void present_window(vkimg_t *im, const int crop[4]) {
     VkResult fw = vkWaitForFences(V.dev, 1, &g_pfence[k], VK_TRUE, PRESENT_WAIT_NS);
     if (fw == VK_TIMEOUT) return;   // the previous blit into this slot is still in flight
     if (fw == VK_SUCCESS) { present_ts_read(k);   // the slot's last blit is done: take its GPU span here, where the fence was waited anyway
+        if (g_cap.on) cap_tl_write((int)k);       // its timeline readback is done too: write the PPM now, off the present's critical path
         if (g_pt_n && g_shot_total % 600 == 0) { VKLOG("present blit GPU %.2f ms avg (%u blits)", g_pt_ms / g_pt_n, g_pt_n); g_pt_ms = 0; g_pt_n = 0; } }
     VkFormat want = (im->fmt == VK_FORMAT_R8G8B8A8_SRGB || im->fmt == VK_FORMAT_B8G8R8A8_SRGB || im->fmt == VK_FORMAT_A8B8G8R8_SRGB_PACK32) ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
     if (want != g_want) { g_want = want; swap_destroy(); if (!swap_make()) return; }
@@ -364,6 +682,7 @@ static void present_window(vkimg_t *im, const int crop[4]) {
         swap_destroy(); atomic_store(&g_lost, 1); return;
     }
     vkResetFences(V.dev, 1, &g_pfence[k]);
+    cap_init();   // once: the timeline slots and the ring image, after the swapchain made the device's pool
     if (shot_on()) shot_setup((int)im->w, (int)im->h);
     present_ts_setup();
     VkCommandBuffer cb = g_pcb[k];

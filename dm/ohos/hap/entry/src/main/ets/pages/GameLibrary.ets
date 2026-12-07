@@ -747,7 +747,7 @@ function treeSizeAsync(root: string, budget: number): Promise<number> {
         sinceYield++;
         if (sinceYield >= YIELD_EVERY) {
           sinceYield = 0;
-          setTimeout(step, 0);
+          setTimeout(step, 1);
           return;
         }
       }

@@ -98,6 +98,19 @@ export default class EntryAbility extends UIAbility {
         marker.file = src;
         marker.bytes = info.tarSize;
         marker.ok = true;
+      } else if (cmd === 'dump-frames') {
+        // The live game's page owns the native capture; EntryAbility only leaves the request. Index
+        // checks it once a second and calls dumpFrames; frames.json in `file` marks completion.
+        const rep: string = `${dir}/reports/${Date.now()}`;
+        const framesDir: string = `${rep}/frames`;
+        try { fs.mkdirSync(`${dir}/reports`); } catch (e) { /* exists */ }
+        fs.mkdirSync(rep);
+        fs.mkdirSync(framesDir);
+        const req: string = `${dir}/frames-request.json`;
+        const f = fs.openSync(req, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+        try { fs.writeSync(f.fd, JSON.stringify({ dir: framesDir, seq: seq })); } finally { fs.closeSync(f); }
+        marker.file = framesDir;
+        marker.ok = true;
       } else if (cmd === 'import-replay') {
         // The input timeline the host recorded as DM_KEYS steps. front_ohos.c uses replay.keys for the
         // next launch only, then renames it, so a normal start is not the replay again.

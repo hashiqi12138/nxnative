@@ -109,6 +109,40 @@ static napi_value js_flush_input(napi_env env, napi_callback_info info) {
     return undef;
 }
 
+// dumpFrames(dir): export the run-capture histories (timeline PPMs + the GPU ring) into a report folder.
+// The ring readback is hundreds of MB, so it runs on its own thread; frames.json appears in `dir` when the
+// export is complete. Returns whether the export started.
+int dm_ohos_frames_dump(const char *dir);   // gfx_vk_present_ohos.c
+static void *dump_frames_thread(void *arg) {
+    char *dir = (char *)arg;
+    dm_ohos_frames_dump(dir);
+    free(dir);
+    return NULL;
+}
+static napi_value js_dump_frames(napi_env env, napi_callback_info info) {
+    napi_value argv[1] = {0}; size_t argc = 1; napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    napi_value out; char dir[1024] = {0};
+    if (argc < 1 || arg_str(env, argv[0], dir, sizeof dir) || !dir[0]) { napi_get_boolean(env, false, &out); return out; }
+    char *copy = strdup(dir);
+    pthread_t th; pthread_attr_t at; pthread_attr_init(&at);
+    pthread_attr_setstacksize(&at, 512 << 10);
+    int started = copy && !pthread_create(&th, &at, dump_frames_thread, copy);
+    if (started) pthread_detach(th); else free(copy);
+    pthread_attr_destroy(&at);
+    if (!started) logi("napi: cannot start the frame dump thread");
+    napi_get_boolean(env, started != 0, &out);
+    return out;
+}
+
+// frameNumber(): the current presented guest frame. A report stores it so a replay can line the recorded
+// input timeline up with the save it restores (the recording's frames count from its own launch).
+uint64_t dm_guest_frame(void);
+static napi_value js_frame_number(napi_env env, napi_callback_info info) {
+    (void)info; napi_value out;
+    napi_create_double(env, (double)dm_guest_frame(), &out);
+    return out;
+}
+
 // recording([on]): query or flip the input recorder. With no argument it returns whether recording is
 // on; with a boolean it starts/stops and returns the new state. Stopping flushes and ends the timeline.
 int dm_rec_active(void); void dm_rec_stop(void); void dm_rec_resume(void);   // hle_hid.c
@@ -180,6 +214,7 @@ static napi_value dmhost_init(napi_env env, napi_value exports) {
         {"startDemo", js_demo}, {"stopDemo", js_demo_stop}, {"stopGame", js_stop}, {"setPad", js_set_pad}, {"log", js_log},
         {"getFps", js_get_fps}, {"setAudioVolume", js_set_audio_volume}, {"setAudioMuted", js_set_audio_muted},
         {"flushInput", js_flush_input}, {"recording", js_recording},
+        {"dumpFrames", js_dump_frames}, {"frameNumber", js_frame_number},
     };
     for (size_t i = 0; i < sizeof fns / sizeof fns[0]; i++) {
         napi_value fn = NULL;

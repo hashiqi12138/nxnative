@@ -60,6 +60,7 @@ interface ReportState {
   when: number;
   saveFiles: number;
   fps: string;
+  frame: number;
   note: string;
 }
 
@@ -179,6 +180,7 @@ struct Index {
   @State fpsAvg10: number = 0;             // the 10-second mean rate
   @State fpsVisible: boolean = true;        // the badge; tapping it toggles it (on by default: the readout is the point)
   private fpsTimer: number = -1;           // the poll's id, cleared on disappear
+  private dumpTimer: number = -1;          // pc-side "dump-frames" requests, checked once a second
   private keyProbeSeen: Set<string> = new Set<string>();   // P2.4: each key code logged once, for the gamepad probe
 
   /** The directory the game runs from: the selected title's folder, or the first installed one. */
@@ -712,10 +714,38 @@ struct Index {
 
   aboutToAppear(): void {
     this.loadAppAudioPrefs();
+    this.dumpTimer = setInterval(() => this.pollFrameRequest(), 1000);
   }
 
   aboutToDisappear(): void {
     if (this.fpsTimer >= 0) { clearInterval(this.fpsTimer); this.fpsTimer = -1; }
+    if (this.dumpTimer >= 0) { clearInterval(this.dumpTimer); this.dumpTimer = -1; }
+  }
+
+  /**
+   * `aa start --ps nx2a.cmd dump-frames` cannot call the native module from EntryAbility with any
+   * certainty that it is the same instance the running game uses, so EntryAbility leaves a request
+   * file and this page - the one that owns the live game - does the export. The export itself is a
+   * worker thread; frames.json in the request's folder marks completion for the PC side.
+   */
+  private pollFrameRequest(): void {
+    const ctx = this.getUIContext().getHostContext();
+    const files: string = ctx?.filesDir ?? '';
+    const titleId: string = this.selectedTitle;
+    if (files.length === 0 || !/^[0-9A-Fa-f]{16}$/.test(titleId)) return;
+    const req: string = `${files}/games/${titleId}/frames-request.json`;
+    try { if (!fs.accessSync(req)) return; } catch (e) { return; }
+    try {
+      const r: Record<string, string> = JSON.parse(fs.readTextSync(req)) as Record<string, string>;
+      const dir: string = r['dir'] ?? '';
+      try { fs.unlinkSync(req); } catch (e) { /* already gone */ }
+      if (dir.length === 0) return;
+      try { fs.mkdirSync(dir); } catch (e) { /* exists */ }
+      const started: boolean = dmhost.dumpFrames(dir) as boolean;
+      dmhost.log(`frames: dump ${started ? 'started' : 'refused'} -> ${dir}`);
+    } catch (e) {
+      try { fs.unlinkSync(req); } catch (e2) { /* ignore */ }
+    }
   }
 
   /** The recorder's current state; false when this build has no recorder (DM_REC= in env.txt). */
@@ -763,15 +793,25 @@ struct Index {
       // The input timeline is written every 250 ms; flush the open state first so the report's
       // input.keys covers everything up to this tap.
       try { dmhost.flushInput(); } catch (e) { /* an older library has no recorder */ }
+      // The frame the packed save is taken at: a replay restores this save and lines the recorded
+      // input up with it, instead of replaying the whole launch's timeline from the restored state.
+      let frame: number = 0;
+      try { frame = dmhost.frameNumber() as number; } catch (e) { frame = 0; }
       const n: number = packSave(saveDir(files, titleId), `${dir}/save.nxsave`, titleId,
                                  (_p: SaveProgress) => {});
       for (const name of ['crash.txt', 'env.txt', 'nx2a-data.json', 'profile.tsv', 'log.txt', 'input.keys']) {
         try { fs.copyFileSync(`${gameDir}/${name}`, `${dir}/${name}`); } catch (e) { /* absent */ }
       }
+      // The run's own history, not just the frame on screen now: the host exports its 1 fps timeline
+      // and the last 20 s at 10 fps into dir/frames. It runs on a worker thread; frames.json marks it
+      // complete, and pull waits for it. A library without capture returns false and the report stands.
+      const framesDir: string = `${dir}/frames`;
+      try { fs.mkdirSync(framesDir); } catch (e) { /* exists */ }
+      try { dmhost.dumpFrames(framesDir); } catch (e) { /* older library: no capture */ }
       let fps: string = '';
       try { fps = JSON.stringify(dmhost.getFps()); } catch (e) { fps = ''; }
       const state: ReportState = {
-        title: titleId, when: Date.now(), saveFiles: n, fps: fps,
+        title: titleId, when: Date.now(), saveFiles: n, fps: fps, frame: frame,
         note: 'created in game; the PC adds its note when it pulls the folder',
       };
       const f = fs.openSync(`${dir}/state.json`,
