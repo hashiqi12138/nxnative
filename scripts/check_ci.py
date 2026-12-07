@@ -56,6 +56,7 @@ LINT_PY_PATTERNS = (
 )
 C_SOURCE_EXTS = ('.c', '.m', '.mm', '.cpp')
 LINT_C_SKIP = ('dm/third_party/', 'dm/host/gen/', 'dm/gfx/nvn/include/')
+PREWARM_MANIFEST_RE = re.compile(r'dm/games/[0-9A-Fa-f]{16}/pso_manifest\.tsv\.gz')
 # Git sets these inside hooks (e.g. pre-push); strip them before running child tools/tests so temp git repos do not hit the outer repo.
 GIT_HOOK_ENV_VARS = (
     'GIT_DIR',
@@ -124,19 +125,25 @@ def is_host_or_gfx_code(path: str) -> bool:
     return False
 
 
+def is_prewarm_manifest(path: str) -> bool:
+    return bool(PREWARM_MANIFEST_RE.fullmatch(path))
+
+
 def is_build_path(path: str, profiles: tuple[str, ...]) -> bool:
     if is_host_or_gfx_code(path) or path.startswith('dm/ios/'):
         return True
     if path == 'dm/gfx/tools/own_compilers.py':
         return True
-    return any(path.startswith(f'dm/games/{g}/') for g in profiles)
+    return any(path == f'dm/games/{g}/game.tsv' for g in profiles)
 
 
 def is_docs_path(path: str) -> bool:
-    return path.startswith(('docs/', 'dm/games/')) or path.endswith('.md')
+    return path.startswith('docs/') or path.endswith('.md')
 
 
 def is_tool_tests_path(path: str) -> bool:
+    if is_prewarm_manifest(path):
+        return False
     if path.endswith('.py'):
         return True
     if path in ('pyproject.toml', 'README.md', 'AGENTS.md', '.clang-tidy'):
@@ -343,8 +350,9 @@ def build_job_steps(
         }
         steps: list[Step] = []
         if sys.platform == 'darwin' and shutil.which('xcrun'):
-            # Mount Xcode's cryptexd MetalToolchain once before parallel workers invoke xcrun metal.
-            steps.append(Step('Warm Metal toolchain', ['xcrun', '-sdk', 'macosx', 'metal', '--version']))
+            # Clear any poisoned $TMPDIR/xcrun_db (e.g. a prior sandboxed xcrun call that hit EPERM on
+            # cryptexd's MetalToolchain mount) and mount MetalToolchain once before parallel workers run.
+            steps.append(Step('Warm Metal toolchain', ['xcrun', '--kill-cache', '-sdk', 'macosx', 'metal', '--version']))
         steps.extend([
             Step('test_kpka (without DM_GAME)', [tool_python, 'dm/gfx/tests/test_kpka.py'], env={'DM_GAME': None}),
             Step('Python tool, iOS, and gfx tests', [tool_python, 'dm/tools/run_tool_tests.py', '-j', str(parallel)], env=tool_env),
