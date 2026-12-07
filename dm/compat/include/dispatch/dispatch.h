@@ -103,3 +103,24 @@ static inline dispatch_queue_t dispatch_queue_create(const char *label, void *at
     if (q) q->label = label;
     return (dispatch_queue_t)q;
 }
+struct dispatch_after_args { dispatch_time_t when; dispatch_function_t fn; void *ctx; };
+static inline void *dispatch_after_th(void *p) {
+    struct dispatch_after_args *a = p;
+    dispatch_time_t when = a->when; dispatch_function_t fn = a->fn; void *ctx = a->ctx; free(a);
+    if (when != DISPATCH_TIME_NOW && when != DISPATCH_TIME_FOREVER) {
+        struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
+        uint64_t now_ns = (uint64_t)now.tv_sec * NSEC_PER_SEC + (uint64_t)now.tv_nsec;
+        if (when > now_ns) dispatch_sleep_ns(when - now_ns);
+    }
+    if (fn) fn(ctx);
+    return NULL;
+}
+static inline void dispatch_after_f(dispatch_time_t when, dispatch_queue_t q, void *ctx, dispatch_function_t fn) {
+    (void)q;
+    struct dispatch_after_args *a = malloc(sizeof *a);
+    if (!a) return;
+    a->when = when; a->fn = fn; a->ctx = ctx;
+    pthread_t t;
+    if (!pthread_create(&t, NULL, dispatch_after_th, a)) pthread_detach(t);
+    else free(a);
+}

@@ -149,6 +149,8 @@ int mtl_snap_acquire_ready(void) { return 1; }   // snapshots are off (mtl_snap_
 // The fine frame step only changes how a late frame of a 30 fps cap is shown on a 60 Hz link. The Vulkan replay's
 // present mode decides pacing, so there is nothing to switch.
 void mtl_set_fstep_fine(int on) { (void)on; }
+// Active host frame-rate cap (upstream 1d74ab7d6, Metal GPU clock keeper); Vulkan replay paces on FIFO present.
+void mtl_set_present_cap_fps(int fps) { (void)fps; }
 // Packaged-texture spares and the sparse-pool counter are Metal bookkeeping; the Vulkan replay holds neither.
 void mtl_spare_stats(uint64_t *held, uint64_t *trimmed, uint64_t *trimmed_mb) {
     if (held) *held = 0; if (trimmed) *trimmed = 0; if (trimmed_mb) *trimmed_mb = 0;

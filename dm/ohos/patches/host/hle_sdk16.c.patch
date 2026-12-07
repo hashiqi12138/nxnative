@@ -1,6 +1,6 @@
 --- a/host/hle_sdk16.c
 +++ b/host/hle_sdk16.c
-@@ -144,12 +144,14 @@
+@@ -145,12 +145,14 @@
  static size_t font_skip(void) {
      static int skip = -1;
      if (skip < 0) {
