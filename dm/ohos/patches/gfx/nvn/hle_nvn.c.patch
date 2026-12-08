@@ -22,7 +22,40 @@
  // ---------- Slot table, thunks, unimplemented stubs ----------
  typedef struct { _Atomic uint64_t cnt; void *fn; } nvn_slot_t;
  nvn_slot_t nvn_slot[NVN_NFUNC];                 // The thunk accesses it by i*16; the layout must not change
-@@ -138,6 +146,7 @@
+@@ -63,11 +71,31 @@
+ _Atomic uint64_t nvn_prof_ticks[NVN_NFUNC]; // DM_NVN_PROF: cumulative time of each function (cntvct counts)
+ static uint8_t g_unimpl_seen[NVN_NFUNC];
+ 
++static const char *nvn_unimpl_severity(const char *name) {
++    if (!name) return "P1";
++    if (!strncmp(name, "nvnCommandBufferDraw", 20) || !strncmp(name, "nvnCommandBufferDispatch", 24) ||
++        !strncmp(name, "nvnCommandBufferBind", 20) || !strncmp(name, "nvnCommandBufferSet", 19) ||
++        !strncmp(name, "nvnCommandBufferCopy", 20) || !strncmp(name, "nvnCommandBufferClear", 21) ||
++        !strncmp(name, "nvnQueueSubmit", 14) || !strncmp(name, "nvnQueuePresent", 15) ||
++        !strncmp(name, "nvnDeviceInitialize", 19) || !strncmp(name, "nvnWindow", 9))
++        return "P0";
++    if (!strncmp(name, "nvnDlss", 7) || strstr(name, "DebugLabel") ||
++        strstr(name, "DebugGroup") || strstr(name, "DebugMarker"))
++        return "P2";
++    return "P1";
++}
++
+ uint64_t nvn_unimpl_c(nvn_slot_t *slot, uint64_t x0, uint64_t x1, uint64_t x2) {
+     unsigned i = (unsigned)(slot - nvn_slot);
++    const char *sev = nvn_unimpl_severity(nvn_names[i]);
+     if (!g_unimpl_seen[i]) {   // a flag, not a count (nvn_slot counts the calls): one byte counted up wrapped at 256, and a function called every few frames printed its "once" line again and again (Super Mario RPG: 15 times in six minutes)
+         g_unimpl_seen[i] = 1;
+-        LOG("[RED] NVN unimplemented function called: %s (x0=%#llx x1=%#llx x2=%#llx)", nvn_names[i], x0, x1, x2);
++        LOG("[RED][%s] NVN unimplemented function called: %s (x0=%#llx x1=%#llx x2=%#llx)", sev, nvn_names[i], x0, x1, x2);
++    }
++    if (sev[1] == '0') {
++        static int strict = -1;
++        if (strict < 0) { const char *e = getenv("DM_NVN_STRICT"); strict = e && atoi(e) != 0; }
++        if (strict) die("NVN P0 unimplemented function %s (DM_NVN_STRICT=1)", nvn_names[i]);
+     }
+     return 0;
+ }
+@@ -138,6 +166,7 @@
      o->origin = NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT; mtl_set_origin_lower_left(1);   // NVN's default; every game so far switched to upper-left right away, Link's Awakening keeps it
      mtl_device_reset_depth();   // NVN's default depth mode: near = -w (GL), fresh per-device shader count
      OLOG("DeviceInitialize %p flags=%#x", (void *)d, o->flags);
@@ -30,7 +63,7 @@
      return 1;
  }
  NVN(nvnDeviceFinalize, void, NVNdevice *d) { ((dev_t_ *)d)->magic = 0; }
-@@ -202,9 +211,11 @@
+@@ -202,9 +231,11 @@
  __attribute__((weak)) int dm_sdk_nvn2_item(unsigned item, int *out) { (void)item; (void)out; return 0; }
  __attribute__((weak)) int dm_glslc_gpu_code(int *major, int *minor) { *major = *minor = 0; return 0; }   // hle_glslc.c: the game's own GLSLC's GPU code version
  static void nvn_api(int api[2]) {
@@ -45,7 +78,7 @@
      // The Switch 2's NVN2 is API 231, and its minor moves with the SDK: the game's sdk holds the answer of its own driver (dm_sdk_nvn2_item). Games require it and create their graphics system
      // only then: Donkey Kong Bananza (SDK 20.5.19) major == 231 and minor >= 30 (main+0x5c61a4), Splatoon Raiders (SDK 21.4.4) minor >= 39 (main+0x31b86b0)
      int m = dm_sdk_major();
-@@ -212,7 +223,7 @@
+@@ -212,7 +243,7 @@
      else if (DM_SDK_OLD(m)) { api[0] = 53; int minor = dm_sdk_nvn1_minor(); api[1] = minor >= 0 ? minor : 313; }
      else { api[0] = g_devinfo[0]; api[1] = g_devinfo[1]; }
      LOG("[nvn] device API %d.%d (SDK %d%s)", api[0], api[1], m, dm_sdk_ounce() ? ", Switch 2" : "");
@@ -54,7 +87,7 @@
  }
  NVN(nvnDeviceGetInteger, void, const NVNdevice *d, NVNdeviceInfo what, int *out) {
      (void)d;
-@@ -1212,7 +1223,9 @@
+@@ -1212,7 +1243,9 @@
      // not rewrite that queue state (Xenoblade 2 creates its queue first).
      *(queue_t *)q = (queue_t){MAGIC('Q', 'U', 'E', 'U'), d, 0,
                              !d || ((const dev_t_ *)d)->origin == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT, nvn_new_serial()};
@@ -65,7 +98,7 @@
  }
  NVN(nvnQueueFinalize, void, NVNqueue *q) {
      nvn_queue_forget((queue_t *)q);
-@@ -4764,6 +4777,7 @@
+@@ -4764,6 +4797,7 @@
  // The host identifies stages by the control section and does not use the extension field: convert to plain NVNshaderData and hand it to SetShaders.
  typedef struct { NVNbufferAddress data; const void *control; uint64_t ext; } shader_data_ext;
  NVN_NOPROTO(nvnProgramSetShadersExt, NVNboolean, NVNprogram *p, int n, const shader_data_ext *sd) {

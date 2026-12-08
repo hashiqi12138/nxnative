@@ -328,3 +328,44 @@ def test_keep_build_leaves_the_tree(sandbox, monkeypatch):
     _tmp, _src, _out, game, build, _calls = sandbox
     run_mkhap(monkeypatch, ['--game', game, '--keep-build'], sandbox)
     assert build.is_dir()
+
+
+def test_unsigned_and_release_mode(sandbox, monkeypatch):
+    """--unsigned strips signingConfigs from build-profile.json5, allows unsigned HAP, and passes buildMode=release."""
+    _tmp, hap_src, out, game, build, calls = sandbox
+    (hap_src / 'build-profile.json5').write_text(
+        json.dumps({
+            'app': {
+                'signingConfigs': [{'name': 'default', 'type': 'HarmonyOS'}],
+                'products': [{'name': 'default', 'signingConfig': 'default'}],
+            },
+            'modules': [{'name': 'entry', 'srcPath': './entry'}],
+        }),
+        encoding='utf-8',
+    )
+    captured_bp = {}
+
+    def fake_run(cmd, **kw):
+        calls.append(list(cmd))
+        captured_bp['data'] = json.loads((build / 'build-profile.json5').read_text(encoding='utf-8'))
+        p = build / 'entry' / 'build' / 'default' / 'outputs' / 'default'
+        p.mkdir(parents=True, exist_ok=True)
+        (p / 'entry-default-unsigned.hap').write_bytes(b'UHAP')
+
+        class R:
+            returncode = 0
+        return R()
+
+    monkeypatch.setattr('subprocess.run', fake_run)
+    code = run_mkhap(monkeypatch, ['--game', game, '--unsigned', '--mode', 'release', '--out', str(out)], sandbox)
+    assert code == 0
+    assert (out / 'dmhost-unsigned.hap').read_bytes() == b'UHAP'
+    assert 'signingConfigs' not in captured_bp['data']['app']
+    assert 'signingConfig' not in captured_bp['data']['app']['products'][0]
+    assert any('buildMode=release' in c for c in calls[0])
+
+
+def test_unsigned_refuses_install(sandbox, monkeypatch):
+    _tmp, _src, _out, game, _build, _calls = sandbox
+    code = run_mkhap(monkeypatch, ['--game', game, '--unsigned', '--install'], sandbox)
+    assert code == 1

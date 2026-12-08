@@ -71,11 +71,31 @@ void *nvn_real[NVN_NFUNC];               // DM_NVN_PROF: the real implementation
 _Atomic uint64_t nvn_prof_ticks[NVN_NFUNC]; // DM_NVN_PROF: cumulative time of each function (cntvct counts)
 static uint8_t g_unimpl_seen[NVN_NFUNC];
 
+static const char *nvn_unimpl_severity(const char *name) {
+    if (!name) return "P1";
+    if (!strncmp(name, "nvnCommandBufferDraw", 20) || !strncmp(name, "nvnCommandBufferDispatch", 24) ||
+        !strncmp(name, "nvnCommandBufferBind", 20) || !strncmp(name, "nvnCommandBufferSet", 19) ||
+        !strncmp(name, "nvnCommandBufferCopy", 20) || !strncmp(name, "nvnCommandBufferClear", 21) ||
+        !strncmp(name, "nvnQueueSubmit", 14) || !strncmp(name, "nvnQueuePresent", 15) ||
+        !strncmp(name, "nvnDeviceInitialize", 19) || !strncmp(name, "nvnWindow", 9))
+        return "P0";
+    if (!strncmp(name, "nvnDlss", 7) || strstr(name, "DebugLabel") ||
+        strstr(name, "DebugGroup") || strstr(name, "DebugMarker"))
+        return "P2";
+    return "P1";
+}
+
 uint64_t nvn_unimpl_c(nvn_slot_t *slot, uint64_t x0, uint64_t x1, uint64_t x2) {
     unsigned i = (unsigned)(slot - nvn_slot);
+    const char *sev = nvn_unimpl_severity(nvn_names[i]);
     if (!g_unimpl_seen[i]) {   // a flag, not a count (nvn_slot counts the calls): one byte counted up wrapped at 256, and a function called every few frames printed its "once" line again and again (Super Mario RPG: 15 times in six minutes)
         g_unimpl_seen[i] = 1;
-        LOG("[RED] NVN unimplemented function called: %s (x0=%#llx x1=%#llx x2=%#llx)", nvn_names[i], x0, x1, x2);
+        LOG("[RED][%s] NVN unimplemented function called: %s (x0=%#llx x1=%#llx x2=%#llx)", sev, nvn_names[i], x0, x1, x2);
+    }
+    if (sev[1] == '0') {
+        static int strict = -1;
+        if (strict < 0) { const char *e = getenv("DM_NVN_STRICT"); strict = e && atoi(e) != 0; }
+        if (strict) die("NVN P0 unimplemented function %s (DM_NVN_STRICT=1)", nvn_names[i]);
     }
     return 0;
 }

@@ -25,22 +25,36 @@ ap.add_argument('--data')
 ap.add_argument('--split-mb', type=int, default=3500,
                 help='the most data one HAP may carry (MB); a signed HAP must stay under 4 GB (the signer is not zip64-aware)')
 ap.add_argument('--install', action='store_true')
+ap.add_argument('--unsigned', action='store_true',
+                help='build an unsigned HAP (strips signingConfig from the temp build-profile.json5 and allows unsigned output; useful in CI)')
+ap.add_argument('--mode', choices=('debug', 'release'), default='debug',
+                help='hvigor buildMode (default: debug)')
 ap.add_argument('--keep-build', action='store_true')
 ap.add_argument('--out', default=OUT)
 a = ap.parse_args()
+if a.unsigned and a.install:
+    sys.exit('mkhap.py: --unsigned cannot be combined with --install (devices refuse unsigned HAPs)')
 NAME = a.game or 'runtime'                       # the host build folder's name; no game = the one runtime library
 SO = a.lib or os.path.join(OUT, NAME, 'libdmhost.so')
 if not os.path.isfile(SO): sys.exit(f'mkhap.py: {SO} is missing — run ohos/build_ohos.py --lib first')
 
 def find_deveco():
-    for p in (os.environ.get('DEVECO_HOME'), r'E:\Program Files\Huawei\DevEco Studio', r'D:\dev-echo\DevEco Studio', r'C:\Program Files\Huawei\DevEco Studio'):
-        if p and os.path.isdir(os.path.join(p, 'tools', 'hvigor', 'bin')): return p
-    return None
-deveco = find_deveco()
-if not deveco: sys.exit('mkhap.py: DevEco Studio not found (set DEVECO_HOME)')
-HVIGOR = os.path.join(deveco, 'tools', 'hvigor', 'bin', 'hvigorw.bat')
+    hvigor_name = 'hvigorw.bat' if os.name == 'nt' else 'hvigorw'
+    for p in (os.environ.get('DEVECO_HOME'), os.environ.get('COMMANDLINE_TOOL_HOME'), os.environ.get('OHOS_CLT_HOME'),
+              r'E:\Program Files\Huawei\DevEco Studio', r'D:\dev-echo\DevEco Studio', r'C:\Program Files\Huawei\DevEco Studio'):
+        if not p:
+            continue
+        for sub in (('tools', 'hvigor', 'bin'), ('bin',)):
+            if os.path.isdir(os.path.join(p, *sub)):
+                return p, os.path.join(p, *sub, hvigor_name)
+    on_path = shutil.which(hvigor_name)
+    if on_path and os.path.isdir(os.path.dirname(on_path)):
+        return os.path.dirname(os.path.dirname(on_path)), on_path
+    return None, None
+deveco, HVIGOR = find_deveco()
+if not HVIGOR: sys.exit('mkhap.py: DevEco Studio / Command Line Tools not found (set DEVECO_HOME or COMMANDLINE_TOOL_HOME)')
 NODE = os.path.join(deveco, 'tools', 'node')
-HDC = os.path.join(deveco, 'sdk', 'default', 'openharmony', 'toolchains', 'hdc.exe')
+HDC = os.path.join(deveco, 'sdk', 'default', 'openharmony', 'toolchains', 'hdc.exe' if os.name == 'nt' else 'hdc')
 
 def ascii_build_dir():
     cand = os.environ.get('DM_HAP_BUILD_DIR')
@@ -157,21 +171,36 @@ if a.data:
         with open(bp, 'w', encoding='utf-8') as f:
             json.dump(cfg, f, indent=2); f.write('\n')
 
-env = dict(os.environ); env['DEVECO_SDK_HOME'] = os.path.join(deveco, 'sdk'); env['PATH'] = NODE + os.pathsep + env.get('PATH', '')
+env = dict(os.environ)
+if os.path.isdir(os.path.join(deveco, 'sdk')):
+    env.setdefault('DEVECO_SDK_HOME', os.path.join(deveco, 'sdk'))
+if os.path.isdir(NODE):
+    node_bin = NODE if os.name == 'nt' else os.path.join(NODE, 'bin')
+    env['PATH'] = (node_bin if os.path.isdir(node_bin) else NODE) + os.pathsep + env.get('PATH', '')
 # The pad layout is no game constant baked in here: the app reads the pack's profile.tsv at run time (Index.ets
 # loadPadConfig), so one HAP starts every game with its own layout and keeps the player's edits in preferences.
 jbr = os.path.join(deveco, 'jbr')
 if os.path.isdir(jbr):   # HmacPBESHA256 signing needs JBR 21: the system's Java 11 cannot sign
     env['JAVA_HOME'] = jbr; env['PATH'] = os.path.join(jbr, 'bin') + os.pathsep + env['PATH']
+if a.unsigned:
+    bp = os.path.join(build, 'build-profile.json5')
+    if os.path.isfile(bp):
+        cfg = json.load(open(bp, encoding='utf-8'))
+        app_cfg = cfg.get('app') or {}
+        app_cfg.pop('signingConfigs', None)
+        for prod in app_cfg.get('products') or []:
+            prod.pop('signingConfig', None)
+        with open(bp, 'w', encoding='utf-8') as f:
+            json.dump(cfg, f, indent=2); f.write('\n')
 multi = len(MODULES) > 1
 # One hvigor run per module, in module mode: project mode has no assembleHap ("Task ['assembleHap'] was not found in the project"), and assembleApp,
 # which project mode does have, packs a 15.8 GB .app out of the *unsigned* copies after signing each HAP — hdc refuses that .app ("no signature file")
 # and bm never reads it, so the extra zip of the whole pack is pure loss.
 if multi:
-    cmds = [[HVIGOR, '--mode', 'module', '-p', 'module=%s@default' % name, '-p', 'product=default', '-p', 'buildMode=debug', 'assembleHap', '--no-daemon']
+    cmds = [[HVIGOR, '--mode', 'module', '-p', 'module=%s@default' % name, '-p', 'product=default', '-p', f'buildMode={a.mode}', 'assembleHap', '--no-daemon']
             for name, _, _ in MODULES]
 else:
-    cmds = [[HVIGOR, '--mode', 'module', '-p', 'product=default', '-p', 'buildMode=debug', 'assembleHap', '--no-daemon']]
+    cmds = [[HVIGOR, '--mode', 'module', '-p', 'product=default', '-p', f'buildMode={a.mode}', 'assembleHap', '--no-daemon']]
 for cmd in cmds:
     print('+ ' + ' '.join(cmd) + f'  (cwd={build})')
     if subprocess.run(cmd, cwd=build, env=env).returncode: sys.exit('mkhap.py: hvigor failed')
@@ -203,7 +232,7 @@ else:
     shutil.copy2(src, dst)
     print('hap: %s (%d bytes)%s' % (dst, os.path.getsize(dst), '' if signed else '  [UNSIGNED]'))
 if not a.keep_build: shutil.rmtree(build, ignore_errors=True)
-if not signed: sys.exit('mkhap.py: the hap is unsigned — open ohos/hap in DevEco once and enable automatic signing')
+if not signed and not a.unsigned: sys.exit('mkhap.py: the hap is unsigned — open ohos/hap in DevEco once and enable automatic signing')
 
 if a.install:
     def hdc(*args):

@@ -15,6 +15,17 @@
 
 typedef struct __attribute__((packed)) { uint64_t key; uint32_t stage, spv_off, spv_len, refl_off, refl_len, pad; } bent;
 static const uint8_t *g_bundle; static uint32_t g_nent; static const bent *g_ent;
+static const uint8_t *g_overlay; static uint32_t g_ov_nent; static const bent *g_ov_ent;
+static void overlay_open_once(void) {
+    const char *p = getenv("DM_VK_SHADERS_OVERLAY"); char buf[1024];
+    if (!p) { const char *r = getenv("DM_ROOT"); snprintf(buf, sizeof buf, "%s/captured_shaders/shaders_overlay.dmsv", r ? r : "."); p = buf; }
+    int fd = open(p, O_RDONLY | O_CLOEXEC); struct stat st;
+    if (fd < 0 || fstat(fd, &st) || st.st_size < 12) { if (fd >= 0) close(fd); return; }
+    g_overlay = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0); close(fd);
+    if (g_overlay == MAP_FAILED || memcmp(g_overlay, "DMSV", 4)) { g_overlay = NULL; return; }
+    memcpy(&g_ov_nent, g_overlay + 8, 4); g_ov_ent = (const bent *)(g_overlay + 12);
+    VKLOG("shader overlay %s: %u shaders, %.1f MB", p, g_ov_nent, st.st_size / 1048576.0);
+}
 void vk_shaders_open(const char *path) {
     int fd = open(path, O_RDONLY | O_CLOEXEC); struct stat st;
     if (fd < 0 || fstat(fd, &st)) { VKLOG("[RED] no shader bundle at %s: nothing will be drawn", path); if (fd >= 0) close(fd); return; }
@@ -27,6 +38,7 @@ static void bundle_open_once(void) {
     const char *p = getenv("DM_VK_SHADERS"); char buf[1024];
     if (!p) { const char *r = getenv("DM_ROOT"); snprintf(buf, sizeof buf, "%s/shaders.dmsv", r ? r : "."); p = buf; }
     vk_shaders_open(p);
+    overlay_open_once();
 }
 // once, and every caller waits until it is open: the replay and the prewarm threads both look shaders up at start, and a lookup that ran before the bundle
 // was open cached its shader as missing for good (every draw skipped as "no program" in some runs)
@@ -37,13 +49,20 @@ int vk_shader_keys(uint32_t stage, uint64_t *out, int max) {   // the bundle's s
     return n;
 }
 static void cov_note(uint64_t key, int hit);   // defined below with the counters
-static const bent *find(uint64_t key) {
-    uint32_t lo = 0, hi = g_nent;
-    while (lo < hi) { uint32_t m = (lo + hi) / 2; uint64_t k; memcpy(&k, &g_ent[m].key, 8); if (k < key) lo = m + 1; else hi = m; }
-    if (lo < g_nent) { uint64_t k; memcpy(&k, &g_ent[lo].key, 8); if (k == key) { cov_note(key, 1); return &g_ent[lo]; } }
+static const bent *find_in(const bent *ent, uint32_t nent, uint64_t key, int record_cov) {
+    uint32_t lo = 0, hi = nent;
+    while (lo < hi) { uint32_t m = (lo + hi) / 2; uint64_t k; memcpy(&k, &ent[m].key, 8); if (k < key) lo = m + 1; else hi = m; }
+    if (lo < nent) { uint64_t k; memcpy(&k, &ent[lo].key, 8); if (k == key) { if (record_cov) cov_note(key, 1); return &ent[lo]; } }
     return NULL;
 }
-int vk_shader_stage(uint64_t key) { bundle_auto(); const bent *e = g_bundle ? find(key) : NULL; return e ? (int)e->stage : -1; }   // the NVN stage the bundle has this shader as
+static const bent *find(uint64_t key, const uint8_t **base_out) {
+    const bent *e = g_bundle ? find_in(g_ent, g_nent, key, 1) : NULL;
+    if (e) { if (base_out) *base_out = g_bundle; return e; }
+    e = g_overlay ? find_in(g_ov_ent, g_ov_nent, key, 1) : NULL;
+    if (e && base_out) *base_out = g_overlay;
+    return e;
+}
+int vk_shader_stage(uint64_t key) { bundle_auto(); const bent *e = find(key, NULL); return e ? (int)e->stage : -1; }   // the NVN stage the bundle has this shader as
 
 // Run-time capture: a shader a draw needs that the bundle does not have is saved as DM_ROOT/captured_shaders/<key>.bin ("DMSC", u32 control length, u32 code length, the control
 // section as its key hashed it, the code area), and the porter translates the folder into the bundle at the next port (porter/pipeline.py, shader_vk.py --capture).
@@ -252,16 +271,17 @@ vkshader_t *vk_shader(uint64_t key, int stage) {
     pthread_mutex_lock(&g_sh_mu);
     vkshader_t *s = nvn_hm_get(&g_shaders, &hk);
     if (s) { pthread_mutex_unlock(&g_sh_mu); return s == (void *)1 ? NULL : s; }
-    const bent *e = g_bundle ? find(key) : NULL;
+    const uint8_t *base = NULL;
+    const bent *e = find(key, &base);
     if (!e) { nvn_hm_put(&g_shaders, &hk, (void *)1); pthread_mutex_unlock(&g_sh_mu);
               static int n; if (n++ < 16) VKLOG("[RED] shader %016llx (stage %d) is not in the bundle", (unsigned long long)key, stage); return NULL; }
     s = calloc(1, sizeof *s); s->key = key; s->stage = stage; s->set = set_of(stage);
     // reflection
-    const uint8_t *r = g_bundle + e->refl_off; uint32_t hdr[5]; memcpy(hdr, r, 20);
+    const uint8_t *r = base + e->refl_off; uint32_t hdr[5]; memcpy(hdr, r, 20);
     s->nbind = (int)hdr[0]; s->c1_len = hdr[1]; memcpy(s->local, hdr + 2, 12);
     s->b = (const dmsv_bind *)(r + 20); s->c1 = r + 20 + 20 * s->nbind;
     // SPIR-V with the stage's set
-    uint32_t nw = e->spv_len / 4; uint32_t *w = malloc(e->spv_len); memcpy(w, g_bundle + e->spv_off, e->spv_len);
+    uint32_t nw = e->spv_len / 4; uint32_t *w = malloc(e->spv_len); memcpy(w, base + e->spv_off, e->spv_len);
     int f64_used = 0; uint32_t xb = 4;
     for (uint32_t i = 5; i < nw;) { uint32_t n = w[i] >> 16, op = w[i] & 0xffff; if (!n) break; if (op == 71 && n >= 4 && w[i + 2] == 34) w[i + 3] = (uint32_t)s->set;   // OpDecorate DescriptorSet
         if (op == 22 && n == 3 && w[i + 2] == 64) f64_used = 1;   // OpTypeFloat 64
