@@ -8,8 +8,9 @@
  *          with 3s cooldown guard (error 16000064) and graceful fallback to stopGame()/terminateSelf().
  */
 import dmhost from 'libdmhost.so';
-import { common, Want } from '@kit.AbilityKit';
+import { common, Want, appRecovery } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
+import { preferences } from '@kit.ArkData';
 
 export const KEY_LAST_EXITED_TITLE: string = 'lastExitedTitle';
 export const KEY_LAST_RESTART_AT: string = 'lastRestartAt';
@@ -26,16 +27,10 @@ function sleepMs(ms: number): Promise<void> {
   });
 }
 
-function buildRestartWant(ctx: common.UIAbilityContext, titleId: string): Want {
+function buildRestartWant(ctx: common.UIAbilityContext): Want {
   return {
     bundleName: ctx.abilityInfo.bundleName,
-    moduleName: 'entry',
     abilityName: 'EntryAbility',
-    parameters: {
-      'nx2a.fromGameExit': true,
-      'nx2a.lastTitle': titleId,
-      'nx2a.restartedAt': Date.now(),
-    },
   };
 }
 
@@ -61,6 +56,17 @@ export async function exitToLibrary(ctx: common.UIAbilityContext | undefined, ti
     dmhost.log(`exitFlow: prepareExit failed: ${why}`);
   }
 
+  // Persist last exited title in preferences so LibraryPage focuses it even without Want parameters.
+  if (ctx && titleId.length > 0) {
+    try {
+      const lib = await preferences.getPreferences(ctx, 'library');
+      lib.putSync(KEY_LAST_EXITED_TITLE, titleId);
+      await lib.flush();
+    } catch (e) {
+      // non-fatal
+    }
+  }
+
   // Phase 2: ApplicationContext.restartApp(want) with 3s cooldown protection.
   if (ctx) {
     const lastAt: number = AppStorage.get<number>(KEY_LAST_RESTART_AT) ?? 0;
@@ -74,7 +80,7 @@ export async function exitToLibrary(ctx: common.UIAbilityContext | undefined, ti
     for (let attempt: number = 0; attempt < 2; attempt++) {
       try {
         const appCtx: common.ApplicationContext = ctx.getApplicationContext();
-        const want: Want = buildRestartWant(ctx, titleId);
+        const want: Want = buildRestartWant(ctx);
         dmhost.log(`exitFlow: calling restartApp (attempt ${attempt + 1})`);
         appCtx.restartApp(want);
         return;
@@ -89,6 +95,16 @@ export async function exitToLibrary(ctx: common.UIAbilityContext | undefined, ti
         }
         break;
       }
+    }
+
+    try {
+      dmhost.log('exitFlow: trying appRecovery.restartApp fallback');
+      appRecovery.setRestartWant(buildRestartWant(ctx));
+      appRecovery.restartApp();
+      return;
+    } catch (e) {
+      const why: string = e instanceof Error ? e.message : JSON.stringify(e);
+      dmhost.log(`exitFlow: appRecovery.restartApp failed: ${why}`);
     }
   }
 

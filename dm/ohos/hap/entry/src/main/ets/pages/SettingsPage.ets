@@ -13,7 +13,7 @@ import dmhost from 'libdmhost.so';
  * screens cannot disagree.
  */
 
-import { Bg, Text as TextToken, Semantic, Space, Font, Radius, Size, Motion } from '../theme/Tokens';
+import { Bg, Surface, Control, Text as TextToken, Semantic, Space, Font, Radius, Size, Motion } from '../theme/Tokens';
 import { humanSize, gamesSize, cacheSize, clearCache, listGameNames, GameEntry } from './GameLibrary';
 import { listSaves, restoreBackup, SaveEntry } from './SaveData';
 import { runSaveSelfTest, SelfTestResult } from './SaveSelfTest';
@@ -468,35 +468,84 @@ export struct SettingsPage {
       .fontColor(TextToken.primary)
       .width('100%')
       .textAlign(TextAlign.Start)
-      .margin({ top: Space.s5, bottom: Space.s2 })
+      .margin({ top: Space.s4, bottom: Space.s2 })
+  }
+
+  @Builder
+  railTab(idx: number, label: string) {
+    Button(label)
+      .fontSize(Font.label)
+      .fontWeight(this.group === idx ? FontWeight.Bold : FontWeight.Regular)
+      .fontColor(this.group === idx ? TextToken.primary : TextToken.secondary)
+      .backgroundColor(this.group === idx ? Control.railActiveBg : 'rgba(0,0,0,0)')
+      .border({
+        width: 1,
+        color: this.group === idx ? Control.railActiveBorder : 'rgba(0,0,0,0)',
+        radius: Radius.md
+      })
+      .borderRadius(Radius.md)
+      .height(42)
+      .width('100%')
+      .onClick(() => { this.group = idx; })
   }
 
   build() {
-    Column() {
-      // ---- the bar ----
-      Row({ space: Space.s3 }) {
-        Button('← 返回')
-          .fontSize(Font.label)
-          .padding({ left: Space.s3, right: Space.s3 })
-          .fontColor(TextToken.primary)
-          .backgroundColor('rgba(0,0,0,0)')
-          .height(38)
-          .onClick(() => {
-            router.back();
-          })
-        Text('设置')
-          .fontSize(Font.title)
-          .fontColor(TextToken.primary)
-        Blank()
-      }
-      .width('100%')
-      .height(Size.topBar)
-      .padding({ left: Space.s4, right: Space.s6 })
+    Stack() {
+      Column()
+        .width('100%')
+        .height('100%')
+        .radialGradient({
+          center: ['20%', '0%'],
+          radius: '90%',
+          colors: [['rgba(56,189,248,0.08)', 0.0], ['rgba(8,12,20,0.0)', 1.0]]
+        })
 
-      Scroll() {
-        Column({ space: Space.s2 }) {
-          // ---- 控制 ----
-          this.heading('控制')
+      Column() {
+        // ---- Unified frosted header bar ----
+        Row({ space: Space.s3 }) {
+          Button('← 返回')
+            .fontSize(Font.label)
+            .padding({ left: 14, right: 14 })
+            .fontColor(TextToken.secondary)
+            .backgroundColor(Control.pillBg)
+            .border({ width: 1, color: Control.pillBorder, radius: Radius.full })
+            .borderRadius(Radius.full)
+            .height(34)
+            .onClick(() => {
+              router.back();
+            })
+          Text('设置')
+            .fontSize(Font.title)
+            .fontWeight(FontWeight.Bold)
+            .fontColor(TextToken.primary)
+          Blank()
+        }
+        .width('100%')
+        .height(Size.topBar)
+        .padding({ left: Space.s6, right: Space.s6 })
+        .backgroundColor(Surface.glassBar)
+        .backgroundBlurStyle(BlurStyle.Thin, { colorMode: ThemeColorMode.DARK })
+        .border({ width: { bottom: 1 }, color: Surface.hairlineSoft })
+
+        Row() {
+          if (this.landscape) {
+            Column({ space: Space.s2 }) {
+              this.railTab(0, '控制与显示')
+              this.railTab(1, '存储与存档')
+              this.railTab(2, '联机与上报')
+              this.railTab(3, '关于与版本')
+            }
+            .width(196)
+            .height('100%')
+            .padding({ left: Space.s5, right: Space.s3, top: Space.s4 })
+            .border({ width: { right: 1 }, color: Surface.hairlineSoft })
+          }
+
+          Scroll() {
+            Column({ space: Space.s2 }) {
+              if (!this.landscape || this.group === 0) {
+                // ---- 控制 ----
+                this.heading('控制')
 
           Row() {
             Column({ space: Space.s1 }) {
@@ -604,9 +653,11 @@ export struct SettingsPage {
           }
           .width('100%')
           .padding({ top: Space.s2, bottom: Space.s2 })
+              }
 
-          // ---- 数据 ----
-          this.heading('数据')
+              if (!this.landscape || this.group === 1) {
+                // ---- 数据 ----
+                this.heading('数据')
           // Written inline rather than through a @Builder: a builder's parameters are captured when it is called,
           // so the row kept showing 计算中… after gamesBytes arrived (measured: the log said 15808253577 while the
           // label never changed).
@@ -713,11 +764,13 @@ export struct SettingsPage {
               .padding({ top: Space.s2, bottom: Space.s2 })
             }, (s: SaveEntry) => s.titleId)
           }
+              }
 
-          // ---- 游戏库来源 (P3.3) ----
-          // A pack server on the same network publishes what it holds at /list; the library reads that list and
-          // streams a container down. Empty = only the packs already imported.
-          this.heading('游戏库来源')
+              if (!this.landscape || this.group === 2) {
+                // ---- 游戏库来源 (P3.3) ----
+                // A pack server on the same network publishes what it holds at /list; the library reads that list and
+                // streams a container down. Empty = only the packs already imported.
+                this.heading('游戏库来源')
           Column({ space: Space.s2 }) {
             Text('填入电脑上 pack_server 的地址，游戏库会列出它上面的游戏包，可以直接下载。')
               .fontSize(Font.caption).fontColor(TextToken.secondary).width('100%')
@@ -832,9 +885,11 @@ export struct SettingsPage {
               }, (rep: LocalReportEntry) => rep.titleId + '_' + rep.id)
             }
           }.width('100%').padding({ top: Space.s2, bottom: Space.s3 })
+              }
 
-          // ---- 关于 ----
-          this.heading('关于')
+              if (!this.landscape || this.group === 3) {
+                // ---- 关于 ----
+                this.heading('关于')
           Row() {
             Text('版本').fontSize(Font.label).fontColor(TextToken.secondary).width(120).textAlign(TextAlign.Start)
             Text(`${this.buildInfo.versionName} (${this.buildInfo.versionCode}) · ${this.buildInfo.gitSha}`)
@@ -894,24 +949,34 @@ export struct SettingsPage {
           .padding({ top: Space.s2 })
 
           Blank().height(Space.s6)
+              }
+            }
+            .width('100%')
+            .constraintSize({ maxWidth: 680 })
+            .padding({ left: Space.s6, right: Space.s6 })
+            .alignItems(HorizontalAlign.Start)
+          }
+          .layoutWeight(1)
+          .height('100%')
+          .scrollBar(BarState.Auto)
+          .align(Alignment.TopStart)
         }
         .width('100%')
-        .padding({ left: Space.s6, right: Space.s6 })
-        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
       }
-      .layoutWeight(1)
       .width('100%')
-      .scrollBar(BarState.Auto)
-      .align(Alignment.TopStart)
+      .height('100%')
 
       if (this.toast.length > 0) {
         Text(this.toast)
           .fontSize(Font.label)
           .fontColor(TextToken.primary)
-          .backgroundColor(Bg.elevated)
-          .borderRadius(Radius.md)
-          .padding({ left: Space.s4, right: Space.s4, top: Space.s3, bottom: Space.s3 })
-          .margin({ bottom: Space.s5 })
+          .backgroundColor(Surface.glassDark)
+          .border({ width: 1, color: Surface.hairlineTop, radius: Radius.full })
+          .borderRadius(Radius.full)
+          .padding({ left: Space.s4, right: Space.s4, top: Space.s2, bottom: Space.s2 })
+          .position({ bottom: Space.s5, left: '50%' })
+          .translate({ x: '-50%' })
       }
 
       ConfirmDialog({

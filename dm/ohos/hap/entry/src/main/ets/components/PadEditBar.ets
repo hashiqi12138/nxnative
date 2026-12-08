@@ -87,7 +87,7 @@ export struct PadEditBar {
         }
         .padding({ left: Space.s4, right: Space.s4, top: 8, bottom: 8 })
         .backgroundColor(Surface.glassDark)
-        .backgroundBlurStyle(BlurStyle.Thick)
+        .backgroundBlurStyle(BlurStyle.Thick, { colorMode: ThemeColorMode.DARK })
         .borderRadius(Radius.full)
         .border({ width: 1, color: Surface.hairlineTop, radius: Radius.full })
         .shadow({ radius: 20, color: 'rgba(0,0,0,0.50)', offsetX: 0, offsetY: 6 })

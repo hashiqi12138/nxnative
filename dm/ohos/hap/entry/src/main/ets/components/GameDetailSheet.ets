@@ -6,7 +6,7 @@
  * build lock card + compact metadata). Portrait stacks cleanly into a single scrollable sheet.
  */
 
-import { Bg, Surface, Text as TextToken, Semantic, Platform, CoverPalette, Space, Font, Radius, Z, Size } from '../theme/Tokens';
+import { Bg, Surface, Control, Text as TextToken, Semantic, Platform, CoverPalette, Space, Font, Radius, Z, Size } from '../theme/Tokens';
 import { GameEntry, humanSize, displayName, isSwitch2, imageUriFor } from '../pages/GameLibrary';
 import { PerfRecord, ms, pct, sceneLabel } from '../pages/GamePerf';
 
@@ -36,6 +36,7 @@ export struct GameDetailSheet {
   @Prop saveNote: string = '';
 
   @State private coverFailed: boolean = false;
+  @State private showAdvanced: boolean = false;
 
   private facts(): Fact[] {
     const g: GameEntry | null = this.game;
@@ -44,8 +45,16 @@ export struct GameDetailSheet {
     out.push({ label: '平台', value: isSwitch2(g.titleId) ? 'Switch 2 (Ounce)' : 'Switch 1' });
     out.push({ label: '大小', value: humanSize(g.sizeBytes) });
     if (this.version.length > 0) out.push({ label: '版本', value: this.version });
-    out.push({ label: '数据包', value: g.stamp.length > 0 ? g.stamp.substring(0, 12) : '未知' });
     out.push({ label: '状态', value: g.hasData ? '可运行' : '数据不完整' });
+    return out;
+  }
+
+  private advancedFacts(): Fact[] {
+    const g: GameEntry | null = this.game;
+    if (g === null) return [];
+    const out: Fact[] = [];
+    out.push({ label: 'Title ID', value: g.titleId });
+    out.push({ label: '数据包', value: g.stamp.length > 0 ? g.stamp.substring(0, 12) : '未知' });
     const p: PerfRecord | null = g.perf;
     if (p !== null) {
       out.push({ label: '测量场景', value: sceneLabel(p) });
@@ -291,61 +300,8 @@ export struct GameDetailSheet {
         .width('100%')
       }
 
-      // Build Lock Card
-      if (g.hasData) {
-        Column({ space: Space.s2 }) {
-          Row({ space: Space.s2 }) {
-            Column({ space: 2 }) {
-              Text('锁定这个构建')
-                .fontSize(Font.label)
-                .fontWeight(FontWeight.Medium)
-                .fontColor(TextToken.primary)
-                .width('100%')
-              Text(g.kept
-                ? '已锁定：host 更新不会重建它，保持当前可玩状态。'
-                : '未锁定：host 更新后重新构建可带上新修复。')
-                .fontSize(Font.caption)
-                .fontColor(TextToken.tertiary)
-                .width('100%')
-            }
-            .layoutWeight(1)
-            .alignItems(HorizontalAlign.Start)
-
-            Toggle({ type: ToggleType.Switch, isOn: g.kept })
-              .selectedColor(Semantic.warning)
-              .onChange((on: boolean) => this.onKeptChange(on))
-          }
-          .width('100%')
-
-          if (g.stale && !g.kept) {
-            Row({ space: Space.s2 }) {
-              Text('构建早于当前 host')
-                .fontSize(Font.caption)
-                .fontColor(Semantic.warning)
-                .layoutWeight(1)
-              Button('重新构建')
-                .fontSize(Font.caption)
-                .fontColor(Semantic.accent)
-                .backgroundColor(Semantic.accentSoft)
-                .borderRadius(Radius.full)
-                .height(28)
-                .padding({ left: 12, right: 12 })
-                .onClick(() => this.onRebuild())
-            }
-            .width('100%')
-            .padding({ top: 6 })
-            .border({ width: { top: 1 }, color: Surface.hairlineSoft })
-          }
-        }
-        .width('100%')
-        .padding(Space.s3)
-        .backgroundColor(Bg.card)
-        .borderRadius(Radius.md)
-        .border({ width: 1, color: Surface.hairlineSoft })
-      }
-
-      // Compact Metadata Table
-      Column({ space: 6 }) {
+      // Compact Metadata Table (essential facts only)
+      Column({ space: 8 }) {
         ForEach(this.facts(), (f: Fact) => {
           Row() {
             Text(f.label)
@@ -355,7 +311,7 @@ export struct GameDetailSheet {
               .textAlign(TextAlign.Start)
             Text(f.value)
               .fontSize(Font.caption)
-              .fontColor(TextToken.secondary)
+              .fontColor(TextToken.primary)
               .layoutWeight(1)
               .textAlign(TextAlign.End)
               .maxLines(1)
@@ -366,11 +322,93 @@ export struct GameDetailSheet {
       }
       .width('100%')
       .padding(Space.s3)
-      .backgroundColor(Bg.card)
+      .backgroundColor(Control.cardBg)
       .borderRadius(Radius.md)
-      .border({ width: 1, color: Surface.hairlineSoft })
+      .border({ width: 1, color: Control.cardBorder })
 
-      Text('存档保存在独立目录中，删除游戏数据不会影响存档。')
+      // Collapsible Advanced / Build Lock Section
+      Column({ space: Space.s2 }) {
+        Row() {
+          Text('高级与构建选项')
+            .fontSize(Font.caption)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(TextToken.secondary)
+          Blank()
+          Text(this.showAdvanced ? '收起 ▲' : '展开 ▼')
+            .fontSize(Font.micro)
+            .fontColor(TextToken.tertiary)
+        }
+        .width('100%')
+        .onClick(() => { this.showAdvanced = !this.showAdvanced; })
+
+        if (this.showAdvanced) {
+          if (g.hasData) {
+            Row({ space: Space.s2 }) {
+              Column({ space: 2 }) {
+                Text('锁定当前构建')
+                  .fontSize(Font.caption)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(TextToken.primary)
+                  .width('100%')
+                Text(g.kept ? '已锁定：host 更新不覆盖' : '未锁定：更新后可重建')
+                  .fontSize(Font.micro)
+                  .fontColor(TextToken.tertiary)
+                  .width('100%')
+              }
+              .layoutWeight(1)
+              .alignItems(HorizontalAlign.Start)
+
+              Toggle({ type: ToggleType.Switch, isOn: g.kept })
+                .selectedColor(Semantic.warning)
+                .onChange((on: boolean) => this.onKeptChange(on))
+            }
+            .width('100%')
+            .padding({ top: 6 })
+            .border({ width: { top: 1 }, color: Surface.hairlineSoft })
+
+            if (g.stale && !g.kept) {
+              Row({ space: Space.s2 }) {
+                Text('构建早于当前 host')
+                  .fontSize(Font.micro)
+                  .fontColor(Semantic.warning)
+                  .layoutWeight(1)
+                Button('重新构建')
+                  .fontSize(Font.micro)
+                  .fontColor(Semantic.accent)
+                  .backgroundColor(Semantic.accentSoft)
+                  .borderRadius(Radius.full)
+                  .height(26)
+                  .padding({ left: 10, right: 10 })
+                  .onClick(() => this.onRebuild())
+              }
+              .width('100%')
+            }
+          }
+
+          ForEach(this.advancedFacts(), (f: Fact) => {
+            Row() {
+              Text(f.label)
+                .fontSize(Font.micro)
+                .fontColor(TextToken.tertiary)
+                .width(72)
+              Text(f.value)
+                .fontSize(Font.micro)
+                .fontColor(TextToken.secondary)
+                .layoutWeight(1)
+                .textAlign(TextAlign.End)
+                .maxLines(1)
+            }
+            .width('100%')
+          }, (f: Fact) => f.label)
+        }
+      }
+      .width('100%')
+      .padding(Space.s3)
+      .backgroundColor(Control.cardBgMuted)
+      .borderRadius(Radius.md)
+      .border({ width: 1, color: Control.cardBorder })
+
+      Text('存档独立存放，删除游戏数据不会影响存档。')
         .fontSize(Font.micro)
         .fontColor(TextToken.tertiary)
         .width('100%')
@@ -449,7 +487,7 @@ export struct GameDetailSheet {
         .height(this.landscape ? '84%' : undefined)
         .padding({ left: Space.s5, right: Space.s5, top: Space.s3, bottom: Space.s4 })
         .backgroundColor(Surface.glassDark)
-        .backgroundBlurStyle(BlurStyle.Thick)
+        .backgroundBlurStyle(BlurStyle.Thick, { colorMode: ThemeColorMode.DARK })
         .borderRadius(this.landscape ? Radius.lg : { topLeft: Radius.lg, topRight: Radius.lg })
         .border({ width: 1, color: Surface.hairlineTop, radius: Radius.lg })
         .shadow({ radius: 32, color: 'rgba(0,0,0,0.55)', offsetX: 0, offsetY: 12 })

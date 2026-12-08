@@ -72,7 +72,7 @@ export struct ConfirmDialog {
         .constraintSize({ maxWidth: Size.dialogWidth })
         .padding(Space.s5)
         .backgroundColor(Surface.glassDark)
-        .backgroundBlurStyle(BlurStyle.Thick)
+        .backgroundBlurStyle(BlurStyle.Thick, { colorMode: ThemeColorMode.DARK })
         .borderRadius(Radius.lg)
         .border({ width: 1, color: Surface.hairlineTop, radius: Radius.lg })
         .shadow({ radius: 32, color: 'rgba(0,0,0,0.55)', offsetX: 0, offsetY: 12 })

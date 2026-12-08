@@ -1,11 +1,10 @@
 /*
- * CrashRecoveryCard.ets — non-blocking post-crash banner for LibraryPage (P0).
+ * CrashRecoveryCard.ets — compact floating post-crash pill for LibraryPage.
  *
- * Shown on next boot when detectUnackedCrash() finds an unacknowledged crash.txt / crash_last.txt.
- * Offers 1-tap diagnostic report export/upload or dismissal.
+ * Anchored unobtrusively without spanning the full screen width or pushing the game grid down.
  */
 
-import { Text as TextToken, Semantic, Space, Font, Radius } from '../theme/Tokens';
+import { Surface, Text as TextToken, Semantic, Space, Font, Radius } from '../theme/Tokens';
 import { CrashInfo } from '../common/DiagReport';
 
 @Component
@@ -17,31 +16,33 @@ export struct CrashRecoveryCard {
   build() {
     if (this.crash !== null) {
       Row({ space: Space.s3 }) {
-        Column({ space: 2 }) {
-          Text('检测到上次游戏异常退出')
-            .fontSize(Font.label)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(Semantic.warning)
-            .width('100%')
-            .textAlign(TextAlign.Start)
-          Text(this.crash.summary)
+        Circle({ width: 8, height: 8 })
+          .fill(Semantic.warning)
+
+        Column({ space: 1 }) {
+          Text(`异常退出 · ${this.crash.gameName || this.crash.titleId}`)
             .fontSize(Font.caption)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(TextToken.primary)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(this.crash.signal ? `${this.crash.signal} ${this.crash.pc}` : '可导出存档与现场日志')
+            .fontSize(Font.micro)
             .fontColor(TextToken.secondary)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .width('100%')
-            .textAlign(TextAlign.Start)
         }
-        .layoutWeight(1)
+        .constraintSize({ maxWidth: 220 })
         .alignItems(HorizontalAlign.Start)
 
         Button('上报 / 导出')
           .fontSize(Font.caption)
+          .fontWeight(FontWeight.Medium)
           .fontColor(TextToken.inverse)
           .backgroundColor(Semantic.warning)
           .borderRadius(Radius.full)
-          .height(32)
-          .padding({ left: 12, right: 12 })
+          .height(28)
+          .padding({ left: 10, right: 10 })
           .onClick(() => this.onExport())
 
         Button('忽略')
@@ -49,16 +50,16 @@ export struct CrashRecoveryCard {
           .fontColor(TextToken.secondary)
           .backgroundColor('rgba(255,255,255,0.08)')
           .borderRadius(Radius.full)
-          .height(32)
+          .height(28)
           .padding({ left: 10, right: 10 })
           .onClick(() => this.onDismiss())
       }
-      .width('100%')
-      .padding({ left: Space.s4, right: Space.s4, top: Space.s2, bottom: Space.s2 })
-      .margin({ left: Space.s6, right: Space.s6, top: Space.s2 })
-      .backgroundColor('rgba(245,158,11,0.14)')
-      .border({ width: 1, color: 'rgba(245,158,11,0.45)', radius: Radius.md })
-      .borderRadius(Radius.md)
+      .padding({ left: Space.s3, right: Space.s2, top: 6, bottom: 6 })
+      .backgroundColor(Surface.glassDark)
+      .backgroundBlurStyle(BlurStyle.Thin, { colorMode: ThemeColorMode.DARK })
+      .border({ width: 1, color: 'rgba(245,158,11,0.42)', radius: Radius.full })
+      .borderRadius(Radius.full)
+      .shadow({ radius: 18, color: 'rgba(0,0,0,0.45)', offsetX: 0, offsetY: 6 })
     }
   }
 }

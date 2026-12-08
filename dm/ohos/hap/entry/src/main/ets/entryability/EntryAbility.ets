@@ -1,4 +1,4 @@
-import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
+import { AbilityConstant, UIAbility, Want, appRecovery } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
 import { fileIo as fs } from '@kit.CoreFileKit';
@@ -22,6 +22,15 @@ interface DiagMarker {
 export default class EntryAbility extends UIAbility {
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(0x0000, 'dmhost', 'Ability onCreate');
+    try {
+      appRecovery.enableAppRecovery(
+        appRecovery.RestartFlag.ALWAYS_RESTART,
+        appRecovery.SaveOccasionFlag.SAVE_WHEN_ERROR,
+        appRecovery.SaveModeFlag.SAVE_WITH_FILE
+      );
+    } catch (e) {
+      hilog.warn(0x0000, 'dmhost', 'enableAppRecovery skipped');
+    }
     this.recordRestartState(want);
     this.runAgentCommand(want);
   }

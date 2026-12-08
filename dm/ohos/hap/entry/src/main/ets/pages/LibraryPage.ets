@@ -165,13 +165,13 @@ struct LibraryPage {
     }
     this.columns = cols;
 
-    const side: number = Space.s5;
-    const gap: number = 18;
+    const side: number = Space.s6;
+    const gap: number = 22;
     const usableW: number = w - side * 2;
     const fromWidth: number = (usableW - gap * (cols - 1)) / cols;
-    // Keep covers crisp & proportional on 20:9 phone landscape (842x373 -> 4 cols, ~160vp covers)
-    const maxCover: number = this.landscape && h < 480 ? 168 : 220;
-    this.coverSize = Math.floor(Math.max(96, Math.min(fromWidth, maxCover)));
+    // Spacious, showcase-grade cover sizing on both landscape phones and tablets
+    const maxCover: number = this.landscape && h < 480 ? 188 : 228;
+    this.coverSize = Math.floor(Math.max(108, Math.min(fromWidth, maxCover)));
   }
 
   private cells(): Cell[] {
@@ -688,7 +688,7 @@ struct LibraryPage {
     .padding({ left: Space.s4, right: Space.s4, top: 10, bottom: 10 })
     .margin({ left: Space.s5, right: Space.s5, top: Space.s2 })
     .backgroundColor(Surface.glassCard)
-    .backgroundBlurStyle(BlurStyle.Thin)
+    .backgroundBlurStyle(BlurStyle.Thin, { colorMode: ThemeColorMode.DARK })
     .borderRadius(Radius.lg)
     .border({ width: 1, color: Surface.hairlineTop, radius: Radius.lg })
   }
@@ -726,12 +726,6 @@ struct LibraryPage {
           showTabs: true,
           downloadActive: this.remoteBusy,
           onTabChange: (tab: string) => {
-            if (tab === 'gallery') {
-              router.pushUrl({ url: 'pages/GalleryPage' }).catch(() => {
-                this.showToast('无法打开图库');
-              });
-              return;
-            }
             this.activeTab = tab;
           },
           onAdd: () => this.pickPack(),
@@ -747,29 +741,6 @@ struct LibraryPage {
           ImportBanner({ percent: this.importPct, gameName: this.importName })
         } else if (this.remoteBusy && this.remotePct > 0) {
           ImportBanner({ percent: this.remotePct, gameName: this.remoteName })
-        }
-
-        // Post-crash recovery banner (from DiagReport / CrashRecoveryCard)
-        if (this.lastCrash !== null && this.activeTab === 'library') {
-          CrashRecoveryCard({
-            crash: this.lastCrash,
-            onExport: () => {
-              if (this.lastCrash !== null) {
-                const tid: string = this.lastCrash.titleId;
-                const hit: GameEntry | undefined = this.games.find((g: GameEntry): boolean => g.titleId === tid);
-                this.reportTitleId = tid;
-                this.reportGameName = hit !== undefined ? displayName(hit) : tid;
-                this.reportVisible = true;
-              }
-            },
-            onDismiss: () => {
-              const ctx = this.getUIContext().getHostContext() as common.Context | undefined;
-              if (this.lastCrash !== null) {
-                ackCrash(ctx, this.lastCrash).then(() => {});
-              }
-              this.lastCrash = null;
-            }
-          })
         }
 
         if (this.activeTab === 'downloads') {
@@ -806,14 +777,38 @@ struct LibraryPage {
           .layoutWeight(1)
           .justifyContent(FlexAlign.Center)
         } else {
-          if (this.focusedGame() !== null) {
-            this.heroStrip(this.focusedGame() as GameEntry)
-          }
           this.grid()
         }
       }
       .width('100%')
       .height('100%')
+
+      // Compact floating post-crash recovery pill (bottom-right, never spans full width or crowds the grid)
+      if (this.lastCrash !== null && this.activeTab === 'library') {
+        Row() {
+          CrashRecoveryCard({
+            crash: this.lastCrash,
+            onExport: () => {
+              if (this.lastCrash !== null) {
+                const tid: string = this.lastCrash.titleId;
+                const hit: GameEntry | undefined = this.games.find((g: GameEntry): boolean => g.titleId === tid);
+                this.reportTitleId = tid;
+                this.reportGameName = hit !== undefined ? displayName(hit) : tid;
+                this.reportVisible = true;
+              }
+            },
+            onDismiss: () => {
+              const ctx = this.getUIContext().getHostContext() as common.Context | undefined;
+              if (this.lastCrash !== null) {
+                ackCrash(ctx, this.lastCrash).then(() => {});
+              }
+              this.lastCrash = null;
+            }
+          })
+        }
+        .position({ right: Space.s5, bottom: Space.s4 })
+        .zIndex(Z.sticky)
+      }
 
       if (this.toast.length > 0) {
         Text(this.toast)
@@ -994,11 +989,11 @@ struct LibraryPage {
       }, (cell: Cell, _index: number) => cell.isAdd ? 'add' : this.cellKey(cell.game as GameEntry))
     }
     .columnsTemplate(this.columnsTemplate())
-    .columnsGap(18)
-    .rowsGap(18)
+    .columnsGap(22)
+    .rowsGap(22)
     .width('100%')
     .layoutWeight(1)
-    .padding({ left: Space.s5, right: Space.s5, top: Space.s3, bottom: Space.s5 })
+    .padding({ left: Space.s6, right: Space.s6, top: Space.s4, bottom: Space.s6 })
     .scrollBar(BarState.Auto)
   }
 

@@ -1921,11 +1921,6 @@ struct Index {
           .fontColor('#808080')
           .align(Alignment.BottomStart)
           .margin({ left: 12, bottom: 8 })
-          .onClick(() => {
-            router.pushUrl({ url: 'pages/GalleryPage' }).catch((e: Error) => {
-              dmhost.log(`gallery: ${e.message}`);
-            });
-          })
       }
 
       // Slim floating Pad Editor toolbar (above Canvas, zero coordinate hit-test hack)

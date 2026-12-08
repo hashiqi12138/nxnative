@@ -12,14 +12,14 @@ export class Bg {
   static readonly card: string = '#162033';
   static readonly cardHover: string = '#1E2D45';
   static readonly overlay: string = 'rgba(4,7,14,0.76)';
-  static readonly drawerGlass: string = 'rgba(11,15,23,0.84)';
+  static readonly drawerGlass: string = 'rgba(10,14,24,0.90)';
   static readonly oledBlack: string = '#000000';
 }
 
 export class Surface {
   static readonly glassBar: string = 'rgba(8,12,20,0.68)';
   static readonly glassLight: string = 'rgba(22,32,51,0.68)';
-  static readonly glassDark: string = 'rgba(8,12,20,0.82)';
+  static readonly glassDark: string = 'rgba(10,15,26,0.90)';
   static readonly glassCard: string = 'rgba(17,24,39,0.78)';
   static readonly hairlineTop: string = 'rgba(255,255,255,0.14)';
   static readonly hairlineSoft: string = 'rgba(255,255,255,0.08)';
@@ -192,4 +192,17 @@ export class Size {
   static readonly sheetHandleWidth: number = 40;
   static readonly sheetHandleHeight: number = 4;
   static readonly dialogWidth: number = 480;
+}
+
+/** Unified surface, chip, and card recipes shared across Library, Gallery, Detail, and Settings. */
+export class Control {
+  static readonly pillBg: string = 'rgba(255,255,255,0.06)';
+  static readonly pillBgHover: string = 'rgba(255,255,255,0.11)';
+  static readonly pillBorder: string = 'rgba(255,255,255,0.12)';
+  static readonly cardBg: string = 'rgba(17,24,39,0.72)';
+  static readonly cardBgMuted: string = 'rgba(12,18,32,0.58)';
+  static readonly cardBorder: string = 'rgba(255,255,255,0.10)';
+  static readonly sectionBg: string = 'rgba(17,24,39,0.64)';
+  static readonly railActiveBg: string = 'rgba(56,189,248,0.14)';
+  static readonly railActiveBorder: string = 'rgba(56,189,248,0.36)';
 }

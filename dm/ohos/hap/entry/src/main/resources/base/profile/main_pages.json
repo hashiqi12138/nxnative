@@ -2,7 +2,6 @@
   "src": [
     "pages/LibraryPage",
     "pages/Index",
-    "pages/SettingsPage",
-    "pages/GalleryPage"
+    "pages/SettingsPage"
   ]
 }

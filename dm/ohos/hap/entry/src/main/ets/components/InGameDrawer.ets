@@ -335,7 +335,7 @@ export struct InGameDrawer {
         .width(320)
         .height('100%')
         .backgroundColor(Bg.drawerGlass)
-        .backgroundBlurStyle(BlurStyle.Thick)
+        .backgroundBlurStyle(BlurStyle.Thick, { colorMode: ThemeColorMode.DARK })
         .border({ width: { left: 1 }, color: Surface.hairlineTop })
         .transition(TransitionEffect.move(TransitionEdge.END)
           .animation({ duration: 200, curve: Curve.FastOutSlowIn }))
