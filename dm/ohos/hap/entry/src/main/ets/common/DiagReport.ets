@@ -468,11 +468,31 @@ export async function createDiagnosticBundle(
       }
     }
 
-    // Optional frame-history export (async worker thread, stays outside the zip so zip stays lightweight)
+    // Optional frame-history export: wait for native dumpFrames() worker to write frames.json
+    // before zipping, so recent gameplay timeline frames are never truncated mid-export.
+    // Move the 184 MB raw ring.rgba to a sibling file if present so the uploaded .zip stays ~5 MB.
     if (opts.inGame && opts.includeFrames) {
       const framesDir: string = `${dir}/frames`;
       try { fs.mkdirSync(framesDir); } catch (_e) { /* exists */ }
-      try { dmhost.dumpFrames(framesDir); } catch (_e) { /* ok */ }
+      try {
+        dmhost.dumpFrames(framesDir);
+        const doneFile: string = `${framesDir}/frames.json`;
+        const deadline: number = Date.now() + 4500;
+        while (Date.now() < deadline) {
+          let ready: boolean = false;
+          try { ready = fs.accessSync(doneFile); } catch (_e) { ready = false; }
+          if (ready) break;
+          await new Promise<void>((resolve: () => void) => {
+            setTimeout(() => resolve(), 50);
+          });
+        }
+        const ringFile: string = `${framesDir}/ring.rgba`;
+        try {
+          if (fs.accessSync(ringFile)) {
+            fs.renameSync(ringFile, `${dir}_ring.rgba`);
+          }
+        } catch (_e) { /* optional */ }
+      } catch (_e) { /* ok */ }
     }
 
     const bi: BuildInfo = getBuildInfo();

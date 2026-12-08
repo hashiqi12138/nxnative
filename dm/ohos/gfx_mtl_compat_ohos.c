@@ -227,10 +227,14 @@ void nvn_cap_present(const tex_t *t, const int crop[4]) { (void)t; (void)crop; }
 void nvn_cap_queue(uint64_t serial, int waits) { (void)serial; (void)waits; }
 
 // ---- dirty-tracking wrappers (the core lives in nvn_dirty.c; these are the backend's retirement / defrag hooks) ----
+// Must route through dm_guest_write_prepare (nvn_dirty.c prep_write) rather than raw mprotect(RW):
+// raw mprotect(RW) flips the kernel VMA writable while leaving nvn_dirty's page state at PG_PROT,
+// so later CPU writes never fault and vk_pools_sync_() permanently stops syncing those pages in
+// copied pools (causing strobing black/corrupted frames once vk_tex_sweep/img_drop runs).
+extern void dm_guest_write_prepare(void *addr, size_t len);
 void nvn_dirty_release(const void *addr, size_t len) {
     if (!len) return;
-    uintptr_t a = (uintptr_t)addr, p = a & ~(uintptr_t)4095, e = (a + len + 4095) & ~(uintptr_t)4095;
-    mprotect((void *)p, e - p, PROT_READ | PROT_WRITE);   // retirement restores RW (the fault handler also restores on write)
+    dm_guest_write_prepare((void *)addr, len);
 }
 uint64_t nvn_dirty_released(void) { return 0; }
 int nvn_dirty_runs(void) { return 0; }

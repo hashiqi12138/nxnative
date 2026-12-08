@@ -23,7 +23,7 @@ const SYMPTOMS: string[] = ['闪退/崩溃', '黑屏/无画面', '花屏/着色�
 
 @Component
 export struct ReportSheet {
-  @Prop visible: boolean = false;
+  @Prop @Watch('onVisibleChange') visible: boolean = false;
   @Prop titleId: string = '';
   @Prop gameName: string = '';
   @Prop inGame: boolean = true;
@@ -33,11 +33,19 @@ export struct ReportSheet {
   @State note: string = '';
   @State includeSave: boolean = true;
   @State includeShaders: boolean = true;
-  @State includeFrames: boolean = false;
+  @State includeFrames: boolean = true;
   @State busy: boolean = false;
   @State statusMsg: string = '';
   @State lastZipPath: string = '';
   @State diagCode: string = '';
+
+  private onVisibleChange(): void {
+    if (this.visible) {
+      this.lastZipPath = '';
+      this.diagCode = '';
+      this.statusMsg = '';
+    }
+  }
 
   private async ensureBundle(): Promise<ReportResult | null> {
     const ctx = this.getUIContext().getHostContext() as common.Context | undefined;
@@ -103,6 +111,7 @@ export struct ReportSheet {
     if (up.ok) {
       this.diagCode = up.code.length > 0 ? up.code : '已上传';
       this.statusMsg = `上传成功！诊断码：${this.diagCode}`;
+      this.lastZipPath = '';
       promptAction.showToast({ message: `上传成功，诊断码 ${this.diagCode}`, duration: 3500 });
     } else {
       this.statusMsg = '上传失败：' + up.error;

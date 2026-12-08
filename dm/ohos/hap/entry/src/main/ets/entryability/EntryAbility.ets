@@ -167,12 +167,14 @@ export default class EntryAbility extends UIAbility {
         connectTimeout: 15000,
         readTimeout: 60000,
       });
-      if (resp.responseCode !== 200 || !(resp.result instanceof ArrayBuffer)) {
+      if (resp.responseCode !== 200) {
         throw new Error(`download failed: HTTP ${resp.responseCode}`);
       }
       const f = fs.openSync(dest, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
       try {
-        fs.writeSync(f.fd, resp.result as ArrayBuffer);
+        if (resp.result instanceof ArrayBuffer && resp.result.byteLength > 0) {
+          fs.writeSync(f.fd, resp.result as ArrayBuffer);
+        }
       } finally {
         fs.closeSync(f);
       }
