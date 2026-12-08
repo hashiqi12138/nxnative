@@ -1799,7 +1799,22 @@ def extract_dump(ex, name, src, app, total=None):   # one version of a dump fold
     return dst
 
 
-def packed_romfs(repo, game, app):
+TRINITY_SCRIPT = Path('script/lua/bin/release/main/main.blua')
+TRINITY_DESCRIPTOR = Path('arc/data.trpfd')
+
+
+def trinity_refresh_matched(patched):
+    match_log = patched / 'main.match.tsv'
+    if not match_log.is_file():
+        return False
+    for line in match_log.read_text().splitlines():
+        fields = line.split('\t')
+        if len(fields) >= 3 and fields[:2] == ['patch', 'Trinity 60 fps refresh rate'] and fields[2].startswith('0x'):
+            return True
+    return False
+
+
+def packed_romfs(repo, game, app, *, trinity_overlay=None):
     source = rfs.source(game)
     profile = repo / 'dm/games' / f'{app:016X}'
     defaults = profile / 'romfs_defaults'
@@ -1813,6 +1828,10 @@ def packed_romfs(repo, game, app):
     main = game / 'ExeFS/main'
     redengine_scripts = (app == 0x040012F028BC2000 and main.is_file() and build_id(main) == redengine3_defaults.MAIN
                          and rfs.is_image(source) and redengine3_defaults.matches(source))
+    trinity_scripts = (trinity_overlay is not None and rfs.is_image(source)
+                       and (source / 'arc/data.trpfs').is_file() and (source / TRINITY_DESCRIPTOR).is_file()
+                       and not (source / TRINITY_SCRIPT).exists()
+                       and not (source / 'config/trinity_config/data.trowc').exists())
     for name, adapter, path in (('feral_defaults.tsv', feral_defaults, feral_defaults.PATH),
                                 ('kt_defaults.tsv', kt_defaults, kt_defaults.PATH),
                                 ('ini_defaults.tsv', ini_defaults, None),
@@ -1823,7 +1842,7 @@ def packed_romfs(repo, game, app):
         if rules.is_file():
             break
     else:
-        if not files and not redengine_layout and not redengine_scripts:
+        if not files and not redengine_layout and not redengine_scripts and not trinity_scripts:
             return source
         adapter, path = None, None
     # The title can have a provisional profile. Keep its native defaults with the title's build inputs in the repository.
@@ -1840,6 +1859,9 @@ def packed_romfs(repo, game, app):
     if redengine_scripts:
         input_files.append(Path(redengine3_defaults.__file__))
         generated_paths.append(redengine3_defaults.TYPE_ROOT)
+    if trinity_scripts:
+        input_files.extend(repo / 'dm/gfx/tools' / name for name in ('trinity_steps.py', 'shader_split.py'))
+        generated_paths.extend(p.as_posix() for p in (TRINITY_DESCRIPTOR, TRINITY_SCRIPT))
     inputs = fingerprint(source_id, [p.as_posix() for p in relpaths] + generated_paths, ('files', input_files))
     if dst.is_file() and reused(stamp, fingerprint(inputs, romfs_image.file_identity(dst))) is not None:
         return rfs.Path(dst)
@@ -1847,6 +1869,13 @@ def packed_romfs(repo, game, app):
     count, paths, changes, additions, script_changes = 0, [], [], [], []
     try:
         image = rfs.Image(source)
+        if trinity_scripts and trinity_overlay is not None:
+            with tempfile.TemporaryDirectory(prefix='trinity-steps-', dir=game) as tmp:
+                overlay = Path(tmp)
+                trinity_overlay(source, overlay)
+                if (overlay / TRINITY_SCRIPT).is_file():
+                    script_changes.append((image.find(TRINITY_DESCRIPTOR.as_posix()), (overlay / TRINITY_DESCRIPTOR).read_bytes()))
+                    additions.append((TRINITY_SCRIPT, (overlay / TRINITY_SCRIPT).read_bytes()))
         if redengine_scripts:
             script_changes = redengine3_defaults.script_changes(source, image)
             options_path = source / commandline
@@ -1914,6 +1943,13 @@ def packed_romfs(repo, game, app):
             romfs_image.replace_file(rfs.Image(staged), key, updated)
         for relative, data in additions:
             image = rfs.Image(staged)
+            if relative == TRINITY_SCRIPT and trinity_scripts:
+                for directory in reversed(relative.parents):
+                    try:
+                        image.find(directory.as_posix())
+                    except FileNotFoundError:
+                        romfs_image.add_directory(image, image.find(directory.parent.as_posix()), directory.name)
+                        image = rfs.Image(staged)
             parent = image.find(relative.parent.as_posix())
             romfs_image.add_file(image, parent, relative.name, data)
         if redengine_scripts:
@@ -2704,8 +2740,15 @@ def set_keys(g, changes, section, edit=None):
 
 def provisional_prep(py, repo, env, logs, g):
     """What a provisional profile needs before a Mac host can be built for it: the shader tables (empty until a shader split fills them; an older provisional profile may lack some),
-    which the host and build_ipa.sh read"""
+    which the host and build_ipa.sh read. A repository manifest-only folder (dm/games/<id>/pso_manifest.tsv.gz) seeds the provisional profile when it has no recorded rows yet."""
+    repo_manifest = repo / 'dm/games' / g.id / 'pso_manifest.tsv.gz'
+    if repo_manifest.is_file() and g.dir.resolve() != repo_manifest.parent.resolve() and not g.table('pso_manifest.tsv.gz').is_file():
+        plain = g.table('pso_manifest.tsv')
+        if not plain.is_file() or not any(l.strip() and not l.lstrip().startswith('#') for l in plain.read_text(encoding='utf-8', errors='replace').splitlines()):
+            shutil.copyfile(repo_manifest, g.table('pso_manifest.tsv.gz'))
+            plain.unlink(missing_ok=True)
     for n, text in EMPTY_TABLES.items():
+        if n == 'pso_manifest.tsv' and g.table('pso_manifest.tsv.gz').is_file(): continue
         if not g.table(n).exists(): g.table(n).write_text(text)
 
 
@@ -4626,7 +4669,13 @@ def _main(args, cleanup):
     jit = uses_jit(game / 'ExeFS')
     if jit and not mac and not mac_pack: capture_jit(py, repo, game, patched, work, env, logs, g)   # the iPhone runs no code made at run time: it serves the plugin's output from an image
     env_file = build_env_file(work, args.env_file or DM_ENV_FILE, motion)
-    romfs = packed_romfs(repo, game, app)
+    def make_trinity_overlay(source, overlay):
+        assert oodle is not None
+        log = logs / 'trinity_steps.log'
+        if run([py, repo / 'dm/gfx/tools/trinity_steps.py', source, overlay], log, env=dict(env, **oodle()), fatal=False):
+            raise ValueError(f'could not prepare the Trinity movement script (see {log})')
+    trinity_overlay = make_trinity_overlay if gfx == 'nvn' and oodle and trinity_refresh_matched(patched) else None
+    romfs = packed_romfs(repo, game, app, trinity_overlay=trinity_overlay)
     if not motion: say('motion (gyro): off, DM_MOTION=0 is built in (on the iPhone, DM_MOTION=1 in the app\'s Documents/env.txt turns it back on)')
     discovered = {}
     if provisional and not PROGRAM_INDEX and getattr(args, 'in_programs', None) is None and not g.get('programs', ''):
