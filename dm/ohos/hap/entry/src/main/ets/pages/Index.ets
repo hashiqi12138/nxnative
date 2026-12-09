@@ -27,7 +27,8 @@ import { PadEditBar } from '../components/PadEditBar';
 import { DiagHud } from '../components/DiagHud';
 import { ReportSheet } from '../components/ReportSheet';
 import { exitToLibrary as runExitToLibrary } from '../common/ExitFlow';
-import { padBitFor } from './ControllerProbe';
+import { padBitFor, PAD_KEY_MODE } from './ControllerProbe';
+import { inputDevice } from '@kit.InputKit';
 import { Bg, Surface, Text as TextToken, Semantic, Space, Font, Radius, Size, Z } from '../theme/Tokens';
 import { vibrator } from '@kit.SensorServiceKit';
 import { http } from '@kit.NetworkKit';
@@ -125,7 +126,15 @@ struct Index {
   private fingerButtons: Map<number, number> = new Map();
   private lsOwner: number = -1;
   private rsOwner: number = -1;
-  private keyBits: number = 0;   // keyboard bits live apart from touch bits; pushPad ORs both
+  private keyBits: number = 0;   // keyboard + physical gamepad button bits; pushPad ORs with touch/hat/triggers
+  private physLx: number = 0;
+  private physLy: number = 0;
+  private physRx: number = 0;
+  private physRy: number = 0;
+  private physHatBits: number = 0;
+  private physTrigBits: number = 0;
+  private axisProbeSeen: Set<number> = new Set<number>();
+  private padDeviceChangeCb?: Callback<inputDevice.DeviceListener>;
   // The overlay draws the pad on a Canvas above the surface. CanvasRenderingContext2D/RenderingContextSettings are global declarations.
   private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(new RenderingContextSettings(true));
 
@@ -331,7 +340,7 @@ struct Index {
     if (this.dumpTimer >= 0) { clearInterval(this.dumpTimer); this.dumpTimer = -1; }
     if (this.idleTimer >= 0) { clearTimeout(this.idleTimer); this.idleTimer = -1; }
     this.padButtons = 0;
-    this.keyBits = 0;
+    this.clearPhysicalPadState(false);
     this.lx = 0;
     this.ly = 0;
     this.rx = 0;
@@ -354,6 +363,7 @@ struct Index {
     this.rootChosen = root;
     this.showLauncher = false;
     this.isGame = true;
+    this.requestPadFocus();
     this.status = 'dm: game';
     dmhost.log(`launch: ${titleId} from ${root}`);
     this.loadPadConfig(root);
@@ -760,8 +770,24 @@ struct Index {
    * a button or a stick already funnels through this call (measured before: padButtons updated but nothing
    * redrew, so a press looked identical to no press).
    */
+  private clearPhysicalPadState(push: boolean): void {
+    this.keyBits = 0;
+    this.physLx = 0;
+    this.physLy = 0;
+    this.physRx = 0;
+    this.physRy = 0;
+    this.physHatBits = 0;
+    this.physTrigBits = 0;
+    if (push) this.pushPad();
+  }
+
   private pushPad(): void {
-    dmhost.setPad(this.padButtons | this.keyBits, this.lx, this.ly, this.rx, this.ry);
+    const buttons: number = this.padButtons | this.keyBits | this.physHatBits | this.physTrigBits;
+    const lx: number = Math.abs(this.physLx) >= Math.abs(this.lx) ? this.physLx : this.lx;
+    const ly: number = Math.abs(this.physLy) >= Math.abs(this.ly) ? this.physLy : this.ly;
+    const rx: number = Math.abs(this.physRx) >= Math.abs(this.rx) ? this.physRx : this.rx;
+    const ry: number = Math.abs(this.physRy) >= Math.abs(this.ry) ? this.physRy : this.ry;
+    dmhost.setPad(buttons, lx, ly, rx, ry);
     this.drawPad();
   }
 
@@ -818,15 +844,38 @@ struct Index {
     }).catch(() => {});
   }
 
+  private requestPadFocus(): void {
+    try {
+      this.getUIContext().getFocusController().requestFocus('dm_pad_root');
+    } catch (e) {}
+  }
+
   aboutToAppear(): void {
     this.loadAppAudioPrefs();
     this.dumpTimer = setInterval(() => this.pollFrameRequest(), 1000);
+    try {
+      this.padDeviceChangeCb = (ev: inputDevice.DeviceListener) => {
+        if (ev.type === 'remove') {
+          this.clearPhysicalPadState(true);
+          this.physicalPadDim = false;
+          this.drawPad();
+        }
+        dmhost.log(`input device ${ev.type}: id=${ev.deviceId}`);
+      };
+      inputDevice.on('change', this.padDeviceChangeCb);
+    } catch (e) {
+      dmhost.log(`inputDevice listener unavailable: ${e}`);
+    }
   }
 
   aboutToDisappear(): void {
     if (this.fpsTimer >= 0) { clearInterval(this.fpsTimer); this.fpsTimer = -1; }
     if (this.dumpTimer >= 0) { clearInterval(this.dumpTimer); this.dumpTimer = -1; }
     if (this.idleTimer >= 0) { clearTimeout(this.idleTimer); this.idleTimer = -1; }
+    if (this.padDeviceChangeCb !== undefined) {
+      try { inputDevice.off('change', this.padDeviceChangeCb); } catch (e) {}
+      this.padDeviceChangeCb = undefined;
+    }
   }
 
   /**
@@ -1180,6 +1229,10 @@ struct Index {
     // P2.4: a physical gamepad arrives as ordinary key codes, so it feeds the same pad state the virtual one
     // does. OHOS puts its buttons at 2301..2315 and the d-pad at 2012..2015 (measured on the device: Select and
     // Start logged 2311 and 2312); padBitFor maps them to the Switch bits dm_input.h expects.
+    if (key === PAD_KEY_MODE) {
+      if (down && this.isGame) this.quickMenuOpen = !this.quickMenuOpen;
+      return;
+    }
     const padBit: number = padBitFor(key);
     if (padBit !== 0) {
       if (!this.physicalPadDim && down) {
@@ -1194,6 +1247,65 @@ struct Index {
       // Anything else: log it once so an unmapped button can be identified from the device rather than guessed.
       dmhost.log(`key probe: code=${key} down=1`);
     }
+  }
+
+  private axisToStick(val: number): number {
+    const dz: number = Math.max(0.08, this.stickDeadzone);
+    const av: number = Math.abs(val);
+    if (av <= dz) return 0;
+    const scaled: number = Math.min(1.0, (av - dz) / Math.max(0.1, 1.0 - dz));
+    return Math.round((val < 0 ? -scaled : scaled) * DM_STICK_MAX);
+  }
+
+  private onFocusAxis(event: FocusAxisEvent): void {
+    if (this.editMode) return;
+    let active: boolean = false;
+    event.axisMap.forEach((val: number, axis: AxisModel) => {
+      if (!this.axisProbeSeen.has(axis)) {
+        this.axisProbeSeen.add(axis);
+        dmhost.log(`axis probe: axis=${axis} val=${val.toFixed(3)}`);
+      }
+      switch (axis) {
+        case AxisModel.ABS_X:
+          this.physLx = this.axisToStick(val);
+          if (this.physLx !== 0) active = true;
+          break;
+        case AxisModel.ABS_Y:
+          this.physLy = this.axisToStick(-val);   // evdev up is -1, Switch up is +32767
+          if (this.physLy !== 0) active = true;
+          break;
+        case AxisModel.ABS_Z:
+          this.physRx = this.axisToStick(val);
+          if (this.physRx !== 0) active = true;
+          break;
+        case AxisModel.ABS_RZ:
+          this.physRy = this.axisToStick(-val);
+          if (this.physRy !== 0) active = true;
+          break;
+        case AxisModel.ABS_HAT0X:
+          this.physHatBits &= ~(DM_BTN_LEFT | DM_BTN_RIGHT);
+          if (val < -0.5) { this.physHatBits |= DM_BTN_LEFT; active = true; }
+          else if (val > 0.5) { this.physHatBits |= DM_BTN_RIGHT; active = true; }
+          break;
+        case AxisModel.ABS_HAT0Y:
+          this.physHatBits &= ~(DM_BTN_UP | DM_BTN_DOWN);
+          if (val < -0.5) { this.physHatBits |= DM_BTN_UP; active = true; }
+          else if (val > 0.5) { this.physHatBits |= DM_BTN_DOWN; active = true; }
+          break;
+        case AxisModel.ABS_BRAKE:
+          if (val > 0.25) { this.physTrigBits |= DM_BTN_ZL; active = true; }
+          else { this.physTrigBits &= ~DM_BTN_ZL; }
+          break;
+        case AxisModel.ABS_GAS:
+          if (val > 0.25) { this.physTrigBits |= DM_BTN_ZR; active = true; }
+          else { this.physTrigBits &= ~DM_BTN_ZR; }
+          break;
+        default:
+          break;
+      }
+    });
+    if (active && !this.physicalPadDim) this.physicalPadDim = true;
+    this.pushPad();
   }
 
   // rmdir() answers 13900032 (Directory not empty) for a folder that has content --it is not recursive --so the old data set is walked and removed
@@ -1818,6 +1930,7 @@ struct Index {
       // unreachable - the whole reason for this path. The demo scene gives the canvas a backdrop to sit on.
       this.pendingEditOnLoad = false;
       this.isGame = true;
+    this.requestPadFocus();
       this.status = 'dm: pad layout';
       dmhost.log('startOnce: pad editor only, the game is not started');
       this.loadPadConfig(root);
@@ -1831,6 +1944,7 @@ struct Index {
     } else if (hasGame) {
       this.pendingEditOnLoad = false;
       this.isGame = true;
+    this.requestPadFocus();
       this.status = 'dm: game';
       dmhost.log('starting the game');
       // Stop the self-test scene first. Without this the demo thread (demo_ohos.c's g_run) keeps presenting to the
@@ -2059,12 +2173,14 @@ struct Index {
         .zIndex(Z.toast)
       }
     }
+    .id('dm_pad_root')
     .width('100%')
     .height('100%')
     .backgroundColor(Color.Black)
     .focusable(true)
     .focusOnTouch(true)
     .defaultFocus(true)
+    .onAppear(() => this.requestPadFocus())
     .onAreaChange((_oldValue: Area, newValue: Area) => {
       const w = newValue.width as number;
       const h = newValue.height as number;
@@ -2077,5 +2193,6 @@ struct Index {
       }
     })
     .onKeyEvent((event: KeyEvent) => this.onKey(event))
+    .onFocusAxisEvent((event: FocusAxisEvent) => this.onFocusAxis(event))
   }
 }

@@ -931,9 +931,13 @@ struct LibraryPage {
         }
       })
     }
+    .id('dm_library_root')
     .width('100%')
     .height('100%')
     .backgroundColor(Bg.base)
+    .onAppear(() => {
+      try { this.getUIContext().getFocusController().requestFocus('dm_library_root'); } catch (e) {}
+    })
     .onAreaChange((_o: Area, n: Area) => {
       this.relayout(n.width as number, n.height as number);
     })
@@ -941,16 +945,45 @@ struct LibraryPage {
     .defaultFocus(true)
     .onKeyEvent((e: KeyEvent) => {
       if (e.type !== KeyType.Down) return;
+      dmhost.log(`library key: code=${e.keyCode} deviceId=${e.deviceId}`);
+      if (this.detailVisible && this.detailGame !== null) {
+        if (e.keyCode === 2301 || e.keyCode === 2054 || e.keyCode === 2052 || e.keyCode === 2312) {
+          const g: GameEntry = this.detailGame;
+          if (isStartable(g.root)) {
+            this.detailVisible = false;
+            this.launch(g);
+          }
+          return;
+        }
+        if (e.keyCode === 2302 || e.keyCode === 2053 || e.keyCode === 1) {
+          this.detailVisible = false;
+          this.detailGame = null;
+          return;
+        }
+        return;
+      }
       const cells: Cell[] = this.cells();
       if (cells.length === 0) return;
       if (e.keyCode === 2014) { this.moveFocus(-1, 0); return; }
       if (e.keyCode === 2015) { this.moveFocus(1, 0); return; }
       if (e.keyCode === 2012) { this.moveFocus(0, -1); return; }
       if (e.keyCode === 2013) { this.moveFocus(0, 1); return; }
-      if (e.keyCode === 2054 || e.keyCode === 2052) {
+      if (e.keyCode === 2054 || e.keyCode === 2052 || e.keyCode === 2301 || e.keyCode === 2312) {
         const i: number = Math.min(this.focusIndex, cells.length - 1);
         this.activate(cells[i], i);
       }
+    })
+    .onFocusAxisEvent((event: FocusAxisEvent) => {
+      if (this.detailVisible) return;
+      const cells: Cell[] = this.cells();
+      if (cells.length === 0) return;
+      const hx: number = event.axisMap.get(AxisModel.ABS_HAT0X) ?? 0;
+      const hy: number = event.axisMap.get(AxisModel.ABS_HAT0Y) ?? 0;
+      if (hx !== 0 || hy !== 0) dmhost.log(`library axis: hatX=${hx} hatY=${hy}`);
+      if (hx < -0.5) this.moveFocus(-1, 0);
+      else if (hx > 0.5) this.moveFocus(1, 0);
+      if (hy < -0.5) this.moveFocus(0, -1);
+      else if (hy > 0.5) this.moveFocus(0, 1);
     })
   }
 

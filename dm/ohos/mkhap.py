@@ -65,6 +65,12 @@ def ascii_build_dir():
     return os.path.join(os.path.expanduser('~'), 'ohos_build_dmhost_' + NAME)
 
 build = ascii_build_dir()
+gen_cl = os.path.normpath(os.path.join(HERE, '..', '..', '..', '..', 'scripts', 'gen_changelog.py'))
+if os.path.isfile(gen_cl) and not os.environ.get('PYTEST_CURRENT_TEST'):
+    cl_cmd = [sys.executable, gen_cl]
+    if os.environ.get('DM_RELEASE_TAG'):
+        cl_cmd += ['--next-tag', os.environ['DM_RELEASE_TAG']]
+    subprocess.run(cl_cmd, check=False)
 # The folder is emptied before the copy: refuse anything that is not one of ours (DM_HAP_BUILD_DIR pointed at a wrong path would delete it)
 if os.path.exists(build) and not os.path.basename(os.path.normpath(build)).startswith('ohos_build'):
     sys.exit('mkhap.py: DM_HAP_BUILD_DIR=%s does not look like a build folder (the name must start with ohos_build): nothing was deleted' % build)

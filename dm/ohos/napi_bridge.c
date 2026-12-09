@@ -81,8 +81,10 @@ static napi_value js_demo_stop(napi_env env, napi_callback_info info) {
 // counter, recording and cheats state, suspend audio, drain the graphics pipeline, write the pipeline archive) and
 // then _exit(0). It never returns, so the caller cannot act on a return value: ArkTS calls terminateSelf() right
 // after it as a fallback for the case where the drain is stuck and the deadline path has not fired yet.
+void dm_ohos_diag_mark_expected_exit(void) __attribute__((weak));
 static napi_value js_stop(napi_env env, napi_callback_info info) {
     (void)info; napi_value undef; napi_get_undefined(env, &undef);
+    if (dm_ohos_diag_mark_expected_exit) dm_ohos_diag_mark_expected_exit();
     logi("napi: stopGame: the player is leaving; graceful exit");
     dm_host_shutdown("user quit");   // does not return (_exit(0))
     return undef;

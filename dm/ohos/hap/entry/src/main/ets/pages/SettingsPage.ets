@@ -13,7 +13,8 @@ import dmhost from 'libdmhost.so';
  * screens cannot disagree.
  */
 
-import { Bg, Surface, Control, Text as TextToken, Semantic, Space, Font, Radius, Size, Motion } from '../theme/Tokens';
+import { Bg, Surface, Control, Text as TextToken, Semantic, Space, Font, Radius, Size, Motion, Z } from '../theme/Tokens';
+import { util } from '@kit.ArkTS';
 import { humanSize, gamesSize, cacheSize, clearCache, listGameNames, GameEntry } from './GameLibrary';
 import { listSaves, restoreBackup, SaveEntry } from './SaveData';
 import { runSaveSelfTest, SelfTestResult } from './SaveSelfTest';
@@ -44,6 +45,22 @@ const PREF_NAME: string = 'pad';
 const PREF_LIBRARY: string = 'library';   // the app-wide store: the remote source (P3.3)
 const PREF_OPACITY: string = 'opacity';
 const PREF_SCALE: string = 'scale';
+
+interface ChangelogSection {
+  key: string;
+  title: string;
+  items: string[];
+}
+
+interface ChangelogRelease {
+  version: string;
+  date: string;
+  sections: ChangelogSection[];
+}
+
+interface ChangelogFile {
+  releases: ChangelogRelease[];
+}
 
 @Entry
 @Component
@@ -82,6 +99,8 @@ export struct SettingsPage {
   @State diagLogs: string[] = [];
   @State diagLogsRedOnly: boolean = false;
   @State localReports: LocalReportEntry[] = [];
+  @State changelog: ChangelogRelease[] = [];
+  @State changelogOpen: boolean = false;
   private toastTimer: number = -1;
   private prefs: preferences.Preferences | null = null;
 
@@ -110,6 +129,14 @@ export struct SettingsPage {
       if (typeof relay === 'string' && relay.length) { this.relaySaved = relay; this.relayText = relay; }
       this.buildInfo = getBuildInfo();
       this.localReports = listLocalReports(ctx.filesDir);
+      try {
+        const raw: Uint8Array = await ctx.resourceManager.getRawFileContent('changelog.json');
+        const jsonText: string = util.TextDecoder.create('utf-8').decodeToString(raw);
+        const parsed = JSON.parse(jsonText) as ChangelogFile;
+        if (parsed && Array.isArray(parsed.releases)) this.changelog = parsed.releases;
+      } catch (_e) {
+        // changelog.json optional in dev builds without rawfile
+      }
       const av = lib.getSync('audioVolume', 100) as number;
       const am = lib.getSync('audioMuted', false) as boolean;
       const fv = lib.getSync('fpsVisible', true) as boolean;
@@ -933,8 +960,23 @@ export struct SettingsPage {
             Text('日志').fontSize(Font.label).fontColor(TextToken.secondary).width(120).textAlign(TextAlign.Start)
             Text('游戏目录下的 host.log / crash.txt').fontSize(Font.label).fontColor(TextToken.primary).layoutWeight(1).textAlign(TextAlign.End)
           }.width('100%').padding({ top: Space.s2, bottom: Space.s2 })
-          Row() {
+          Row({ space: Space.s3 }) {
             Blank()
+            Button(`更新日志${this.changelog.length > 0 ? ` (${this.changelog[0].version})` : ''}`)
+              .fontSize(Font.label)
+              .fontColor(TextToken.primary)
+              .backgroundColor(Surface.glassDark)
+              .border({ width: 1, color: Semantic.borderSubtle, radius: Radius.md })
+              .borderRadius(Radius.md)
+              .height(Size.buttonMd)
+              .padding({ left: Space.s5, right: Space.s5 })
+              .onClick(() => {
+                if (this.changelog.length === 0) {
+                  this.showToast('当前安装包未包含更新日志');
+                  return;
+                }
+                this.changelogOpen = true;
+              })
             Button('复制设备与构建信息')
               .fontSize(Font.label)
               .fontColor(TextToken.secondary)
@@ -966,6 +1008,89 @@ export struct SettingsPage {
       }
       .width('100%')
       .height('100%')
+
+      if (this.changelogOpen) {
+        Stack({ alignContent: Alignment.Center }) {
+          Column()
+            .width('100%')
+            .height('100%')
+            .backgroundColor('rgba(0,0,0,0.72)')
+            .onClick(() => { this.changelogOpen = false; })
+          Column({ space: Space.s3 }) {
+            Row() {
+              Text('版本更新日志')
+                .fontSize(Font.title)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(TextToken.primary)
+              Blank()
+              Button('关闭')
+                .fontSize(Font.label)
+                .fontColor(TextToken.secondary)
+                .backgroundColor(Surface.glassDark)
+                .border({ width: 1, color: Semantic.borderSubtle, radius: Radius.md })
+                .borderRadius(Radius.md)
+                .height(34)
+                .padding({ left: Space.s4, right: Space.s4 })
+                .onClick(() => { this.changelogOpen = false; })
+            }
+            .width('100%')
+            Scroll() {
+              Column({ space: Space.s4 }) {
+                ForEach(this.changelog, (rel: ChangelogRelease) => {
+                  Column({ space: Space.s2 }) {
+                    Row() {
+                      Text(rel.version)
+                        .fontSize(Font.body)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor(Semantic.accent)
+                      Blank()
+                      Text(rel.date)
+                        .fontSize(Font.caption)
+                        .fontColor(TextToken.tertiary)
+                    }
+                    .width('100%')
+                    ForEach(rel.sections, (sec: ChangelogSection) => {
+                      Column({ space: 4 }) {
+                        Text(sec.title)
+                          .fontSize(Font.label)
+                          .fontWeight(FontWeight.Medium)
+                          .fontColor(TextToken.secondary)
+                        ForEach(sec.items, (item: string) => {
+                          Text(`• ${item}`)
+                            .fontSize(Font.caption)
+                            .fontColor(TextToken.primary)
+                            .width('100%')
+                            .textAlign(TextAlign.Start)
+                        }, (item: string, idx: number) => `${rel.version}_${sec.key}_${idx}`)
+                      }
+                      .width('100%')
+                      .alignItems(HorizontalAlign.Start)
+                    }, (sec: ChangelogSection) => `${rel.version}_${sec.key}`)
+                  }
+                  .width('100%')
+                  .padding(Space.s3)
+                  .backgroundColor(Surface.glassDark)
+                  .border({ width: 1, color: Semantic.borderSubtle, radius: Radius.md })
+                  .borderRadius(Radius.md)
+                }, (rel: ChangelogRelease) => rel.version)
+              }
+              .width('100%')
+            }
+            .layoutWeight(1)
+            .scrollBar(BarState.Auto)
+          }
+          .width('86%')
+          .height('80%')
+          .constraintSize({ maxWidth: 680 })
+          .padding(Space.s5)
+          .backgroundColor(Bg.base)
+          .border({ width: 1, color: Surface.hairlineTop, radius: Radius.lg })
+          .borderRadius(Radius.lg)
+        }
+        .width('100%')
+        .height('100%')
+        .zIndex(Z.modal)
+      }
 
       if (this.toast.length > 0) {
         Text(this.toast)

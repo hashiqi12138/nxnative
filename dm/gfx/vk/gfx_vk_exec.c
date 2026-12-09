@@ -1362,6 +1362,7 @@ static void cbuf_desc(int st, const vkshader_t *s, const dmsv_bind *b, VkDescrip
     uint64_t n = u && u->size ? (u->size > 65536 ? 65536 : u->size) : 65536; VkBuffer buf; VkDeviceSize off;
     vkpool_t *p = g_var_now != 9 && u && u->addr ? vk_pool_of(u->addr, 1) : NULL;
     if (!p) { *bi = (VkDescriptorBufferInfo){vk_zero_buffer(), 0, ubo_range(65536)}; return; }
+    vk_pool_ensure(p);
     buf = p->buf; off = u->addr - p->lo; if (off + n > p->hi - p->lo) n = p->hi - p->lo - off;
     ubo_log(s, st, b->reg, u->addr, n);
     if (g_ubolog_key && s->key == g_ubolog_key && p->shadow && off + 64 <= p->hi - p->lo) {
@@ -1503,7 +1504,7 @@ static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs) {
             else if (b->kind == RK_UBO_PTR && b->reg >= 0 && b->reg < 16) { a = S.ubo[st][b->reg].addr; n = S.ubo[st][b->reg].size; }
             else if (b->kind == RK_SBUF_UBO) { a = (uint64_t)ubo_word(st, b->reg, b->off) | (uint64_t)ubo_word(st, b->reg, b->off + 4) << 32; }
             vkpool_t *p = a ? vk_pool_of(a, 1) : NULL;
-            if (p) { buf = p->buf; off = a - p->lo; if (!n || off + n > p->hi - p->lo) n = p->hi - p->lo - off;
+            if (p) { vk_pool_ensure(p); buf = p->buf; off = a - p->lo; if (!n || off + n > p->hi - p->lo) n = p->hi - p->lo - off;
                 // bound from the 256-byte boundary below it, the boundary the translator offsets every access from (shader_vk.py SB_ALIGN; a multiple of any device's minimum alignment)
                 const VkDeviceSize al = SB_ALIGN; if (V.props.limits.minStorageBufferOffsetAlignment > al) VKRED_ONCE(41, "storage buffer alignment %llu above %llu", (unsigned long long)V.props.limits.minStorageBufferOffsetAlignment, (unsigned long long)al);
                 bi[nw] = (VkDescriptorBufferInfo){buf, off - off % al, n + off % al};
@@ -2131,6 +2132,13 @@ static void *compute_warm(void *arg) {
 }
 static void compute_warm_start(void) {
     if (getenv("DM_VK_NOPREWARM")) return;
+#if defined(DM_OHOS)
+    // On OHOS/Maleoon, pre-compiling every unused compute shader in shaders.dmsv can put
+    // libbishenggpucompiler into an infinite loop while holding V.pcache's internal mutex,
+    // deadlocking subsequent vkCreateGraphicsPipelines() on the replay thread during track loads.
+    // Opt-in via DM_VK_PREWARM=1.
+    { const char *e = getenv("DM_VK_PREWARM"); if (!(e && atoi(e))) return; }
+#endif
     pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_create(&t, &a, compute_warm, NULL); pthread_attr_destroy(&a);
 }
 static void dispatch(const p_dispatch *d) {

@@ -12,6 +12,7 @@
 //      - js_dump_state(reason?): invokes crash_dump_now(reason) on demand for freeze/stall triage.
 #include <fcntl.h>
 #include <napi/native_api.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -62,7 +63,41 @@ static int crash_file_has_fault(const char *path) {
     buf[n] = 0;
     return strstr(buf, "[gate]") != NULL ||
            strstr(buf, "[dirty]") != NULL ||
+           strstr(buf, "[raw-crash]") != NULL ||
+           strstr(buf, "[EXIT-GUARD]") != NULL ||
            strstr(buf, "[dm] CRASH") != NULL;
+}
+
+static atomic_int g_expected_exit;
+static atomic_int g_exit_guard_installed;
+static char g_exit_root[1024];
+
+void dm_ohos_diag_mark_expected_exit(void) {
+    atomic_store(&g_expected_exit, 1);
+}
+
+static void on_unexpected_exit(void) {
+    if (atomic_load(&g_expected_exit) || !g_exit_root[0]) return;
+    char p[1200];
+    snprintf(p, sizeof p, "%s/crash.txt", g_exit_root);
+    if (!crash_file_has_fault(p)) {
+        int fd = open(p, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+        if (fd >= 0) {
+            char msg[256];
+            int n = snprintf(msg, sizeof msg,
+                             "[EXIT-GUARD] unexpected exit() without dm_host_shutdown (tid=%d)\n",
+                             (int)gettid());
+            if (n > 0) { ssize_t w = write(fd, msg, (size_t)n); (void)w; }
+            close(fd);
+        }
+    }
+    dm_ohos_logv("[RED] [EXIT-GUARD] unexpected exit() without dm_host_shutdown (tid=%d)", (int)gettid());
+}
+
+void dm_ohos_diag_install_exit_guard(const char *root) {
+    if (!root || !*root) return;
+    snprintf(g_exit_root, sizeof g_exit_root, "%s", root);
+    if (!atomic_exchange(&g_exit_guard_installed, 1)) atexit(on_unexpected_exit);
 }
 
 void dm_ohos_diag_prepare_launch(const char *root) {

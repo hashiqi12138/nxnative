@@ -1,5 +1,5 @@
 import { AbilityConstant, UIAbility, Want, appRecovery } from '@kit.AbilityKit';
-import { hilog } from '@kit.PerformanceAnalysisKit';
+import { hilog, hiAppEvent } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { http } from '@kit.NetworkKit';
@@ -31,8 +31,68 @@ export default class EntryAbility extends UIAbility {
     } catch (e) {
       hilog.warn(0x0000, 'dmhost', 'enableAppRecovery skipped');
     }
+    this.installFaultWatcher();
     this.recordRestartState(want);
     this.runAgentCommand(want);
+  }
+
+  /** Capture system-level APP_CRASH / APP_FREEZE events (even if DFX/driver hijacked signals) into readable sandbox files. */
+  private installFaultWatcher(): void {
+    const files = this.context.filesDir;
+    try {
+      hiAppEvent.addWatcher({
+        name: 'nxohos_fault_watcher',
+        appEventFilters: [{
+          domain: hiAppEvent.domain.OS,
+          names: [hiAppEvent.event.APP_CRASH, hiAppEvent.event.APP_FREEZE, hiAppEvent.event.RESOURCE_OVERLIMIT]
+        }],
+        onReceive: (domain: string, appEventGroups: Array<hiAppEvent.AppEventGroup>) => {
+          try {
+            const payload = JSON.stringify({
+              capturedAt: Date.now(),
+              domain,
+              groups: appEventGroups
+            }, null, 2);
+            const writeText = (dst: string, text: string): void => {
+              const fd = fs.openSync(dst, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+              try {
+                fs.writeSync(fd.fd, text);
+              } finally {
+                fs.closeSync(fd);
+              }
+            };
+            writeText(`${files}/fault_ohos.json`, payload);
+            try {
+              for (const g of appEventGroups) {
+                for (const ev of (g.appEventInfos ?? [])) {
+                  const extLogs = ev.params?.['external_log'] as Array<string> | undefined;
+                  if (extLogs && extLogs.length > 0 && fs.accessSync(extLogs[0])) {
+                    const detail = fs.readTextSync(extLogs[0]);
+                    writeText(`${files}/fault_ohos_detail.txt`, detail.slice(0, 65536));
+                  }
+                }
+              }
+            } catch (_) {
+            }
+            const ltPath = `${files}/last_title.txt`;
+            if (fs.accessSync(ltPath)) {
+              const tid = fs.readTextSync(ltPath).trim();
+              if (tid.length > 0 && !tid.includes('/')) {
+                const gameDir = `${files}/games/${tid}`;
+                if (fs.accessSync(gameDir)) {
+                  writeText(`${gameDir}/fault_ohos.json`, payload);
+                }
+              }
+            }
+            hilog.info(0x0000, 'dmhost', 'hiAppEvent captured %{public}d fault group(s)', appEventGroups.length);
+          } catch (err) {
+            hilog.warn(0x0000, 'dmhost', 'hiAppEvent persist failed: %{public}s', JSON.stringify(err));
+          }
+        }
+      });
+    } catch (err) {
+      hilog.warn(0x0000, 'dmhost', 'hiAppEvent.addWatcher failed: %{public}s', JSON.stringify(err));
+    }
   }
 
   /** Capture restartApp handoff params so LibraryPage focuses the exited title and ExitFlow tracks the 3s cooldown. */

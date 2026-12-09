@@ -409,6 +409,8 @@ void crash_dump_stack(FILE *f, uint64_t fp, uint64_t sp) {
     }
     fputc('\n', f);
 }
+static struct sigaction g_prev_segv;
+
 static void on_crash(int sig, siginfo_t *si, void *uc_) {
     ucontext_t *uc = uc_;
     // The first thing that happens, before any hook or lock: one write(2) to the report's own descriptor. If a crash
@@ -416,12 +418,11 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
     // is a different fault from one that happens inside the report.
 #if defined(DM_OHOS)
     if (g_cs_fd >= 0) {
-        // Capped: a fault that keeps returning to the kernel re-enters here for the same instruction, and the file
-        // reached 12 MB of nothing but this line (Fast Fusion). The count says how many times the handler came back,
-        // which is the difference between "reported once" and "looping".
-        static _Atomic int seen; int n = atomic_fetch_add(&seen, 1);
-        if (n < 64) {
-            char h[128]; int hn = snprintf(h, sizeof h, "=== on_crash sig=%d tid=%d n=%d ===\n", sig, (int)gettid(), n + 1);
+        // Log only the first 4 handled faults so normal nvn_dirty write-protection faults
+        // never exhaust the counter before a real crash arrives.
+        static _Atomic int pre_seen; int pn = atomic_fetch_add(&pre_seen, 1);
+        if (pn < 4) {
+            char h[128]; int hn = snprintf(h, sizeof h, "=== on_crash sig=%d tid=%d n=%d ===\n", sig, (int)gettid(), pn + 1);
             if (hn > 0) { ssize_t w = write(g_cs_fd, h, (size_t)hn); (void)w; }
         }
     }
@@ -443,6 +444,22 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
         }
 #endif
     }
+#if defined(DM_OHOS)
+    if (g_cs_fd >= 0) {
+        static _Atomic int real_seen; int rn = atomic_fetch_add(&real_seen, 1);
+        if (rn < 16) {
+            char r[256];
+            int rlen = snprintf(r, sizeof r,
+                "[raw-crash] sig=%d tid=%d n=%d addr=%#llx pc=%#llx lr=%#llx sp=%#llx\n",
+                sig, (int)gettid(), rn + 1,
+                (unsigned long long)(uintptr_t)(si ? si->si_addr : NULL),
+                (unsigned long long)DM_UC_SS(uc)->__pc,
+                (unsigned long long)DM_UC_SS(uc)->__lr,
+                (unsigned long long)DM_UC_SS(uc)->__sp);
+            if (rlen > 0) { ssize_t w = write(g_cs_fd, r, (size_t)rlen); (void)w; }
+        }
+    }
+#endif
     crash_gate(sig);
 #if defined(DM_OHOS)
     // Report progress markers to the crash file as they happen, not only when a line completes. The report is built
@@ -517,6 +534,12 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
     // How full the address space is: an allocation that found no room (a thread's stack, a realloc, a Metal heap) aborts with the footprint far below the memory limit (issue #2444)
     dm_vm_census(stderr);
     if (g_dump_hook) g_dump_hook();
+#if defined(DM_OHOS)
+    if (sig == SIGSEGV && (g_prev_segv.sa_flags & SA_SIGINFO) && g_prev_segv.sa_sigaction && g_prev_segv.sa_sigaction != on_crash) {
+        sigaction(SIGSEGV, &g_prev_segv, NULL);
+        g_prev_segv.sa_sigaction(sig, si, uc_);
+    }
+#endif
     _exit(128 + sig);
 }
 // The signal alternate stack is per thread: every guest thread must call this when it starts running (only then can the crash state be printed on the alternate stack on a stack overflow)
@@ -577,8 +600,23 @@ void crash_install(void) {
         atomic_store(&g_watch_last_ns, watch_now_ns());
         watchdog_start();
     }
-    sigaction(SIGSEGV, &sa, 0); sigaction(SIGBUS, &sa, 0); sigaction(SIGILL, &sa, 0); sigaction(SIGTRAP, &sa, 0);
+    sigaction(SIGSEGV, &sa, &g_prev_segv); sigaction(SIGBUS, &sa, 0); sigaction(SIGILL, &sa, 0); sigaction(SIGTRAP, &sa, 0);
     // abort() too (an assertion or an uncaught exception in the host or a framework): Big Brain Academy: Brain vs. Brain died once with SIGABRT 11 minutes into a run with nothing
     // in the log and no crash report, so where it came from was lost
     sigaction(SIGABRT, &sa, 0);
 }
+#if defined(DM_OHOS)
+void dm_crash_ensure_installed(void) {
+    struct sigaction cur;
+    if (sigaction(SIGSEGV, NULL, &cur) == 0 && cur.sa_sigaction != on_crash) {
+        Dl_info di = {0};
+        if (cur.sa_sigaction) dladdr((void *)cur.sa_sigaction, &di);
+        LOG("[RED] SIGSEGV handler overwritten (%p %s+%#llx); restoring on_crash",
+            (void *)cur.sa_sigaction, di.dli_fname ? di.dli_fname : "?",
+            (unsigned long long)(cur.sa_sigaction && di.dli_fbase ? (uintptr_t)cur.sa_sigaction - (uintptr_t)di.dli_fbase : 0));
+        if ((cur.sa_flags & SA_SIGINFO) && cur.sa_sigaction) g_prev_segv = cur;
+        struct sigaction sa = {.sa_sigaction = on_crash, .sa_flags = SA_SIGINFO | SA_ONSTACK};
+        sigaction(SIGSEGV, &sa, NULL);
+    }
+}
+#endif

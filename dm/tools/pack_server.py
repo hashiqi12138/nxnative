@@ -21,7 +21,7 @@ Endpoints:
     python tools/pack_server.py --pack <porter pack dir> [--manifest <dm.files.tsv>] [--nxpk <file.nxpk>]
                                [--games-dir <folder of .nxpk>] [--port 28899] [--bind 0.0.0.0]
 """
-import argparse, hashlib, http.server, json, os, socketserver, sys, time
+import argparse, hashlib, http.server, json, os, socketserver, sys, time, urllib.parse
 
 HEADER = 80   # the .nxpk container header: "NXPK" + version + title ID + stamp + tar size
 
@@ -221,13 +221,15 @@ def main():
             self.wfile.write(body)
 
         def do_POST(self):
-            if self.path != '/report':
-                self._not_found()
-                return
             try:
                 length = int(self.headers.get('Content-Length', '0'))
             except ValueError:
                 length = 0
+            if self.path != '/report':
+                if 0 < length <= 1024 * 1024:
+                    self.rfile.read(length)
+                self._not_found()
+                return
             if length <= 0 or length > 32 * 1024 * 1024:
                 self._send_json(400, {'ok': False, 'error': 'invalid Content-Length (1 B..32 MB required)'})
                 return
@@ -248,7 +250,7 @@ def main():
                 'file': fname,
                 'bytes': len(data),
                 'title': self.headers.get('X-NX-Title', ''),
-                'category': self.headers.get('X-NX-Category', ''),
+                'category': urllib.parse.unquote(self.headers.get('X-NX-Category', '')),
                 'received': int(time.time()),
             }
             idx_path = os.path.join(reports_dir, 'index.json')

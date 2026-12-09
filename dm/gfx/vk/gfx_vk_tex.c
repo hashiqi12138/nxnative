@@ -202,12 +202,36 @@ static int ubwc_mode(void) {
     }
     return v;
 }
+static int bc_mip_skip(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DM_VK_BC_MIP_SKIP");
+#if defined(DM_OHOS)
+        v = e ? atoi(e) : 1;
+#else
+        v = e ? atoi(e) : 0;
+#endif
+    }
+    return v;
+}
 static vkimg_t *img_new(const tex_t *t, const vkfmt_t *f) {
     vkimg_t *im = calloc(1, sizeof *im);
     const nvn_texdesc *d = &t->d;
     im->w = d->width ? d->width : 1; im->h = d->target == 0 || d->target == 3 ? 1 : (d->height ? d->height : 1);
     im->d = d->target == 2 ? (d->depth ? d->depth : 1) : 1; im->layers = layers_of(d);
     im->levels = d->levels ? d->levels : 1; im->samples = d->samples > 1 ? d->samples : 1; im->target = d->target; im->nvn_format = d->format;
+    // On devices without hardware BC compression (e.g. OHOS/Maleoon), CPU-decoded RGBA8 expands
+    // BC1/BC7 textures 4x-8x (4096x4096 -> 85.4 MB). Drop mip 0 on large mipmapped BC textures
+    // so Fast Fusion and similar Switch 2 titles stay well below the kernel GPU_OVER_LIMIT cap.
+    if (f->dec && bc_mip_skip() > 0 && im->levels > 1 && im->samples <= 1 &&
+        !(d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) &&
+        (uint64_t)im->w * im->h >= (2048ull * 1024ull)) {
+        im->mip_skip = 1;
+        im->w = im->w > 1 ? im->w >> 1 : 1;
+        im->h = im->h > 1 ? im->h >> 1 : 1;
+        im->d = im->d > 1 ? im->d >> 1 : 1;
+        im->levels--;
+    }
     im->fmt = f->vk; im->vtype = vtype_of(d->target); im->aspect = aspect_of(f);
     VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(V.pd, f->vk, &fp);
     VkImageUsageFlags u = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -247,10 +271,13 @@ static vkimg_t *img_new(const tex_t *t, const vkfmt_t *f) {
     VkMemoryRequirements req; vkGetImageMemoryRequirements(V.dev, im->img, &req);
     if ((ci.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) && im->w >= 256) { static int n; if (n++ < 16)   // UBWC check: a compressed target takes room for its metadata
         VKLOG("target %ux%u format %d%s: %llu bytes", im->w, im->h, f->vk, im->fixed_fmt ? " (format-listed)" : "", (unsigned long long)req.size); }
-    VkDeviceSize moff;
-    if (!(im->mem = vk_image_memory(&req, vk_mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT), &moff, &im->sub))) {
+    VkDeviceSize moff; uint32_t mtype = vk_mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    uint64_t actual_alloc = req.size;
+    if (!(im->mem = vk_image_memory(&req, mtype, &moff, &im->sub, &actual_alloc))) {
         VKRED_ONCE(11, "image memory allocation failed (%llu bytes)", (unsigned long long)req.size); vkDestroyImage(V.dev, im->img, NULL); free(im); return NULL; }
     VKCHK(vkBindImageMemory(V.dev, im->img, im->mem, moff));
+    im->alloc_size = actual_alloc;
+    im->mem_type = mtype;
     im->layout = VK_IMAGE_LAYOUT_UNDEFINED;
     return im;
 }
@@ -275,8 +302,6 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
               (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, f->vk, t->d.target, im->levels, im->layers, t->d.flags, t->d.stride, (unsigned long long)t->L.size,
               (const void *)t->mem, (int)t->L.tileH * 100, im->packaged > 1 ? " (again)" : ""); } }
     if (im->packaged < 100) im->packaged++;
-    VkCommandBuffer cb = vk_upload_cmd();
-    if (im->layout != VK_IMAGE_LAYOUT_GENERAL) vk_tex_prepare(cb, im);
     nvn_dirty_protect(t->mem, t->L.size);
     im->pkg_stamp = nvn_dirty_now(); im->pkg_span = nvn_dirty_span(t->mem, t->L.size); im->pkg_seen = im->pkg_stamp;
     im->pkg_mem = t->mem; im->pkg_len = t->L.size; im->pkg_released = 0;
@@ -287,13 +312,37 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
         uint32_t w = im->w >> lv ? im->w >> lv : 1, h = im->h >> lv ? im->h >> lv : 1, z = im->d >> lv ? im->d >> lv : 1;
         uint32_t bx = (w + bw - 1) / bw, by = (h + bh - 1) / bh; size_t pitch = (size_t)bx * bpb, slab = pitch * by * z;
         for (unsigned ly = 0; ly < im->layers; ly++) {
-            VkBuffer sb; VkDeviceSize so; uint8_t *blocks = f->dec ? malloc(slab) : NULL, *dst = blocks ? blocks : vk_scratch(slab, 16, &sb, &so);
+            size_t up_row_bytes = f->dec ? (size_t)w * f->dbpp : pitch;
+            uint32_t up_bh = f->dec ? 1u : bh;
+            uint32_t up_by = f->dec ? h : by;
+            size_t up_slab = up_row_bytes * up_by * z;
+            uint8_t *blocks = f->dec ? malloc(slab) : NULL;
             if (f->dec && !blocks) return;
+            uint8_t *cpu_tmp = NULL;
+            VkBuffer sb = VK_NULL_HANDLE; VkDeviceSize so = 0;
+#if defined(DM_OHOS)
+            const size_t sync_thresh = 512u << 10;
+#else
+            const size_t sync_thresh = 4u << 20;
+#endif
+            uint8_t *dst = blocks ? blocks : (z == 1 && up_slab > sync_thresh ? (cpu_tmp = malloc(slab)) : vk_scratch(slab, 16, &sb, &so));
+            if (!dst) { free(blocks); return; }
             if (linear) {   // linear storage: rows of the texture's stride, one level, one layer
                 size_t stride = t->d.stride ? t->d.stride : pitch;
                 for (uint32_t y = 0; y < by * z; y++) memcpy(dst + y * pitch, t->mem + (size_t)y * stride, pitch);
-            } else if (nvn_deswizzle(&t->d, lv, ly, t->mem, dst, pitch)) { free(blocks); VKRED_ONCE(13, "deswizzle refused texture format %#x target %d", t->d.format, t->d.target); return; }
-            if (blocks) { dst = vk_scratch((size_t)w * h * z * f->dbpp, 16, &sb, &so); bc_decode(f, blocks, pitch, w, h, z, dst); free(blocks); }   // (BC the device lacks)
+            } else if (nvn_deswizzle(&t->d, lv + im->mip_skip, ly, t->mem, dst, pitch)) { free(blocks); free(cpu_tmp); VKRED_ONCE(13, "deswizzle refused texture format %#x target %d", t->d.format, t->d.target); return; }
+            if (blocks) {
+                if (z == 1 && up_slab > sync_thresh) {
+                    cpu_tmp = malloc(up_slab);
+                    if (!cpu_tmp) { free(blocks); return; }
+                    bc_decode(f, blocks, pitch, w, h, z, cpu_tmp);
+                    dst = cpu_tmp;
+                } else {
+                    dst = vk_scratch(up_slab, 16, &sb, &so);
+                    bc_decode(f, blocks, pitch, w, h, z, dst);
+                }
+                free(blocks);
+            }   // (BC the device lacks)
             // DM_VK_DUMPBC=1 (start-up, diagnostic): write the first CPU-decoded BC textures, level 0
             // layer 0, as linear RGBA8 bytes, next to the pass dumps. Default off; at most 12 files.
             { static int dn, on = -1; if (on < 0) { const char *de = getenv("DM_VK_DUMPBC"); on = de && atoi(de); }
@@ -321,8 +370,31 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
                       else VKLOG("short write dumping decoded BC texture to %s", path);
                       free(line); fclose(fp); }
               } }
-            VkBufferImageCopy r = {so, 0, 0, {im->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT, lv, ly, 1}, {0, 0, 0}, {w, h, z}};
-            vkCmdCopyBufferToImage(cb, sb, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+            VkImageAspectFlags asp = im->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+            if (cpu_tmp) {
+                if (!vk_upload_sync_2d(im, cpu_tmp, up_row_bytes, w, h, up_bh, up_by, asp, lv, ly)) {
+                    VkCommandBuffer cb = vk_upload_cmd();
+                    if (im->layout != VK_IMAGE_LAYOUT_GENERAL) vk_tex_prepare(cb, im);
+                    uint32_t max_rows = (uint32_t)((4u << 20) / up_row_bytes); if (!max_rows) max_rows = 1;
+                    for (uint32_t yb = 0; yb < up_by; yb += max_rows) {
+                        uint32_t cby = up_by - yb < max_rows ? up_by - yb : max_rows;
+                        uint32_t y0 = yb * up_bh;
+                        uint32_t ch = y0 + cby * up_bh <= h ? cby * up_bh : h - y0;
+                        size_t cbytes = (size_t)cby * up_row_bytes;
+                        VkBuffer csb; VkDeviceSize cso;
+                        void *cdst = vk_scratch(cbytes, 16, &csb, &cso);
+                        memcpy(cdst, cpu_tmp + (size_t)yb * up_row_bytes, cbytes);
+                        VkBufferImageCopy r = {cso, 0, 0, {asp, lv, ly, 1}, {0, (int32_t)y0, 0}, {w, ch, 1}};
+                        vkCmdCopyBufferToImage(cb, csb, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+                    }
+                }
+                free(cpu_tmp);
+            } else {
+                VkCommandBuffer cb = vk_upload_cmd();
+                if (im->layout != VK_IMAGE_LAYOUT_GENERAL) vk_tex_prepare(cb, im);
+                VkBufferImageCopy r = {so, 0, 0, {asp, lv, ly, 1}, {0, 0, 0}, {w, h, z}};
+                vkCmdCopyBufferToImage(cb, sb, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+            }
         }
     }
 }
@@ -357,8 +429,8 @@ extern uint64_t g_tex_frame;   // presents so far, for the packaged textures' la
 // after 20 minutes) and Android's low-memory killer ended the game. A new image takes over: the images of the same pool over its memory that were not looked up in the
 // last EVICT_KEEP presents go (their memory now holds another texture; one drawn again is made and filled again). Called with g_img_mu held
 enum { EVICT_KEEP = 60 };
-static uint64_t g_img_n, g_img_bytes, g_img_evicted;   // live images and their bytes, images evicted so far (vk_tex_sweep's line)
-static void img_drop(vkimg_t *im) { vk_lrz_forget(im); if (im->lin_mem) nvn_dirty_release(im->lin_mem, im->lin_len); if (im->packaged && !im->pkg_released && im->pkg_mem) nvn_dirty_release(im->pkg_mem, im->pkg_len); g_img_n--; g_img_bytes -= im->size > 0 ? (uint64_t)im->size : 0; alias_unlink(im); vk_tex_view_drop_all(im); if (im->sub) vk_defer_free_image_sub(im->img, im->sub); else vk_defer_free_image(im->img, im->mem); free(im); }
+static uint64_t g_img_n, g_img_bytes, g_img_alloc_bytes, g_img_evicted;   // live images and their bytes, images evicted so far (vk_tex_sweep's line)
+static void img_drop(vkimg_t *im) { vk_lrz_forget(im); if (im->lin_mem) nvn_dirty_release(im->lin_mem, im->lin_len); if (im->packaged && !im->pkg_released && im->pkg_mem) nvn_dirty_release(im->pkg_mem, im->pkg_len); g_img_n--; g_img_bytes -= im->size > 0 ? (uint64_t)im->size : 0; g_img_alloc_bytes -= im->alloc_size; alias_unlink(im); vk_tex_view_drop_all(im); if (im->sub) vk_defer_free_image_sub(im->img, im->sub); else vk_defer_free_image_sz(im->img, im->mem, im->alloc_size, im->mem_type); free(im); }
 static void evict_overlaps(uint64_t pool, int64_t off, int64_t size) {
     akey ks[64]; int n = 0;
     for (uint32_t i = 0; i < g_by_key.cap && n < 64; i++) {
@@ -370,6 +442,19 @@ static void evict_overlaps(uint64_t pool, int64_t off, int64_t size) {
 static vkimg_t *vk_tex_(const tex_t *t);
 vkimg_t *vk_tex(const tex_t *t) { extern int g_prof_on; extern uint64_t g_prof_ns[8]; struct timespec a, b; if (g_prof_on) clock_gettime(CLOCK_MONOTONIC, &a);
     vkimg_t *im = vk_tex_(t); if (g_prof_on) { clock_gettime(CLOCK_MONOTONIC, &b); g_prof_ns[1] += (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec)); } return im; }
+static uint64_t img_budget_bytes(void) {
+    static uint64_t b = 1;
+    if (b == 1) {
+        const char *e = getenv("DM_VK_IMG_BUDGET_MB");
+#if defined(DM_OHOS)
+        b = (e && atoi(e) > 0 ? (uint64_t)atoi(e) : 1024ull) << 20;
+#else
+        b = e && atoi(e) > 0 ? (uint64_t)atoi(e) << 20 : 0;
+#endif
+    }
+    return b;
+}
+static void tex_evict_budget(uint64_t budget);
 static vkimg_t *vk_tex_(const tex_t *t) {
     if (!t || !t->serial || t->magic != MAGIC('T', 'E', 'X', 0)) return NULL;
     const vkfmt_t *f = vk_fmt(t->d.format);
@@ -387,8 +472,9 @@ static vkimg_t *vk_tex_(const tex_t *t) {
     int fresh = 0;
     if (!im) {
         if (keyed) evict_overlaps(k.pool, t->off, (int64_t)t->L.size);
+        { uint64_t b = img_budget_bytes(); if (b && g_img_alloc_bytes > b) tex_evict_budget(b); }
         im = img_new(t, f); if (!im) { pthread_mutex_unlock(&g_img_mu); return NULL; }
-        im->pool = k.pool; im->off = t->off; im->size = (int64_t)t->L.size; im->flags = t->d.flags; g_img_n++; g_img_bytes += t->L.size;
+        im->pool = k.pool; im->off = t->off; im->size = (int64_t)t->L.size; im->flags = t->d.flags; g_img_n++; g_img_bytes += t->L.size; g_img_alloc_bytes += im->alloc_size;
         if (keyed) { alias_link(im); nvn_hm_put(&g_by_key, &k, im); } else nvn_hm_put(&g_by_serial, &t->serial, im);
         fresh = 1;
     }
@@ -414,10 +500,48 @@ static vkimg_t *vk_tex_(const tex_t *t) {
 // limit of 65,530, to about 17,500)
 enum { PKG_IDLE = 1800, PKG_KEEP = 60, PKG_RUNS = 8000 };   // about 60 s and 2 s at 30 fps; at most about 16,000 mappings for the protection
 uint64_t g_tex_frame;
-typedef struct { uint64_t used; vkimg_t *im; } pkg_age;
+typedef struct { uint64_t used; vkimg_t *im; uint8_t is_key; akey key; } pkg_age;
 static int pkg_age_cmp(const void *a, const void *b) { uint64_t x = ((const pkg_age *)a)->used, y = ((const pkg_age *)b)->used; return x < y ? -1 : x > y; }
+static void tex_evict_budget(uint64_t budget) {
+    if (!budget || g_img_alloc_bytes <= budget) return;
+    pkg_age *ev = NULL; size_t nev = 0, ecap = 0;
+    for (int m = 0; m < 2; m++) {
+        nvn_hmap *h = m ? &g_by_serial : &g_by_key;
+        for (uint32_t i = 0; i < h->cap; i++) {
+            vkimg_t *im = h->vals[i];
+            if (!im || g_tex_frame - im->used < 4) continue;
+            if (nev == ecap) { ecap = ecap ? ecap * 2 : 512; pkg_age *nw = realloc(ev, ecap * sizeof *ev); if (!nw) break; ev = nw; }
+            pkg_age item = {im->used, im, (uint8_t)(m == 0), {0}};
+            if (h->klen <= sizeof item.key) memcpy(&item.key, h->keys + (size_t)i * h->klen, h->klen);
+            ev[nev++] = item;
+        }
+    }
+    if (ev && nev) {
+        qsort(ev, nev, sizeof *ev, pkg_age_cmp);
+        uint64_t target = budget * 3 / 4, dropped = 0;
+        for (size_t i = 0; i < nev && g_img_alloc_bytes > target; i++) {
+            nvn_hmap *h = ev[i].is_key ? &g_by_key : &g_by_serial;
+            if (nvn_hm_get(h, &ev[i].key) == ev[i].im) {
+                nvn_hm_del(h, &ev[i].key);
+                img_drop(ev[i].im); g_img_evicted++; dropped++;
+            }
+        }
+        if (dropped) {
+            vk_drain_retired_slots();
+            VKLOG("images budget sweep: evicted %llu idle images, now %llu live (%.0f MB req / %.0f MB guest)", (unsigned long long)dropped, (unsigned long long)g_img_n, g_img_alloc_bytes / 1048576.0, g_img_bytes / 1048576.0);
+        }
+    }
+    free(ev);
+}
 void vk_tex_sweep(void) {
-    if (++g_tex_frame % 300) return;
+    ++g_tex_frame;
+    uint64_t budget = img_budget_bytes();
+    if (budget && g_tex_frame % 60 == 0 && __atomic_load_n(&g_img_alloc_bytes, __ATOMIC_RELAXED) > budget) {
+        pthread_mutex_lock(&g_img_mu);
+        tex_evict_budget(budget);
+        pthread_mutex_unlock(&g_img_mu);
+    }
+    if (g_tex_frame % 300) return;
     uint64_t idle = 0, lru = 0, before = nvn_dirty_released();
     pthread_mutex_lock(&g_img_mu);
     pkg_age *v = NULL; size_t nv = 0, cap = 0;
@@ -429,7 +553,8 @@ void vk_tex_sweep(void) {
             if (g_tex_frame - im->pkg_used >= PKG_IDLE) { nvn_dirty_release(im->pkg_mem, im->pkg_len); im->pkg_released = 1; idle++; continue; }
             if (g_tex_frame - im->pkg_used < PKG_KEEP) continue;
             if (nv == cap) { cap = cap ? cap * 2 : 4096; pkg_age *nw = realloc(v, cap * sizeof *v); if (!nw) break; v = nw; }
-            v[nv++] = (pkg_age){im->pkg_used, im};
+            pkg_age item = {im->pkg_used, im, (uint8_t)(m == 0), {0}};
+            v[nv++] = item;
         }
     }
     { int vk_pool_remap_ro(void *mem, size_t len); int nvn_dirty_defrag(int (*)(void *, size_t)); struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0); int d = nvn_dirty_defrag(vk_pool_remap_ro); clock_gettime(CLOCK_MONOTONIC, &t1); static uint64_t nd;
@@ -445,7 +570,10 @@ void vk_tex_sweep(void) {
     pthread_mutex_unlock(&g_img_mu);
     free(v);
     static uint64_t total; total += idle + lru;
-    if (g_tex_frame % 3000 == 0) VKLOG("images: %llu live, %.0f MB of textures, %llu evicted so far (a newer texture over their memory)", (unsigned long long)g_img_n, g_img_bytes / 1048576.0, (unsigned long long)g_img_evicted);
+    { extern void vk_mem_stats(uint64_t *, uint64_t *, uint64_t *); uint64_t pm = 0, im = 0, sm = 0; vk_mem_stats(&pm, &im, &sm);
+      VKLOG("images: %llu live, %.0f MB of textures, %llu evicted | vk_mem: pool %llu MB, img_alloc %llu MB, scratch %llu MB, df_pending %llu MB",
+            (unsigned long long)g_img_n, g_img_bytes / 1048576.0, (unsigned long long)g_img_evicted,
+            (unsigned long long)pm, (unsigned long long)im, (unsigned long long)sm, (unsigned long long)vk_df_pending_mb()); }
     if ((idle || lru) && (g_tex_frame % 3000 == 0 || lru)) VKLOG("packaged textures: %llu not drawn for %d presents and %llu least recently drawn released their write protection (%llu pages; %llu so far); %d protected runs",
                     (unsigned long long)idle, PKG_IDLE, (unsigned long long)lru, (unsigned long long)(nvn_dirty_released() - before), (unsigned long long)total, runs);
 }
@@ -542,7 +670,8 @@ VkImageView vk_tex_view(const tex_t *t, const view_t *vw, int dim, int arrayed, 
     vk_watch(im, as_attachment ? "attachment" : "sampled or image");
     if (!as_attachment) { void vk_texdump_note(vkimg_t *im); vk_texdump_note(im); }
     const vkfmt_t *f = vk_fmt(vw && vw->set_format ? vw->format : t->d.format); if (!f) f = vk_fmt(t->d.format);
-    uint32_t lv0 = vw && vw->set_levels ? vw->base_level : 0, nlv = vw && vw->set_levels ? vw->nlevels : im->levels - lv0;
+    uint32_t lv0 = vw && vw->set_levels ? (vw->base_level > im->mip_skip ? vw->base_level - im->mip_skip : 0) : 0;
+    uint32_t nlv = vw && vw->set_levels ? vw->nlevels : im->levels - lv0;
     if (lv0 >= im->levels) lv0 = im->levels - 1; if (!nlv || lv0 + nlv > im->levels) nlv = im->levels - lv0;
     // a 3D image drawn into: the view's layers are depth slices of its level (the image is 2D-array compatible). Xenoblade Chronicles 3 renders its 16x16x16 colour grading
     // LUT one slice per pass through 2D views at layers 0-15; clamped to the image's one layer, every slice went to slice 0, and the graded title sky came out flat blue

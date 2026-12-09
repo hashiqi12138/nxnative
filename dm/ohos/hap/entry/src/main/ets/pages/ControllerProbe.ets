@@ -75,11 +75,15 @@ export interface PadKeyMap {
  *
  * The Switch bits are DM_BTN_* from dm_input.h.
  */
+export const PAD_KEY_MODE: number = 2313;   // KEYCODE_BUTTON_MODE (Guide / Home)
+
 export const PAD_KEY_CANDIDATES: PadKeyMap[] = [
   { code: 2301, bit: 1 << 0, label: 'A' },        // KEYCODE_BUTTON_A
   { code: 2302, bit: 1 << 1, label: 'B' },        // KEYCODE_BUTTON_B
   { code: 2304, bit: 1 << 2, label: 'X' },        // KEYCODE_BUTTON_X
   { code: 2305, bit: 1 << 3, label: 'Y' },        // KEYCODE_BUTTON_Y
+  { code: 2314, bit: 1 << 4, label: 'L3' },       // KEYCODE_BUTTON_THUMBL
+  { code: 2315, bit: 1 << 5, label: 'R3' },       // KEYCODE_BUTTON_THUMBR
   { code: 2307, bit: 1 << 6, label: 'L' },        // KEYCODE_BUTTON_L1
   { code: 2308, bit: 1 << 7, label: 'R' },        // KEYCODE_BUTTON_R1
   { code: 2309, bit: 1 << 8, label: 'ZL' },       // KEYCODE_BUTTON_L2

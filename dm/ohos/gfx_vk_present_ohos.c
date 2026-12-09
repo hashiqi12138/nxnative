@@ -709,6 +709,7 @@ static void present_window(vkimg_t *im, const int crop[4]) {
     double sub_ms = ms_since(&tq);
     if (dbg < 6) VKLOG("present step %d: submitted", dbg);
     r = vkQueuePresentKHR(V.q, &pi);
+    { extern void dm_crash_ensure_installed(void) __attribute__((weak)); if (dm_crash_ensure_installed) dm_crash_ensure_installed(); }
     { double prs_ms = ms_since(&tq) - sub_ms, tot = ms_since(&t0);
       if (tot > 50.0) present_slow(r == 0 ? "slow" : "present failed", acq_ms, sub_ms, prs_ms, tot); }
     if (dbg < 6) { VKLOG("present step %d: presented r=%d", dbg, r); dbg++; }

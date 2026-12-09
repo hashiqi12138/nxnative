@@ -343,7 +343,7 @@ int vk_pool_remap_ro(void *mem, size_t len) {
     pthread_rwlock_rdlock(&g_pool_mu);
     for (int i = 0; i < g_npool && !rc; i++) {
         vkpool_t *p = &g_pool[i]; if (p->base != (uint64_t)(uintptr_t)mem || p->end - p->base != len) continue;
-        if (!p->zero_copy) { if (!p->shadow) { rc = -1; break; } done += p->hi - p->lo; continue; }   // a copied pool: nothing to map again (its protection stays as it is), and done, so defrag stops taking its pages busy
+        if (!p->zero_copy) { done += p->hi - p->lo; continue; }   // a copied pool (lazy or materialized): nothing to map again (its protection stays as it is), and done, so defrag stops taking its pages busy
 #if defined(DM_OHOS)
         // OHOS: the OH_NativeBuffer mapping the pool was given at zero-copy time is still in place (mremap put
         // it at p->lo and nothing has unmapped it); only its protection differs from what defrag wants. Read-only
@@ -376,10 +376,17 @@ static void pool_add_one(const void *mem, uint64_t size, uint64_t base, uint64_t
 // DM_VK_ZEROCOPY_MAX_MB=<n>: pools bigger than n MB are copied, not zero-copy, and kept whole (a copied pool takes no hardware buffer, so no chunks). The Legion Y700
 // 2023's gralloc aborts the process (no error returned) allocating a hardware buffer for Unicorn Overlord's 860 MB pool, while its pools up to 250 MB are fine
 static int zc_over(uint64_t size) { static uint64_t m = 1; if (m == 1) { const char *e = getenv("DM_VK_ZEROCOPY_MAX_MB"); m = e && atoi(e) > 0 ? (uint64_t)atoi(e) << 20 : 0; } return m && size > m; }
+static int dm_zc_on(void);
 void mtl_pool_add(const void *mem, uint64_t size) {
     vk_init();
     if (!size) return;
-    uint64_t a = (uint64_t)(uintptr_t)mem, c = ((a | size) & 0xfff) || zc_over(size) ? size : ZC_CHUNK;
+    uint64_t a = (uint64_t)(uintptr_t)mem;
+#if defined(DM_OHOS)
+    uint64_t chunk = dm_zc_on() ? ZC_CHUNK : (64ull << 20);
+#else
+    uint64_t chunk = ZC_CHUNK;
+#endif
+    uint64_t c = ((a | size) & 0xfff) || zc_over(size) ? size : chunk;
     for (uint64_t o = 0; o < size; o += c) pool_add_one((const uint8_t *)mem + o, size - o < c ? size - o : c, a, a + size);
     if (size > c) VKLOG("memory pool %p +%#llx: %llu chunks of at most %#llx", mem, (unsigned long long)size, (unsigned long long)((size + c - 1) / c), c);
 }
@@ -393,6 +400,36 @@ static int dm_zc_on(void) { static int on = -1; if (on < 0) { const char *e = ge
 #else
 static int dm_zc_on(void) { return !getenv("DM_VK_NO_ZEROCOPY"); }   // Android: on unless switched off, as before
 #endif
+static uint64_t g_cp_live;
+void vk_pool_ensure(vkpool_t *p) {
+    if (!p || p->zero_copy || __atomic_load_n(&p->buf, __ATOMIC_ACQUIRE)) return;
+    pthread_rwlock_wrlock(&g_pool_mu);
+    if (!p->zero_copy && !p->buf) {
+        uint64_t size = p->hi - p->lo;
+        VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, size, POOL_USAGE, VK_SHARING_MODE_EXCLUSIVE};
+        VkBuffer buf; VkDeviceMemory mem; void *m;
+        VKCHK(vkCreateBuffer(V.dev, &bi, NULL, &buf));
+        VkMemoryRequirements req; vkGetBufferMemoryRequirements(V.dev, buf, &req);
+        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, req.size,
+            vk_mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)};
+        VKCHK(vkAllocateMemory(V.dev, &ai, NULL, &mem));
+        VKCHK(vkBindBufferMemory(V.dev, buf, mem, 0));
+        VKCHK(vkMapMemory(V.dev, mem, 0, VK_WHOLE_SIZE, 0, &m));
+        uint8_t *lo = (uint8_t *)(uintptr_t)p->lo;
+        p->span = nvn_dirty_span(lo, size);
+        if (p->span) nvn_dirty_protect(lo, size);
+        memcpy(m, lo, size);
+        p->synced = 1;
+        p->stamp0 = p->stamp = nvn_dirty_now();
+        p->mem = mem;
+        p->shadow = m;
+        __atomic_store_n(&p->buf, buf, __ATOMIC_RELEASE);
+        g_cp_live += req.size;
+        static int mlog;
+        if (mlog++ < 256) VKLOG("memory pool %p +%#llx materialized (copied live %.1f MB)", lo, (unsigned long long)size, g_cp_live / 1048576.0);
+    }
+    pthread_rwlock_unlock(&g_pool_mu);
+}
 static void pool_add_one(const void *mem, uint64_t size, uint64_t base, uint64_t end) {
     pthread_rwlock_wrlock(&g_pool_mu);
     if (g_npool == MAXPOOL) { pthread_rwlock_unlock(&g_pool_mu); die("[vk] too many memory pools"); }
@@ -401,6 +438,7 @@ static void pool_add_one(const void *mem, uint64_t size, uint64_t base, uint64_t
     int zc = ((uintptr_t)mem & 0xfff) || (size & 0xfff) ? -3 : !dm_zc_on() ? -4 : zc_over(end - base) ? -5 : pool_zero_copy(p, (uint8_t *)mem, size);
     if (zc) {
         static int said; if (!said++) VKLOG("[RED] memory pool %p +%#llx could not be zero-copy (%d): a GPU copy is refreshed before each submission (slow)", mem, (unsigned long long)size, zc);
+#if !defined(DM_OHOS)
         VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, size, POOL_USAGE, VK_SHARING_MODE_EXCLUSIVE};
         VKCHK(vkCreateBuffer(V.dev, &bi, NULL, &p->buf));
         VkMemoryRequirements req; vkGetBufferMemoryRequirements(V.dev, p->buf, &req);
@@ -408,6 +446,7 @@ static void pool_add_one(const void *mem, uint64_t size, uint64_t base, uint64_t
             vk_mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)};
         VKCHK(vkAllocateMemory(V.dev, &ai, NULL, &p->mem)); VKCHK(vkBindBufferMemory(V.dev, p->buf, p->mem, 0));
         void *m; VKCHK(vkMapMemory(V.dev, p->mem, 0, VK_WHOLE_SIZE, 0, &m)); p->shadow = m;
+#endif
     }
 #if defined(DM_OHOS)
     else {
@@ -438,7 +477,8 @@ void mtl_pool_del(const void *mem) {
         // (VM_PFNMAP vmas are not split: EINVAL, measured as pools falling back to copied after a while). The
         // VkBuffer goes with vk_defer_free_buffer below, past the fences.
         if (p.zero_copy) pool_copy_back(&p);
-        vk_defer_free_buffer(p.buf, p.mem);   // the native buffer goes with the imported memory's last reference
+        else if (p.buf) { uint64_t sz = p.hi - p.lo; g_cp_live = g_cp_live > sz ? g_cp_live - sz : 0; }
+        if (p.buf || p.mem) vk_defer_free_buffer(p.buf, p.mem);   // the native buffer goes with the imported memory's last reference
         if (p.ahb) {
 #if defined(DM_OHOS)
             nvn_dirty_remove_range(mem);   // in case registration raced this teardown (pool_add_one removes on success)
@@ -471,6 +511,7 @@ uint32_t vk_pool_gen(void) { return __atomic_load_n(&g_pool_gen, __ATOMIC_ACQUIR
 int vk_buf_at(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off) {
     vkpool_t *p = vk_pool_of(addr, len ? len : 1);
     if (!p) return 0;
+    vk_pool_ensure(p);
     *buf = p->buf; *off = addr - p->lo; return 1;
 }
 int mtl_addr(uint64_t addr, uint64_t len, void **buf, uint64_t *off) {
@@ -540,8 +581,8 @@ static VkQueryPool g_tsq; uint64_t g_gpu_ns;
 enum { CQ = 64 };
 static VkQueryPool g_cq;
 #define SCRATCH_BLOCK (8u << 20)
-typedef struct { VkBuffer b; VkDeviceMemory m; uint8_t *p; VkDeviceSize size, used; } scratch_blk;
-typedef struct { int kind; void *a; void *b; } dfree_t;   // 0 buffer+memory, 1 image+memory, 2 view
+typedef struct { VkBuffer b; VkDeviceMemory m; uint8_t *p; VkDeviceSize size, used, alloc_size; } scratch_blk;
+typedef struct { int kind; void *a; void *b; uint64_t sz; uint32_t mtype; } dfree_t;   // 0 buffer+memory, 1 image+memory, 2 view, 3 buffer view, 4 suballoc image
 typedef struct { int kind; volatile uint32_t *val; uint32_t mode, v; uint64_t addr; uint32_t type; int q; } post_op;   // q: a timestamp counter's query in g_cq, or -1
 struct vksub {
     VkCommandPool pool; VkCommandBuffer up, main; int up_used;
@@ -657,19 +698,63 @@ static void wait_fence(uint64_t f) {
 // replay ~3,000 draws a frame on a thread that is the frame's limit). The slot is then taken only after the completion thread has passed it (mtl_wait, g_done)
 // rather than as soon as the GPU has. DM_VK_X_NOPRERESET=1 (start-up): reset as they are begun
 static int g_prereset = -1;
+static uint64_t g_scratch_live, g_img_alloc_live, g_df_pending_live;
+// On OHOS/Maleoon (hvgr), vkFreeMemory() does not reliably return device pages to the kernel's
+// per-app GPU_OVER_LIMIT accounting (measured: 234 x 8 MB freed scratch blocks and 125+ evicted
+// images stayed counted as ~4.2 GB in hvgr). Recycle both scratch blocks and large image
+// VkDeviceMemory allocations across submissions instead of churning vkFreeMemory/vkAllocateMemory.
+enum { SCRATCH_FREE_CAP = 64, BIGIMG_FREE_CAP = 128 };
+static scratch_blk g_scratch_free[SCRATCH_FREE_CAP]; static int g_nscratch_free;
+static pthread_mutex_t g_scratch_free_mu = PTHREAD_MUTEX_INITIALIZER;
+typedef struct { VkDeviceMemory m; uint64_t size; uint32_t type; } bigimg_mem_t;
+static bigimg_mem_t g_bigimg_free[BIGIMG_FREE_CAP]; static int g_nbigimg_free;
+static int bigimg_recycle(VkDeviceMemory m, uint64_t sz, uint32_t type);
+static void df_free_one(const dfree_t *d) {
+    if (d->kind == 0) { vkDestroyBuffer(V.dev, (VkBuffer)d->a, NULL); if (d->b) vkFreeMemory(V.dev, (VkDeviceMemory)d->b, NULL); }
+    else if (d->kind == 1) {
+        vkDestroyImage(V.dev, (VkImage)d->a, NULL);
+        if (d->b) {
+            if (d->sz) __atomic_fetch_sub(&g_img_alloc_live, d->sz, __ATOMIC_RELAXED);
+            if (!d->sz || !bigimg_recycle((VkDeviceMemory)d->b, d->sz, d->mtype))
+                vkFreeMemory(V.dev, (VkDeviceMemory)d->b, NULL);
+        }
+    }
+    else if (d->kind == 4) { void img_sub_free_(void *); vkDestroyImage(V.dev, (VkImage)d->a, NULL); img_sub_free_(d->b); }
+    else if (d->kind == 2) vkDestroyImageView(V.dev, (VkImageView)d->a, NULL);
+    else if (d->kind == 3) vkDestroyBufferView(V.dev, (VkBufferView)d->a, NULL);
+}
+static void df_drain_slot(vksub_t *s) {
+    for (int i = 0; i < s->ndf; i++) {
+        df_free_one(&s->df[i]);
+        if (s->df[i].sz) __atomic_fetch_sub(&g_df_pending_live, s->df[i].sz, __ATOMIC_RELAXED);
+    }
+    s->ndf = 0;
+}
 static void slot_recycle(vksub_t *s) {   // the GPU has passed this slot's last submission: free what it held, rewind its allocators
     if (g_prereset < 0) { const char *e = getenv("DM_VK_X_NOPRERESET"); g_prereset = !(e && atoi(e)); }
     if (g_prereset) mtl_wait(s->fence, ~0ull); else wait_fence(s->fence);
-    for (int i = 0; i < s->ndf; i++) {
-        dfree_t *d = &s->df[i];
-        if (d->kind == 0) { vkDestroyBuffer(V.dev, (VkBuffer)d->a, NULL); if (d->b) vkFreeMemory(V.dev, (VkDeviceMemory)d->b, NULL); }
-        else if (d->kind == 1) { vkDestroyImage(V.dev, (VkImage)d->a, NULL); if (d->b) vkFreeMemory(V.dev, (VkDeviceMemory)d->b, NULL); }
-        else if (d->kind == 4) { void img_sub_free_(void *); vkDestroyImage(V.dev, (VkImage)d->a, NULL); img_sub_free_(d->b); }
-        else if (d->kind == 2) vkDestroyImageView(V.dev, (VkImageView)d->a, NULL);
-        else if (d->kind == 3) vkDestroyBufferView(V.dev, (VkBufferView)d->a, NULL);
+    df_drain_slot(s);
+    int keep = 0; VkDeviceSize kept = 0;
+    for (int i = 0; i < s->nblk; i++) {
+        scratch_blk *b = &s->blk[i];
+        b->used = 0;
+        if (kept + b->alloc_size <= (16u << 20)) {
+            kept += b->alloc_size; s->blk[keep++] = *b;
+        } else {
+            int pooled = 0;
+            if (b->alloc_size <= (16u << 20)) {
+                pthread_mutex_lock(&g_scratch_free_mu);
+                if (g_nscratch_free < SCRATCH_FREE_CAP) { g_scratch_free[g_nscratch_free++] = *b; pooled = 1; }
+                pthread_mutex_unlock(&g_scratch_free_mu);
+            }
+            if (!pooled) {
+                vkUnmapMemory(V.dev, b->m);
+                vkDestroyBuffer(V.dev, b->b, NULL); vkFreeMemory(V.dev, b->m, NULL);
+                __atomic_fetch_sub(&g_scratch_live, b->alloc_size, __ATOMIC_RELAXED);
+            }
+        }
     }
-    s->ndf = 0;
-    for (int i = 0; i < s->nblk; i++) s->blk[i].used = 0;
+    s->nblk = keep;
     for (int i = 0; i < s->ndp; i++) vkResetDescriptorPool(V.dev, s->dp[i], 0);
     s->dp_cur = 0; s->dp_counted = -1;
     // The pool is not reset: each command buffer is reset as it is begun again (the pool allows it). A reset of the transient pool made Adreno's driver free the
@@ -726,6 +811,22 @@ void *vk_scratch(VkDeviceSize n, VkDeviceSize align, VkBuffer *buf, VkDeviceSize
         if (o + n <= b->size) { b->used = o + n; *buf = b->b; *off = o; return b->p + o; }
     }
     if (s->nblk == s->capblk) { s->capblk = s->capblk ? 2 * s->capblk : 8; s->blk = realloc(s->blk, s->capblk * sizeof *s->blk); }
+    {
+        int found = -1;
+        pthread_mutex_lock(&g_scratch_free_mu);
+        for (int i = g_nscratch_free - 1; i >= 0; i--) {
+            if (g_scratch_free[i].size >= n) { found = i; break; }
+        }
+        if (found >= 0) {
+            scratch_blk reused = g_scratch_free[found];
+            g_scratch_free[found] = g_scratch_free[--g_nscratch_free];
+            pthread_mutex_unlock(&g_scratch_free_mu);
+            reused.used = n;
+            s->blk[s->nblk++] = reused;
+            *buf = reused.b; *off = 0; return reused.p;
+        }
+        pthread_mutex_unlock(&g_scratch_free_mu);
+    }
     scratch_blk *b = &s->blk[s->nblk++]; memset(b, 0, sizeof *b);
     static VkDeviceSize blk = 0; if (!blk) { const char *e = getenv("DM_VK_SCRATCH_MB"); blk = e && atoi(e) > 0 ? (VkDeviceSize)atoi(e) << 20 : SCRATCH_BLOCK; }
     b->size = n > blk ? (n + 0xffff) & ~0xffffull : blk;
@@ -734,21 +835,21 @@ void *vk_scratch(VkDeviceSize n, VkDeviceSize align, VkBuffer *buf, VkDeviceSize
     VkMemoryRequirements req; vkGetBufferMemoryRequirements(V.dev, b->b, &req);
     VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, req.size, vk_mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)};
     VKCHK(vkAllocateMemory(V.dev, &ai, NULL, &b->m)); VKCHK(vkBindBufferMemory(V.dev, b->b, b->m, 0));
+    b->alloc_size = req.size;
+    __atomic_fetch_add(&g_scratch_live, req.size, __ATOMIC_RELAXED);
     void *m; VKCHK(vkMapMemory(V.dev, b->m, 0, VK_WHOLE_SIZE, 0, &m)); b->p = m;
     b->used = n; *buf = b->b; *off = 0; return b->p;
 }
-static void df_add(int kind, void *a, void *b) {
+static void df_add(int kind, void *a, void *b, uint64_t sz, uint32_t mtype) {
+    dfree_t item = {kind, a, b, sz, mtype};
     if (g_cur < 0) {   // outside a submission (a pool finalized between frames): after everything submitted so far
         wait_fence(g_fence);
-        if (kind == 0) { vkDestroyBuffer(V.dev, (VkBuffer)a, NULL); if (b) vkFreeMemory(V.dev, (VkDeviceMemory)b, NULL); }
-        else if (kind == 1) { vkDestroyImage(V.dev, (VkImage)a, NULL); if (b) vkFreeMemory(V.dev, (VkDeviceMemory)b, NULL); }
-        else if (kind == 4) { void img_sub_free_(void *); vkDestroyImage(V.dev, (VkImage)a, NULL); img_sub_free_(b); }
-        else if (kind == 2) vkDestroyImageView(V.dev, (VkImageView)a, NULL);
-        else vkDestroyBufferView(V.dev, (VkBufferView)a, NULL);
+        df_free_one(&item);
         return;
     }
     vksub_t *s = cur(); if (s->ndf == s->capdf) { s->capdf = s->capdf ? 2 * s->capdf : 64; s->df = realloc(s->df, s->capdf * sizeof *s->df); }
-    s->df[s->ndf++] = (dfree_t){kind, a, b};
+    s->df[s->ndf++] = item;
+    if (sz) __atomic_fetch_add(&g_df_pending_live, sz, __ATOMIC_RELAXED);
 }
 // Image memory. Small images share blocks: each allocation the driver makes is a mapping of the process (Adreno maps them all), and a game with thousands of textures
 // ran towards the kernel's per-process mapping limit (Xenoblade Chronicles 3: about 9,400 driver mappings in its first area, 2,216 of them 172 KB). Images up to
@@ -759,20 +860,58 @@ enum { IMG_CLASSES = 18, IMG_BLOCK = 32 << 20 };
 typedef struct imgblk { VkDeviceMemory m; uint32_t type, cls, nslot, nfree; uint64_t bits[128]; struct imgblk *next; } imgblk;   // bits: 1 = slot free
 typedef struct { imgblk *b; uint32_t slot; } imgsub;
 static imgblk *g_imgblk[IMG_CLASSES]; static pthread_mutex_t g_imgblk_mu = PTHREAD_MUTEX_INITIALIZER;
+static int bigimg_recycle(VkDeviceMemory m, uint64_t sz, uint32_t type) {
+#if defined(DM_OHOS)
+    pthread_mutex_lock(&g_imgblk_mu);
+    if (g_nbigimg_free < BIGIMG_FREE_CAP) {
+        g_bigimg_free[g_nbigimg_free++] = (bigimg_mem_t){m, sz, type};
+        pthread_mutex_unlock(&g_imgblk_mu);
+        return 1;
+    }
+    pthread_mutex_unlock(&g_imgblk_mu);
+#else
+    (void)m; (void)sz; (void)type;
+#endif
+    return 0;
+}
 static VkDeviceSize img_class_size(int c) { return (c & 1 ? 6144ull : 4096ull) << (c >> 1); }   // 4K, 6K, 8K, 12K, 16K, 24K, ... 2M
-VkDeviceMemory vk_image_memory(const VkMemoryRequirements *req, uint32_t type, VkDeviceSize *off, void **sub) {
-    *off = 0; *sub = NULL;
+VkDeviceMemory vk_image_memory(const VkMemoryRequirements *req, uint32_t type, VkDeviceSize *off, void **sub, uint64_t *alloc_out) {
+    *off = 0; *sub = NULL; if (alloc_out) *alloc_out = req->size;
     int c = 0; while (c < IMG_CLASSES && img_class_size(c) < req->size) c++;
     if (c == IMG_CLASSES || req->size > IMG_SLOT_MAX || req->alignment > 4096) {   // memory of its own
+#if defined(DM_OHOS)
+        pthread_mutex_lock(&g_imgblk_mu);
+        int best = -1; uint64_t best_sz = UINT64_MAX;
+        uint64_t max_sz = req->size + (req->size >> 2) + (4ull << 20);
+        for (int i = 0; i < g_nbigimg_free; i++) {
+            if (g_bigimg_free[i].type == type && g_bigimg_free[i].size >= req->size &&
+                g_bigimg_free[i].size <= max_sz && g_bigimg_free[i].size < best_sz) {
+                best = i; best_sz = g_bigimg_free[i].size;
+            }
+        }
+        if (best >= 0) {
+            bigimg_mem_t reused = g_bigimg_free[best];
+            g_bigimg_free[best] = g_bigimg_free[--g_nbigimg_free];
+            pthread_mutex_unlock(&g_imgblk_mu);
+            if (alloc_out) *alloc_out = reused.size;
+            __atomic_fetch_add(&g_img_alloc_live, reused.size, __ATOMIC_RELAXED);
+            return reused.m;
+        }
+        pthread_mutex_unlock(&g_imgblk_mu);
+#endif
         VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, req->size, type}; VkDeviceMemory m;
-        return vkAllocateMemory(V.dev, &ai, NULL, &m) ? VK_NULL_HANDLE : m;
+        if (vkAllocateMemory(V.dev, &ai, NULL, &m)) return VK_NULL_HANDLE;
+        __atomic_fetch_add(&g_img_alloc_live, req->size, __ATOMIC_RELAXED);
+        return m;
     }
     pthread_mutex_lock(&g_imgblk_mu);
     imgblk *b = g_imgblk[c]; while (b && (b->type != type || !b->nfree)) b = b->next;
     if (!b) {
         b = calloc(1, sizeof *b); b->type = type; b->cls = (uint32_t)c; VkDeviceSize bs = img_class_size(c) * 64; if (bs < (2 << 20)) bs = 2 << 20; if (bs > IMG_BLOCK) bs = IMG_BLOCK; b->nslot = (uint32_t)(bs / img_class_size(c));   // 64 slots, 2 MB to 32 MB
-        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, (VkDeviceSize)b->nslot * img_class_size(c), type};
+        VkDeviceSize alloc_sz = (VkDeviceSize)b->nslot * img_class_size(c);
+        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, alloc_sz, type};
         if (vkAllocateMemory(V.dev, &ai, NULL, &b->m)) { pthread_mutex_unlock(&g_imgblk_mu); free(b); return VK_NULL_HANDLE; }
+        __atomic_fetch_add(&g_img_alloc_live, alloc_sz, __ATOMIC_RELAXED);
         for (uint32_t i = 0; i < b->nslot; i++) b->bits[i >> 6] |= 1ull << (i & 63);
         b->nfree = b->nslot; b->next = g_imgblk[c]; g_imgblk[c] = b;
     }
@@ -782,14 +921,109 @@ VkDeviceMemory vk_image_memory(const VkMemoryRequirements *req, uint32_t type, V
     imgsub *s = malloc(sizeof *s); s->b = b; s->slot = i; *sub = s; *off = (VkDeviceSize)i * img_class_size(c);
     return b->m;
 }
-static void img_sub_free(imgsub *s) {   // the slot is free again; blocks are kept (the next images of the class take them)
-    pthread_mutex_lock(&g_imgblk_mu); s->b->bits[s->slot >> 6] |= 1ull << (s->slot & 63); s->b->nfree++; pthread_mutex_unlock(&g_imgblk_mu); free(s);
+static void img_sub_free(imgsub *s) {   // the slot is free again; free empty blocks when every slot is returned
+    pthread_mutex_lock(&g_imgblk_mu);
+    imgblk *b = s->b;
+    b->bits[s->slot >> 6] |= 1ull << (s->slot & 63); b->nfree++;
+    if (b->nfree == b->nslot) {
+        imgblk **pp = &g_imgblk[b->cls];
+        while (*pp && *pp != b) pp = &(*pp)->next;
+        if (*pp == b) *pp = b->next;
+        VkDeviceMemory m = b->m;
+        VkDeviceSize alloc_sz = (VkDeviceSize)b->nslot * img_class_size((int)b->cls);
+        free(b);
+        pthread_mutex_unlock(&g_imgblk_mu);
+        vkFreeMemory(V.dev, m, NULL);
+        __atomic_fetch_sub(&g_img_alloc_live, alloc_sz, __ATOMIC_RELAXED);
+    } else {
+        pthread_mutex_unlock(&g_imgblk_mu);
+    }
+    free(s);
 }
-void vk_defer_free_buffer(VkBuffer b, VkDeviceMemory m) { df_add(0, (void *)b, (void *)m); }
-void vk_defer_free_image_sub(VkImage i, void *sub) { df_add(4, (void *)i, sub); }
+void vk_mem_stats(uint64_t *pool_mb, uint64_t *img_mb, uint64_t *scratch_mb) {
+    *pool_mb = __atomic_load_n(&g_cp_live, __ATOMIC_RELAXED) >> 20;
+    *img_mb = __atomic_load_n(&g_img_alloc_live, __ATOMIC_RELAXED) >> 20;
+    *scratch_mb = __atomic_load_n(&g_scratch_live, __ATOMIC_RELAXED) >> 20;
+}
+uint64_t vk_df_pending_mb(void) { return __atomic_load_n(&g_df_pending_live, __ATOMIC_RELAXED) >> 20; }
+void vk_drain_retired_slots(void) {
+    int locked = 0;
+    if (g_cur < 0) { pthread_mutex_lock(&g_sub_lock); locked = 1; }
+    uint64_t done = vk_fence_done();
+    for (int k = 0; k < NSLOT; k++) {
+        if (k == g_cur) continue;
+        vksub_t *s = &g_slot[k];
+        if (s->ndf && s->fence && s->fence <= done) df_drain_slot(s);
+    }
+    if (locked) pthread_mutex_unlock(&g_sub_lock);
+}
+void vk_defer_free_buffer(VkBuffer b, VkDeviceMemory m) { df_add(0, (void *)b, (void *)m, 0, 0); }
+void vk_defer_free_image_sub(VkImage i, void *sub) { df_add(4, (void *)i, sub, 0, 0); }
 void img_sub_free_(void *s) { img_sub_free((imgsub *)s); }
-void vk_defer_free_image(VkImage i, VkDeviceMemory m) { df_add(1, (void *)i, (void *)m); }
-void vk_defer_free_view(VkImageView v) { df_add(2, (void *)v, NULL); }
+void vk_defer_free_image(VkImage i, VkDeviceMemory m) { df_add(1, (void *)i, (void *)m, 0, 0); }
+void vk_defer_free_image_sz(VkImage i, VkDeviceMemory m, uint64_t alloc_size, uint32_t mem_type) { df_add(1, (void *)i, (void *)m, alloc_size, mem_type); }
+void vk_defer_free_view(VkImageView v) { df_add(2, (void *)v, NULL, 0, 0); }
+// Dedicated 8 MB synchronous staging uploader for large 2D texture levels on OHOS: avoids allocating
+// hundreds of 8 MB vk_scratch blocks simultaneously inside a single loading submission (measured:
+// 226 x 8 MB = 1.8 GB in Fast Fusion's race-entry load, triggering hvgr GPU_OVER_LIMIT).
+int vk_upload_sync_2d(vkimg_t *im, const void *src, size_t row_bytes, uint32_t w, uint32_t h, uint32_t bh, uint32_t by, VkImageAspectFlags asp, uint32_t lv, uint32_t ly) {
+    enum { UP_CHUNK = 8u << 20 };
+    if (!row_bytes || row_bytes > UP_CHUNK) return 0;
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static VkCommandPool pool; static VkCommandBuffer cb; static VkFence fence;
+    static VkBuffer buf; static VkDeviceMemory mem; static uint8_t *ptr;
+    static int init_done;
+    pthread_mutex_lock(&mu);
+    if (!init_done) {
+        init_done = 1;
+        VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, NULL, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, V.qf};
+        if (vkCreateCommandPool(V.dev, &pci, NULL, &pool) == VK_SUCCESS) {
+            VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+            VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, NULL, 0};
+            VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, UP_CHUNK, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_SHARING_MODE_EXCLUSIVE};
+            if (vkAllocateCommandBuffers(V.dev, &cai, &cb) == VK_SUCCESS &&
+                vkCreateFence(V.dev, &fci, NULL, &fence) == VK_SUCCESS &&
+                vkCreateBuffer(V.dev, &bci, NULL, &buf) == VK_SUCCESS) {
+                VkMemoryRequirements req; vkGetBufferMemoryRequirements(V.dev, buf, &req);
+                VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, req.size,
+                    vk_mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)};
+                void *m = NULL;
+                if (vkAllocateMemory(V.dev, &mai, NULL, &mem) == VK_SUCCESS &&
+                    vkBindBufferMemory(V.dev, buf, mem, 0) == VK_SUCCESS &&
+                    vkMapMemory(V.dev, mem, 0, VK_WHOLE_SIZE, 0, &m) == VK_SUCCESS) {
+                    ptr = (uint8_t *)m;
+                }
+            }
+        }
+    }
+    if (!ptr) { pthread_mutex_unlock(&mu); return 0; }
+    uint32_t max_rows = (uint32_t)(UP_CHUNK / row_bytes); if (!max_rows) max_rows = 1;
+    const uint8_t *base = (const uint8_t *)src;
+    for (uint32_t yb = 0; yb < by; yb += max_rows) {
+        uint32_t cby = by - yb < max_rows ? by - yb : max_rows;
+        uint32_t y0 = yb * bh;
+        uint32_t ch = y0 + cby * bh <= h ? cby * bh : h - y0;
+        size_t cbytes = (size_t)cby * row_bytes;
+        memcpy(ptr, base + (size_t)yb * row_bytes, cbytes);
+        VKCHK(vkResetCommandBuffer(cb, 0));
+        VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+        VKCHK(vkBeginCommandBuffer(cb, &bi));
+        if (im->layout != VK_IMAGE_LAYOUT_GENERAL) vk_tex_prepare(cb, im);
+        VkBufferImageCopy r = {0, 0, 0, {asp, lv, ly, 1}, {0, (int32_t)y0, 0}, {w, ch, 1}};
+        vkCmdCopyBufferToImage(cb, buf, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+        vk_img_barrier_all(cb);
+        VKCHK(vkEndCommandBuffer(cb));
+        VKCHK(vkResetFences(V.dev, 1, &fence));
+        VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, 0, NULL, NULL, 1, &cb, 0, NULL};
+        pthread_mutex_lock(&g_vk_queue_mu);
+        VkResult sr = vkQueueSubmit(V.q, 1, &si, fence);
+        pthread_mutex_unlock(&g_vk_queue_mu);
+        if (sr != VK_SUCCESS) { pthread_mutex_unlock(&mu); die("[vk] vk_upload_sync_2d submit: %d", sr); }
+        VKCHK(vkWaitForFences(V.dev, 1, &fence, VK_TRUE, UINT64_MAX));
+    }
+    pthread_mutex_unlock(&mu);
+    return 1;
+}
 // Descriptor pools: the allocator counts what each set takes and moves to a new pool before any count runs out. Adreno's driver does not refuse an
 // allocation past a pool's sizes: it succeeds and the submission then fails as a whole at vkEndCommandBuffer (VK_ERROR_OUT_OF_HOST_MEMORY; NEO's
 // handheld frames with 32-slot texture arrays crossed the old 8192 combined-sampler limit at about the 712th draw)
@@ -1078,7 +1312,9 @@ static void *completion_main(void *a) {
             if (o->q >= 0 && tend && vkGetQueryPoolResults(V.dev, g_cq, (uint32_t)o->q, 1, 8, &tq, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && tq <= tend) {
                 uint64_t back = (uint64_t)((double)(tend - tq) * V.props.limits.timestampPeriod * 12 / 625); if (back < now) ts = now - back; }
             // render_cond: a timestamp report's counter field is 0, as on the GPU (gfx_vk_exec.c render_cond evaluates conditions on it)
-            uint64_t rec[2] = {o->type == 0 || o->type == 0x10 ? (DM_GAME_RENDER_COND ? 0 : ts) : o->type == NVN_COUNTER_TYPE_SAMPLES_PASSED ? (1u << 20) : 0, ts}; memcpy((void *)(uintptr_t)o->addr, rec, sizeof rec);
+            uint64_t rec[2] = {o->type == 0 || o->type == 0x10 ? (DM_GAME_RENDER_COND ? 0 : ts) : o->type == NVN_COUNTER_TYPE_SAMPLES_PASSED ? (1u << 20) : 0, ts};
+            dm_guest_write_prepare((void *)(uintptr_t)o->addr, sizeof rec);
+            memcpy((void *)(uintptr_t)o->addr, rec, sizeof rec);
         }
         pthread_mutex_lock(&g_cmu); g_ch = c->next; if (!g_ch) g_ct = NULL; pthread_mutex_unlock(&g_cmu);
         if (g_prereset > 0 && c->rslot >= 0) { vksub_t *s = &g_slot[c->rslot];   // its command buffers reset here (slot_recycle); the slot is not taken before g_done passes this fence

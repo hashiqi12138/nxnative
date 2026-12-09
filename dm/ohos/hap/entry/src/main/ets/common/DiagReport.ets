@@ -665,7 +665,7 @@ export async function uploadReportBundle(
       header: {
         'Content-Type': 'application/zip',
         'X-NX-Title': titleId,
-        'X-NX-Category': category
+        'X-NX-Category': encodeURIComponent(category)
       },
       extraData: payload,
       expectDataType: http.HttpDataType.STRING,

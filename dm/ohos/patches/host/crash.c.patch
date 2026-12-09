@@ -162,7 +162,7 @@
  static int crash_read_u64(uint64_t base, int64_t byte_off, uint64_t *out) {
      if (byte_off < 0) {
          uint64_t d = (uint64_t)(-byte_off);
-@@ -269,28 +397,70 @@
+@@ -269,28 +397,87 @@
          }
          if (i >= 0) seen_above = 1;
          if (v < 0x100000000ull || (v & 3)) continue;
@@ -180,6 +180,8 @@
      }
      fputc('\n', f);
  }
++static struct sigaction g_prev_segv;
++
  static void on_crash(int sig, siginfo_t *si, void *uc_) {
      ucontext_t *uc = uc_;
 +    // The first thing that happens, before any hook or lock: one write(2) to the report's own descriptor. If a crash
@@ -187,12 +189,11 @@
 +    // is a different fault from one that happens inside the report.
 +#if defined(DM_OHOS)
 +    if (g_cs_fd >= 0) {
-+        // Capped: a fault that keeps returning to the kernel re-enters here for the same instruction, and the file
-+        // reached 12 MB of nothing but this line (Fast Fusion). The count says how many times the handler came back,
-+        // which is the difference between "reported once" and "looping".
-+        static _Atomic int seen; int n = atomic_fetch_add(&seen, 1);
-+        if (n < 64) {
-+            char h[128]; int hn = snprintf(h, sizeof h, "=== on_crash sig=%d tid=%d n=%d ===\n", sig, (int)gettid(), n + 1);
++        // Log only the first 4 handled faults so normal nvn_dirty write-protection faults
++        // never exhaust the counter before a real crash arrives.
++        static _Atomic int pre_seen; int pn = atomic_fetch_add(&pre_seen, 1);
++        if (pn < 4) {
++            char h[128]; int hn = snprintf(h, sizeof h, "=== on_crash sig=%d tid=%d n=%d ===\n", sig, (int)gettid(), pn + 1);
 +            if (hn > 0) { ssize_t w = write(g_cs_fd, h, (size_t)hn); (void)w; }
 +        }
 +    }
@@ -202,6 +203,7 @@
 -        int is_write = (int)((uc->uc_mcontext->__es.__esr >> 6) & 1);   // The WnR bit of ESR
 +        int is_write = (int)((DM_UC_ESR(uc) >> 6) & 1);   // The WnR bit of ESR
          for (int i = 0; i < g_nfault_hook; i++) if (g_fault_hook[i](si->si_addr, is_write, uc)) return;
+-    }
 +#if defined(DM_OHOS)
 +        // Every fault hook declined this address, so this is a real crash. Record what the dirty tracker saw while
 +        // its tables are still as the fault left them: which pools cover the address, each page's state and pin
@@ -214,7 +216,23 @@
 +            if (ln > 0) { ssize_t w = write(g_cs_fd, l, (size_t)ln); (void)w; }
 +        }
 +#endif
-     }
++    }
++#if defined(DM_OHOS)
++    if (g_cs_fd >= 0) {
++        static _Atomic int real_seen; int rn = atomic_fetch_add(&real_seen, 1);
++        if (rn < 16) {
++            char r[256];
++            int rlen = snprintf(r, sizeof r,
++                "[raw-crash] sig=%d tid=%d n=%d addr=%#llx pc=%#llx lr=%#llx sp=%#llx\n",
++                sig, (int)gettid(), rn + 1,
++                (unsigned long long)(uintptr_t)(si ? si->si_addr : NULL),
++                (unsigned long long)DM_UC_SS(uc)->__pc,
++                (unsigned long long)DM_UC_SS(uc)->__lr,
++                (unsigned long long)DM_UC_SS(uc)->__sp);
++            if (rlen > 0) { ssize_t w = write(g_cs_fd, r, (size_t)rlen); (void)w; }
++        }
++    }
++#endif
      crash_gate(sig);
 +#if defined(DM_OHOS)
 +    // Report progress markers to the crash file as they happen, not only when a line completes. The report is built
@@ -237,7 +255,7 @@
          for (int k = 0; k < 2; k++) { module_t *m = module_of((void *)at[k]);
              n += m ? snprintf(b + n, sizeof b - n, " %s=%s+%#llx", k ? "lr" : "pc", m->name, at[k] - (uint64_t)m->base) : snprintf(b + n, sizeof b - n, " %s=%#llx", k ? "lr" : "pc", at[k]); }
          n += snprintf(b + n, sizeof b - n, "\n");
-@@ -298,14 +468,17 @@
+@@ -298,14 +485,17 @@
          _exit(128 + sig);
      }
      funlockfile(stderr);
@@ -260,7 +278,7 @@
          if (a < 0x100000000ull || (a & 7) || vm_read_overwrite(mach_task_self(), (vm_address_t)a, sizeof w, (vm_address_t)w, &got) != KERN_SUCCESS || got != sizeof w) continue;
          fprintf(stderr, "[dm] *x%d:", i);
          for (int k = 0; k < 6; k++) off("", w[k]);
-@@ -314,19 +487,20 @@
+@@ -314,19 +504,20 @@
      // What the graphics layer knows of the addresses in the registers (dm_gfx_addr_note: the memory pool, a texture's storage, a GPU write the host recorded on the page). A game's own
      // data overwritten with float words (PRAGMATA's render command lists) asks whether the GPU or a host copy wrote there
      for (int i = 0; i < 29; i++) {
@@ -286,7 +304,7 @@
              else continue;
              if (*p == '+' || *p == '-') { long long d = strtoll(p, &p, 0); a += (uint64_t)d; }
              if (*p == '*') { uint64_t v = 0; vm_size_t got = 0; if (vm_read_overwrite(mach_task_self(), (vm_address_t)a, 8, (vm_address_t)&v, &got) != KERN_SUCCESS || got != 8) { fprintf(stderr, "[dm] peek %s: %#llx unreadable\n", tok, (unsigned long long)a); continue; } a = v; }
-@@ -338,8 +512,8 @@
+@@ -338,11 +529,17 @@
              fputc('\n', stderr);
          }
      }
@@ -297,7 +315,16 @@
      // How full the address space is: an allocation that found no room (a thread's stack, a realloc, a Metal heap) aborts with the footprint far below the memory limit (issue #2444)
      dm_vm_census(stderr);
      if (g_dump_hook) g_dump_hook();
-@@ -359,6 +533,37 @@
++#if defined(DM_OHOS)
++    if (sig == SIGSEGV && (g_prev_segv.sa_flags & SA_SIGINFO) && g_prev_segv.sa_sigaction && g_prev_segv.sa_sigaction != on_crash) {
++        sigaction(SIGSEGV, &g_prev_segv, NULL);
++        g_prev_segv.sa_sigaction(sig, si, uc_);
++    }
++#endif
+     _exit(128 + sig);
+ }
+ // The signal alternate stack is per thread: every guest thread must call this when it starts running (only then can the crash state be printed on the alternate stack on a stack overflow)
+@@ -359,6 +556,37 @@
  }
  void crash_install(void) {
      crash_thread_init();
@@ -335,3 +362,28 @@
      struct sigaction sa = {.sa_sigaction = on_crash, .sa_flags = SA_SIGINFO | SA_ONSTACK};
      sigaction(SIGALRM, &sa, 0);
      // Killing watchdogs are turned on only when a test explicitly sets DM_WATCH / DM_WATCH_STALL: the product (the player launches from the desktop, no environment variables) turns on neither.
+@@ -372,8 +600,23 @@
+         atomic_store(&g_watch_last_ns, watch_now_ns());
+         watchdog_start();
+     }
+-    sigaction(SIGSEGV, &sa, 0); sigaction(SIGBUS, &sa, 0); sigaction(SIGILL, &sa, 0); sigaction(SIGTRAP, &sa, 0);
++    sigaction(SIGSEGV, &sa, &g_prev_segv); sigaction(SIGBUS, &sa, 0); sigaction(SIGILL, &sa, 0); sigaction(SIGTRAP, &sa, 0);
+     // abort() too (an assertion or an uncaught exception in the host or a framework): Big Brain Academy: Brain vs. Brain died once with SIGABRT 11 minutes into a run with nothing
+     // in the log and no crash report, so where it came from was lost
+     sigaction(SIGABRT, &sa, 0);
+ }
++#if defined(DM_OHOS)
++void dm_crash_ensure_installed(void) {
++    struct sigaction cur;
++    if (sigaction(SIGSEGV, NULL, &cur) == 0 && cur.sa_sigaction != on_crash) {
++        Dl_info di = {0};
++        if (cur.sa_sigaction) dladdr((void *)cur.sa_sigaction, &di);
++        LOG("[RED] SIGSEGV handler overwritten (%p %s+%#llx); restoring on_crash",
++            (void *)cur.sa_sigaction, di.dli_fname ? di.dli_fname : "?",
++            (unsigned long long)(cur.sa_sigaction && di.dli_fbase ? (uintptr_t)cur.sa_sigaction - (uintptr_t)di.dli_fbase : 0));
++        if ((cur.sa_flags & SA_SIGINFO) && cur.sa_sigaction) g_prev_segv = cur;
++        struct sigaction sa = {.sa_sigaction = on_crash, .sa_flags = SA_SIGINFO | SA_ONSTACK};
++        sigaction(SIGSEGV, &sa, NULL);
++    }
++}
++#endif

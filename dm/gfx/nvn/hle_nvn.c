@@ -1458,7 +1458,12 @@ static __attribute__((noinline, cold)) uint8_t *cmd_alloc_slow(cmd_t *o, uint32_
         o->cb((NVNcommandBuffer *)o, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, size, o->cb_data);
     }
     if (cs_on()) { pthread_mutex_lock(&g_cs_mu); g_cs.bytes += size; g_cs.recs++; pthread_mutex_unlock(&g_cs_mu); }
-    uint8_t *p = o->cur; o->cur += size; o->used += size; put_hdr(p, 0, size);
+    uint8_t *p = o->cur; o->cur += size; o->used += size;
+#if defined(DM_OHOS)
+    { extern void dm_crash_ensure_installed(void) __attribute__((weak)); if (dm_crash_ensure_installed) dm_crash_ensure_installed(); }
+    dm_guest_write_prepare(p, size);
+#endif
+    put_hdr(p, 0, size);
     if (o->recording == 2) { o->begin = p; o->recording = 1; }
     if (o->recording) cmd_own_at(o, p);
     if (o->recording) {
@@ -1535,7 +1540,7 @@ static inline __attribute__((always_inline)) int nvn_piece_record(const void *li
     if (__builtin_expect(rem < 8u, 0)) { memset(h, 0, sizeof *h); return nvn_piece_record_bad(list, v, p, pe, h); }
     memcpy(h, p, sizeof *h);
     uint32_t sz = h->size;
-    if (__builtin_expect((size_t)(sz - 8u) <= rem - 8u && !(sz & 7u), 1)) return 1;
+    if (__builtin_expect((size_t)(sz - 8u) <= rem - 8u && !(sz & 7u) && h->op != OP_END && h->op != OP_JUMP && h->op != OP_CALL, 1)) return 1;
     return nvn_piece_record_bad(list, v, p, pe, h);
 }
 // CallCommands: the called recording's pieces join the caller's list (its records run in place at submit: what its command memory holds then, nvn_piece_record; its control

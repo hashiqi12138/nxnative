@@ -29,10 +29,14 @@ void dm_opengtx_shutdown(void) __attribute__((weak));
 void dm_host_teardown(const char *why);
 void dm_ohos_front_surface_lost(void);
 
+void dm_ohos_diag_mark_expected_exit(void) __attribute__((weak));
+void dm_ohos_diag_install_exit_guard(const char *root) __attribute__((weak));
+
 // Pre-restart teardown called from napi_bridge.c's async worker thread before ArkTS calls restartApp(want).
 // Flushes host state, drains graphics, deactivates OpenGTX, releases the native surface/swapchain, and removes
 // any active replay scratch file.
 void dm_ohos_prepare_exit(const char *why) {
+    if (dm_ohos_diag_mark_expected_exit) dm_ohos_diag_mark_expected_exit();
     dm_host_teardown(why ? why : "user quit");
     if (dm_opengtx_shutdown) dm_opengtx_shutdown();
     dm_ohos_front_surface_lost();
@@ -124,6 +128,23 @@ void dm_ohos_diag_prepare_launch(const char *root) __attribute__((weak));
 void dm_ohos_game_start(const char *root, const char *save, const char *temp) {
     mkdirs(root);
     if (dm_ohos_diag_prepare_launch) dm_ohos_diag_prepare_launch(root);
+    if (dm_ohos_diag_install_exit_guard) dm_ohos_diag_install_exit_guard(root);
+    // Persist active title id in <files>/last_title.txt so EntryAbility hiAppEvent can route
+    // system-captured APP_CRASH / APP_FREEZE payloads into the crashed game's folder.
+    {
+        const char *g = strstr(root, "/games/");
+        const char *tid = g ? g + 7 : NULL;
+        if (g && tid && *tid && !strchr(tid, '/')) {
+            char lt[1200];
+            size_t prefix = (size_t)(g - root);
+            if (prefix + 16 < sizeof lt) {
+                memcpy(lt, root, prefix);
+                snprintf(lt + prefix, sizeof lt - prefix, "/last_title.txt");
+                FILE *f = fopen(lt, "w");
+                if (f) { fprintf(f, "%s\n", tid); fclose(f); }
+            }
+        }
+    }
     setenv("DM_ROOT", root, 1);
     snprintf(g_buf[0], sizeof g_buf[0], "%s/RomFS", root);  setenv("DM_ROMFS", g_buf[0], 1);
     // The save belongs to the game, not to the app: DM_SAVE is <save>/<title id>, taken from the root's last
@@ -144,6 +165,11 @@ void dm_ohos_game_start(const char *root, const char *save, const char *temp) {
     // hle_audio.c's real_audio() defaults to TARGET_OS_IPHONE (0 here), so without this every output is silent. Set before
     // env.txt with no overwrite, so a pack may still choose DM_AUDIO=0 (tests / replay).
     setenv("DM_AUDIO", "1", 0);
+    {
+        static char ctl_buf[1200];
+        snprintf(ctl_buf, sizeof ctl_buf, "%s/ctl.txt", root);
+        setenv("DM_CTL", ctl_buf, 0);
+    }
     snprintf(g_buf[2], sizeof g_buf[2], "%s/env.txt", root); env_file(g_buf[2]);
     // hle_hid.c's DM_CTL polls a file the PC appends commands to. The shell cannot create a file in this
     // sandbox (SELinux allows overwriting an existing one only), so create it here; an empty file costs
