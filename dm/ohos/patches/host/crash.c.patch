@@ -121,9 +121,9 @@
  __attribute__((weak)) void dm_session_events_end_crash_sig(int sig) { (void)sig; }   // session_events.c provides the strong definition (standalone tests link crash.c alone)
  #ifndef dm_focus_seen
  __attribute__((weak)) int dm_focus_seen(void) { return 1; }                          // hle_oe.c: 1 in focus with no library applet open
-@@ -173,10 +280,23 @@
- void crash_off(const char *tag, uint64_t a) {   // Also used by diag.c
- #define off crash_off
+@@ -172,12 +279,25 @@
+ }
+ static void crash_off_to(FILE *f, const char *tag, uint64_t a, int is_ra) {
      module_t *m = module_of((void *)a);
 +    // dladdr walks the dynamic loader's module list under its lock, which is not signal-handler safe: a thread
 +    // holding that lock when the fault arrived leaves the report stuck here - the Fast Fusion crash file stopped at
@@ -133,21 +133,23 @@
 +    // to skip it.
 +    char b[256];
 +#if defined(CRASH_HOST_MODULES)
-+    const hmod_t *hm = m ? NULL : hmod_of((uintptr_t)a);
++    const hmod_t *hm = m ? NULL : hmod_of((uintptr_t)(is_ra && a ? a - 1 : a));
 +    if (hm) snprintf(b, sizeof b, " %s%s%s+%#llx", tag && *tag ? tag : "", tag && *tag ? "=" : "",
 +                     hm->name, (unsigned long long)(a - hm->lo));
 +    else crash_fmt_addr(b, sizeof b, tag, a, m, NULL);
 +#else
      Dl_info di;
--    int have = !m && dladdr((void *)a, &di);
+     // Return addresses point one instruction past the call (bl/blr); for a noreturn call at the end of a function
+     // (die/abort, diag_abort), a lands at +0 of the next symbol in .text, so look up a - 1 for host symbolization.
+-    int have = !m && dladdr((void *)(is_ra && a ? a - 1 : a), &di);
 -    char b[256];
-+    int have = !m && !g_crash_no_dladdr && dladdr((void *)a, &di);
++    int have = !m && !g_crash_no_dladdr && dladdr((void *)(is_ra && a ? a - 1 : a), &di);
      crash_fmt_addr(b, sizeof b, tag, a, m, have ? &di : NULL);
 +#endif
-     fputs(b, stderr);
+     fputs(b, f);
  }
- // Frame pointer backtrace: x29 chain [fp]=previous frame's fp, [fp+8]=return address; only 8-byte aligned, monotonically increasing frames are walked.
-@@ -233,6 +353,14 @@
+ void crash_off(const char *tag, uint64_t a) {   // Also used by diag.c
+@@ -239,6 +359,14 @@
  }
  __attribute__((weak)) void dm_gfx_addr_note(uint64_t a, char *note, size_t n) { (void)a; if (n) note[0] = 0; }   // nvn_mtl.m provides the strong definition
  __attribute__((weak)) void dm_vm_census(FILE *f) { (void)f; }   // memstat.m provides the strong definition (tests that link crash.c alone have none)
@@ -162,7 +164,7 @@
  static int crash_read_u64(uint64_t base, int64_t byte_off, uint64_t *out) {
      if (byte_off < 0) {
          uint64_t d = (uint64_t)(-byte_off);
-@@ -269,28 +397,87 @@
+@@ -275,28 +403,87 @@
          }
          if (i >= 0) seen_above = 1;
          if (v < 0x100000000ull || (v & 3)) continue;
@@ -255,19 +257,19 @@
          for (int k = 0; k < 2; k++) { module_t *m = module_of((void *)at[k]);
              n += m ? snprintf(b + n, sizeof b - n, " %s=%s+%#llx", k ? "lr" : "pc", m->name, at[k] - (uint64_t)m->base) : snprintf(b + n, sizeof b - n, " %s=%#llx", k ? "lr" : "pc", at[k]); }
          n += snprintf(b + n, sizeof b - n, "\n");
-@@ -298,14 +485,17 @@
+@@ -304,14 +491,17 @@
          _exit(128 + sig);
      }
      funlockfile(stderr);
 -    fprintf(stderr, "[dm] CRASH sig=%d", sig);
--    off("addr", (uint64_t)si->si_addr); off("pc", uc->uc_mcontext->__ss.__pc); off("lr", uc->uc_mcontext->__ss.__lr);
+-    off("addr", (uint64_t)si->si_addr); off("pc", uc->uc_mcontext->__ss.__pc); crash_off_to(stderr, "lr", uc->uc_mcontext->__ss.__lr, 1);
 -    fprintf(stderr, " sp=%#llx\n", uc->uc_mcontext->__ss.__sp);
 -    for (int i = 0; i < 29; i++) fprintf(stderr, "x%d=%#llx%s", i, uc->uc_mcontext->__ss.__x[i], i % 6 == 5 ? "\n" : " ");
 +    // Every part of the report ends in \n now, so cs_write emits it as it is written: a report interrupted midway
 +    // (the abort that ends a freeze killed this path before its final newline, Fast Fusion) still leaves every
 +    // completed line in the file, and [flush] marks how far it got.
 +    fprintf(stderr, "[dm] CRASH sig=%d\n", sig); cs_flush();
-+    off("addr", (uint64_t)si->si_addr); off("pc", DM_UC_SS(uc)->__pc); off("lr", DM_UC_SS(uc)->__lr); cs_flush();
++    off("addr", (uint64_t)si->si_addr); off("pc", DM_UC_SS(uc)->__pc); crash_off_to(stderr, "lr", DM_UC_SS(uc)->__lr, 1); cs_flush();
 +    fprintf(stderr, " sp=%#llx\n", DM_UC_SS(uc)->__sp); cs_flush();
 +    for (int i = 0; i < 29; i++) fprintf(stderr, "x%d=%#llx%s", i, DM_UC_SS(uc)->__x[i], i % 6 == 5 ? "\n" : " ");
      fprintf(stderr, "\n");
@@ -278,7 +280,7 @@
          if (a < 0x100000000ull || (a & 7) || vm_read_overwrite(mach_task_self(), (vm_address_t)a, sizeof w, (vm_address_t)w, &got) != KERN_SUCCESS || got != sizeof w) continue;
          fprintf(stderr, "[dm] *x%d:", i);
          for (int k = 0; k < 6; k++) off("", w[k]);
-@@ -314,19 +504,20 @@
+@@ -320,19 +510,20 @@
      // What the graphics layer knows of the addresses in the registers (dm_gfx_addr_note: the memory pool, a texture's storage, a GPU write the host recorded on the page). A game's own
      // data overwritten with float words (PRAGMATA's render command lists) asks whether the GPU or a host copy wrote there
      for (int i = 0; i < 29; i++) {
@@ -304,7 +306,7 @@
              else continue;
              if (*p == '+' || *p == '-') { long long d = strtoll(p, &p, 0); a += (uint64_t)d; }
              if (*p == '*') { uint64_t v = 0; vm_size_t got = 0; if (vm_read_overwrite(mach_task_self(), (vm_address_t)a, 8, (vm_address_t)&v, &got) != KERN_SUCCESS || got != 8) { fprintf(stderr, "[dm] peek %s: %#llx unreadable\n", tok, (unsigned long long)a); continue; } a = v; }
-@@ -338,11 +529,17 @@
+@@ -344,11 +535,17 @@
              fputc('\n', stderr);
          }
      }
@@ -324,7 +326,7 @@
      _exit(128 + sig);
  }
  // The signal alternate stack is per thread: every guest thread must call this when it starts running (only then can the crash state be printed on the alternate stack on a stack overflow)
-@@ -359,6 +556,37 @@
+@@ -365,6 +562,37 @@
  }
  void crash_install(void) {
      crash_thread_init();
@@ -362,7 +364,7 @@
      struct sigaction sa = {.sa_sigaction = on_crash, .sa_flags = SA_SIGINFO | SA_ONSTACK};
      sigaction(SIGALRM, &sa, 0);
      // Killing watchdogs are turned on only when a test explicitly sets DM_WATCH / DM_WATCH_STALL: the product (the player launches from the desktop, no environment variables) turns on neither.
-@@ -372,8 +600,23 @@
+@@ -378,8 +606,23 @@
          atomic_store(&g_watch_last_ns, watch_now_ns());
          watchdog_start();
      }

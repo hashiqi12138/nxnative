@@ -87,7 +87,7 @@
  }
  NVN(nvnDeviceGetInteger, void, const NVNdevice *d, NVNdeviceInfo what, int *out) {
      (void)d;
-@@ -1212,7 +1243,9 @@
+@@ -1215,7 +1246,9 @@
      // not rewrite that queue state (Xenoblade 2 creates its queue first).
      *(queue_t *)q = (queue_t){MAGIC('Q', 'U', 'E', 'U'), d, 0,
                              !d || ((const dev_t_ *)d)->origin == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT, nvn_new_serial()};
@@ -98,7 +98,7 @@
  }
  NVN(nvnQueueFinalize, void, NVNqueue *q) {
      nvn_queue_forget((queue_t *)q);
-@@ -1425,7 +1458,12 @@
+@@ -1428,7 +1461,12 @@
          o->cb((NVNcommandBuffer *)o, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, size, o->cb_data);
      }
      if (cs_on()) { pthread_mutex_lock(&g_cs_mu); g_cs.bytes += size; g_cs.recs++; pthread_mutex_unlock(&g_cs_mu); }
@@ -112,7 +112,7 @@
      if (o->recording == 2) { o->begin = p; o->recording = 1; }
      if (o->recording) cmd_own_at(o, p);
      if (o->recording) {
-@@ -1502,7 +1540,7 @@
+@@ -1505,7 +1543,7 @@
      if (__builtin_expect(rem < 8u, 0)) { memset(h, 0, sizeof *h); return nvn_piece_record_bad(list, v, p, pe, h); }
      memcpy(h, p, sizeof *h);
      uint32_t sz = h->size;
@@ -121,7 +121,7 @@
      return nvn_piece_record_bad(list, v, p, pe, h);
  }
  // CallCommands: the called recording's pieces join the caller's list (its records run in place at submit: what its command memory holds then, nvn_piece_record; its control
-@@ -4768,6 +4806,7 @@
+@@ -4804,6 +4842,7 @@
  // The host identifies stages by the control section and does not use the extension field: convert to plain NVNshaderData and hand it to SetShaders.
  typedef struct { NVNbufferAddress data; const void *control; uint64_t ext; } shader_data_ext;
  NVN_NOPROTO(nvnProgramSetShadersExt, NVNboolean, NVNprogram *p, int n, const shader_data_ext *sd) {

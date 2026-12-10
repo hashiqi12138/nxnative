@@ -8,7 +8,7 @@
  #include <errno.h>
  #include <ctype.h>
  #include <sched.h>
-@@ -494,7 +495,7 @@
+@@ -498,7 +499,7 @@
      (void)sig; (void)si;
      thr_t *t = pthread_getspecific(g_keythr);
      if (!t || !atomic_load(&t->pause_req) || atomic_load(&t->svc_regs)) return;
@@ -17,7 +17,7 @@
      if (!module_of((void *)__darwin_arm_thread_state64_get_pc(*ss))) return;   // in host code: do not stop; the requester resends
      g_lock();
      if (t->pause_req) {
-@@ -502,10 +503,10 @@
+@@ -506,10 +507,10 @@
          // x18 is the Apple platform register: the rewriter keeps the guest's x18 in its thread slot (patch_nso.py K18), and compiled game code may hold an object pointer there,
          // which a collector scanning this context (IL2CPP's, through GetThreadContext3) would otherwise not see. The rewriter's x18 sequences also park two registers up to 24 bytes
          // below sp for a few instructions, so the reported sp is 32 bytes lower: the collector scans the stack upward from it, and a few extra words cost a conservative scan nothing
@@ -30,7 +30,7 @@
          t->ctx_ok = 1;
          while (t->pause_req) { t->paused = 1; pthread_cond_broadcast(&t->pcv); g_cond_wait(&t->pcv, NULL); }
          t->paused = 0; t->ctx_ok = 0;
-@@ -515,7 +516,7 @@
+@@ -519,7 +520,7 @@
  // called by the gate on SVC entry / exit (gate_dispatch in hle.c)
  void thr_svc_enter(uint64_t *regs, uint64_t pc) {
      thr_t *t = pthread_getspecific(g_keythr); if (!t) return;
@@ -39,7 +39,7 @@
      if (atomic_load_explicit(&t->qos_pending, memory_order_relaxed) && atomic_exchange(&t->qos_pending, 0)) {
          g_lock(); qos_apply(t); g_unlock();
      }
-@@ -632,7 +633,12 @@
+@@ -636,7 +637,12 @@
  static void yield_spin_init(void);
  // Register the main thread and return its handle (passed to nnosInitialize as the main thread handle)
  uint32_t svc_thread_main_init(void) {
