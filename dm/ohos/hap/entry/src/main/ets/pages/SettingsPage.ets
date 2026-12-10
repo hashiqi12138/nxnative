@@ -25,6 +25,7 @@ import {
   BuildInfo,
   LocalReportEntry,
   PREF_DIAG_RELAY,
+  DEFAULT_DIAG_RELAY,
   getBuildInfo,
   readRecentLogs,
   copyToClipboard,
@@ -125,7 +126,8 @@ export struct SettingsPage {
       const lib = await preferences.getPreferences(ctx, PREF_LIBRARY);
       const src = lib.getSync(PREF_SOURCE, '') as string;
       if (typeof src === 'string' && src.length) { this.sourceSaved = src; this.sourceText = src; }
-      const relay = lib.getSync(PREF_DIAG_RELAY, '') as string;
+      const hasRelay = lib.hasSync(PREF_DIAG_RELAY);
+      const relay = lib.getSync(PREF_DIAG_RELAY, hasRelay ? '' : DEFAULT_DIAG_RELAY) as string;
       if (typeof relay === 'string' && relay.length) { this.relaySaved = relay; this.relayText = relay; }
       this.buildInfo = getBuildInfo();
       this.localReports = listLocalReports(ctx.filesDir);
@@ -823,7 +825,7 @@ export struct SettingsPage {
             Text('可选诊断上传中继（留空则仅本地保存或上传至上方局域网 pack_server；绝不自动后台上传）。')
               .fontSize(Font.caption).fontColor(TextToken.secondary).width('100%')
             Row({ space: Space.s2 }) {
-              TextInput({ text: this.relayText, placeholder: 'https://your-diag-relay.workers.dev（可选）' })
+              TextInput({ text: this.relayText, placeholder: DEFAULT_DIAG_RELAY })
                 .fontSize(Font.label)
                 .layoutWeight(1)
                 .type(InputType.Normal)

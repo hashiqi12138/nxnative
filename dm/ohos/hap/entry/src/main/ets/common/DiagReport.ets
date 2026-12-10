@@ -23,6 +23,7 @@ import { packSave, saveDir, SaveProgress } from '../pages/SaveData';
 import { PREF_SOURCE, normalizeSource } from '../pages/RemoteLibrary';
 
 export const PREF_DIAG_RELAY: string = 'diag_relay_url';
+export const DEFAULT_DIAG_RELAY: string = 'https://diag.hashiqi12138.ccwu.cc';
 const PREF_CRASH_ACK: string = 'crash_ack_map';
 
 export interface BuildInfo {
@@ -605,18 +606,57 @@ export async function exportReportWithPicker(
   }
 }
 
-/** Resolve configured upload endpoint: opt-in cloud relay first, else LAN pack_server. */
+/** Resolve configured upload endpoint: opt-in/default cloud relay first, else LAN pack_server. */
 export async function resolveUploadEndpoint(ctx: common.Context): Promise<string> {
   try {
     const lib = await preferences.getPreferences(ctx, 'library');
-    const relay: string = (lib.getSync(PREF_DIAG_RELAY, '') as string).trim();
+    const hasRelayKey: boolean = lib.hasSync(PREF_DIAG_RELAY);
+    const relay: string = (lib.getSync(PREF_DIAG_RELAY, hasRelayKey ? '' : DEFAULT_DIAG_RELAY) as string).trim();
     if (relay.length > 0) return relay.replace(/\/+$/, '') + '/report';
     const lan: string = (lib.getSync(PREF_SOURCE, '') as string).trim();
     if (lan.length > 0) return normalizeSource(lan) + '/report';
   } catch (_e) {
-    // none configured
+    return DEFAULT_DIAG_RELAY + '/report';
   }
   return '';
+}
+
+async function postReportOnce(
+  endpoint: string,
+  payload: ArrayBuffer,
+  titleId: string,
+  category: string
+): Promise<UploadResult> {
+  const req = http.createHttp();
+  try {
+    const resp = await req.request(endpoint, {
+      method: http.RequestMethod.POST,
+      header: {
+        'Content-Type': 'application/zip',
+        'X-NX-Title': titleId,
+        'X-NX-Category': encodeURIComponent(category)
+      },
+      extraData: payload,
+      expectDataType: http.HttpDataType.STRING,
+      connectTimeout: 10000,
+      readTimeout: 30000
+    });
+    if (resp.responseCode >= 200 && resp.responseCode < 300 && typeof resp.result === 'string') {
+      const parsed = JSON.parse(resp.result as string) as Record<string, Object>;
+      const code = typeof parsed['code'] === 'string' ? parsed['code'] as string : '';
+      dmhost.log(`diag upload ok: ${code} -> ${endpoint}`);
+      return { ok: true, code: code, endpoint: endpoint, error: '' };
+    }
+    const errHttp = `HTTP ${resp.responseCode}`;
+    dmhost.log(`diag upload failed: ${errHttp} -> ${endpoint}`);
+    return { ok: false, code: '', endpoint: endpoint, error: errHttp };
+  } catch (e) {
+    const errMsg = e instanceof Error ? e.message : JSON.stringify(e);
+    dmhost.log(`diag upload error: ${errMsg} -> ${endpoint}`);
+    return { ok: false, code: '', endpoint: endpoint, error: errMsg };
+  } finally {
+    req.destroy();
+  }
 }
 
 /**
@@ -658,31 +698,16 @@ export async function uploadReportBundle(
     return { ok: false, code: '', endpoint: endpoint, error: `读取压缩包失败: ${e instanceof Error ? e.message : JSON.stringify(e)}` };
   }
 
-  const req = http.createHttp();
-  try {
-    const resp = await req.request(endpoint, {
-      method: http.RequestMethod.POST,
-      header: {
-        'Content-Type': 'application/zip',
-        'X-NX-Title': titleId,
-        'X-NX-Category': encodeURIComponent(category)
-      },
-      extraData: payload,
-      expectDataType: http.HttpDataType.STRING,
-      connectTimeout: 10000,
-      readTimeout: 30000
-    });
-    if (resp.responseCode >= 200 && resp.responseCode < 300 && typeof resp.result === 'string') {
-      const parsed = JSON.parse(resp.result as string) as Record<string, Object>;
-      const code = typeof parsed['code'] === 'string' ? parsed['code'] as string : '';
-      return { ok: true, code: code, endpoint: endpoint, error: '' };
-    }
-    return { ok: false, code: '', endpoint: endpoint, error: `HTTP ${resp.responseCode}` };
-  } catch (e) {
-    return { ok: false, code: '', endpoint: endpoint, error: e instanceof Error ? e.message : JSON.stringify(e) };
-  } finally {
-    req.destroy();
+  const candidates: string[] = [endpoint];
+  if (endpoint.startsWith('https://')) {
+    candidates.push('http://' + endpoint.slice('https://'.length));
   }
+  let lastRes: UploadResult = { ok: false, code: '', endpoint: endpoint, error: '未知错误' };
+  for (const url of candidates) {
+    lastRes = await postReportOnce(url, payload, titleId, category);
+    if (lastRes.ok) return lastRes;
+  }
+  return lastRes;
 }
 
 /** Build a ready-to-paste GitHub Issue diagnostic summary string. */
