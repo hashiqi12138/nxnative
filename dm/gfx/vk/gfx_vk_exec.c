@@ -105,6 +105,7 @@ static int g_x_rtmaxcol;   // DM_VK_RT_MAXCOL (live): colour slots at/above this
 // second one-attachment pass re-runs the captured draws writing only that slot, so its true store lands (a layer copy would be wrong: the shader writes different data per layer).
 static struct { int idxed; p_draw d; p_draw_idx di; } P_sp[16]; static int P_nsp, P_sp_capture, P_sp_owe, P_sp_slot;
 static int g_x_fsoutmask;   // DM_VK_FS_OUT_MASK=1: diagnostic, disable writes to locations absent from the fragment shader
+static int g_skip_coarse_zpre;   // DM_VK_SKIP_COARSE_ZPRE (live, default 1 on Maleoon): skip coarse biased depth-only pre-passes in colour passes
 static uint64_t g_x_depthvs; static unsigned g_x_depthfunc;   // DM_VK_X_DEPTHFUNC=VS十六进制:NVN比较函数；仅诊断，默认关闭
 static int g_vbound = 1;   // DM_VK_VBOUND (see vbuf_bound)
 // DM_VK_PROF_SLOW=1 (live): a submission whose replay took over 40 ms logs where it went: pipelines built on the replay thread, textures (vk_tex: images made and
@@ -182,6 +183,7 @@ static void x_read(void) { const char *c = getenv("DM_VK_CB_DRAWS"); g_x_cbdraws
     g_x_rtaliasfmt = (e = getenv("DM_VK_RT_ALIAS_FMT")) ? atoi(e) : 0;
     g_x_rtmaxcol = (e = getenv("DM_VK_RT_MAXCOL")) ? atoi(e) : 0;
     g_x_fsoutmask = (e = getenv("DM_VK_FS_OUT_MASK")) && atoi(e);
+    g_skip_coarse_zpre = (e = getenv("DM_VK_SKIP_COARSE_ZPRE")) ? atoi(e) : (V.props.vendorID == 0x19e5u ? 1 : 0);
     g_x_depthvs = 0; g_x_depthfunc = 0;
     if ((e = getenv("DM_VK_X_DEPTHFUNC"))) { unsigned long long vs; unsigned func;
         if (sscanf(e, "%llx:%u", &vs, &func) == 2 && func >= 1 && func <= 8) { g_x_depthvs = vs; g_x_depthfunc = func; } }
@@ -1791,6 +1793,14 @@ static int prepare_draw(int prim, int indexed) {
             k.blend_en |= 1u << i;
             k.bl[i].src = S.blend[i].src_rgb; k.bl[i].dst = S.blend[i].dst_rgb; k.bl[i].srca = S.blend[i].src_a; k.bl[i].dsta = S.blend[i].dst_a; k.bl[i].eq = S.blend[i].eq_rgb; k.bl[i].eqa = S.blend[i].eq_a;
         }
+    }
+    // On Maleoon (TBDR), coarse depth-only terrain pre-passes with large positive slope bias
+    // (e.g. BotW's 362679b14007e5cc: ncol=6, wmask=0, stencil=0, pofs.factor=30) can poke in front
+    // of concave rock/cliff transitions and leave pure-black (0,0,0) triangles in the G-buffer.
+    // Skipping them removes the black patches and avoids 65 redundant pre-pass draws per frame.
+    if (g_skip_coarse_zpre && k.ncol > 0 && !k.st && k.dt && k.dw && k.bias_en && S.pofs.factor >= 16.0f) {
+        int any_wm = 0; for (uint32_t i = 0; i < k.ncol; i++) any_wm |= k.wmask[i];
+        if (!any_wm) return 0;
     }
     // Dual-source blending: NVN blends colour target 0 with the shader's output 1 as its second source (factors SRC1_*, 0x10-0x13), the translator declares that output at
     // location 1, and Vulkan takes the second source only from location 0, index 1 (with location 1 the blend reads undefined values: Pokémon Legends: Arceus's post effects,
