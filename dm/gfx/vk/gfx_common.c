@@ -37,6 +37,12 @@ uint64_t mtl_upload_bytes(void) { return 0; }
 uint64_t mtl_upload_gpu_ns_take(void) { return 0; }
 uint64_t mtl_upload_ns_take(void) { return 0; }
 void mtl_use_stats(uint64_t *c, uint64_t *s) { *c = *s = 0; }
+void mtl_wt_stats(uint64_t *blits, uint64_t *bytes) { *blits = *bytes = 0; }
+int mtl_tex_write_subregion(const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, const uint8_t *src, size_t row, size_t img, int bw, int bh, int bpb) {
+    (void)t; (void)level; (void)layer0; (void)r; (void)src; (void)row; (void)img; (void)bw; (void)bh; (void)bpb;
+    return 0;
+}
+void mtl_tex_storage_cpu_written(const tex_t *t) { (void)t; }
 void dm_gfx_passdump_next(long n) { (void)n; }
 void dm_gfx_shot_at(long k, const char *path) { (void)k; (void)path; }
 void dm_gfx_texdump_next(const char *path) { (void)path; }
