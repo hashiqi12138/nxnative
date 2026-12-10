@@ -290,21 +290,46 @@ void vk_tex_prepare(VkCommandBuffer cb, vkimg_t *im) {
 }
 // Upload a packaged texture from guest memory: each level and layer deswizzled into scratch memory, copied in by the upload command buffer
 uint64_t g_pkg_n, g_pkg_bytes, g_pkg_ns;   // packaged texture uploads: count, bytes, CPU time (the replay's per-frame line)
-static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f);
+static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f, int track_dirty);
 static void pkg_upload(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
     struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
-    pkg_upload_(im, t, f);
+    pkg_upload_(im, t, f, 1);
     clock_gettime(CLOCK_MONOTONIC, &b); g_pkg_ns += (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec)); g_pkg_n++; g_pkg_bytes += t->L.size;
 }
-static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
+static int mem_any(const uint8_t *p, size_t n) {
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) { uint64_t v; memcpy(&v, p + i, 8); if (v) return 1; }
+    for (; i < n; i++) if (p[i]) return 1;
+    return 0;
+}
+extern int nvn_flushed(const void *p, uint64_t n);
+// First-use fill of a non-packaged texture whose storage the CPU flushed via nvnMemoryPoolFlushMappedRange
+// (e.g. BotW's precomputed System/KSys/sky.skybin 256x32x16 3D in-scattering table + 256x64 transmittance + 64x64 irradiance LUTs).
+static int tex_init_fill(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
+    if (!t->mem || !t->pool || t->has_layout || !t->L.size) return 0;
+    if (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) return 0;
+    if (t->d.samples > 1 || f->depth || f->stencil) return 0;
+    static int flush_fill = -1;
+    if (flush_fill < 0) { const char *e = getenv("DM_NVN_FLUSH_FILL"); flush_fill = !e || atoi(e) != 0; }
+    if (!flush_fill || !nvn_flushed(t->mem, t->L.size)) return 0;
+    if (!mem_any(t->mem, t->L.size)) return 0;
+    pkg_upload_(im, t, f, 0);
+    static uint64_t nf;
+    if (nf++ < 16) VKLOG("initial content: ser=%llu %ux%ux%u format %#x target %d filled from flushed storage (%llu so far)",
+        (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, t->d.target, (unsigned long long)nf);
+    return 1;
+}
+static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f, int track_dirty) {
     { static int n; const char *e = getenv("DM_VK_LOG_UPLOADS"); if (e && atoi(e) && n < 60) { n++;   // which packaged textures are (re-)uploaded
         VKLOG("upload: serial %llu %ux%ux%u nvn format %#x (vk %d) target %d levels %u layers %u flags %#x stride %u size %llu mem %p, tileH*100 %d%s",
               (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, f->vk, t->d.target, im->levels, im->layers, t->d.flags, t->d.stride, (unsigned long long)t->L.size,
               (const void *)t->mem, (int)t->L.tileH * 100, im->packaged > 1 ? " (again)" : ""); } }
-    if (im->packaged < 100) im->packaged++;
-    nvn_dirty_protect(t->mem, t->L.size);
-    im->pkg_stamp = nvn_dirty_now(); im->pkg_span = nvn_dirty_span(t->mem, t->L.size); im->pkg_seen = im->pkg_stamp;
-    im->pkg_mem = t->mem; im->pkg_len = t->L.size; im->pkg_released = 0;
+    if (track_dirty) {
+        if (im->packaged < 100) im->packaged++;
+        nvn_dirty_protect(t->mem, t->L.size);
+        im->pkg_stamp = nvn_dirty_now(); im->pkg_span = nvn_dirty_span(t->mem, t->L.size); im->pkg_seen = im->pkg_stamp;
+        im->pkg_mem = t->mem; im->pkg_len = t->L.size; im->pkg_released = 0;
+    }
     int linear = (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) != 0;
     unsigned bw = f->bw ? f->bw : 1, bh = f->bh ? f->bh : 1, bpb = f->bpb;
     if (!bpb) { VKRED_ONCE(12, "packaged texture format %#x has no block size", t->d.format); return; }
@@ -490,7 +515,9 @@ static vkimg_t *vk_tex_(const tex_t *t) {
             if (now != im->pkg_seen && nvn_dirty_since_span(im->pkg_span, t->mem, t->L.size, im->pkg_stamp)) pkg_upload(im, t, f);   // pages written since the upload
             im->pkg_seen = now;
         }
-    } else if (fresh) vk_tex_prepare(vk_upload_cmd(), im);
+    } else if (fresh) {
+        if (!tex_init_fill(im, t, f)) vk_tex_prepare(vk_upload_cmd(), im);
+    }
     return im;
 }
 // Packaged textures give up their write protection (nvn_dirty_release; drawn again, they are uploaded and protected again) when not drawn for PKG_IDLE presents, and the

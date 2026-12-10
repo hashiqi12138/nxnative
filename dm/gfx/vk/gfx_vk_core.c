@@ -478,6 +478,7 @@ void mtl_pool_del(const void *mem) {
         // VkBuffer goes with vk_defer_free_buffer below, past the fences.
         if (p.zero_copy) pool_copy_back(&p);
         else if (p.buf) { uint64_t sz = p.hi - p.lo; g_cp_live = g_cp_live > sz ? g_cp_live - sz : 0; }
+        free(p.hot);
         if (p.buf || p.mem) vk_defer_free_buffer(p.buf, p.mem);   // the native buffer goes with the imported memory's last reference
         if (p.ahb) {
 #if defined(DM_OHOS)
@@ -553,10 +554,25 @@ static void vk_pools_sync_(VkCommandBuffer cb) {
             memcpy(p->shadow, lo, size); g_sync_bytes += size; g_sync_full++; p->synced = 1; p->stamp0 = p->stamp = st; continue; }
         // judged against the sync before the last: a write whose fault took its generation before the last sync's stamp but stored it after that sync looked
         // at its block would otherwise never count (its page is writable from then on, and clean by every later stamp). A dirty block is copied twice
+        if (!p->hot) p->hot = calloc((size_t)((size + BLK - 1) / BLK), 1);
+        p->sync_n++;
+        int cool = (p->sync_n & 1023u) == 0;
         for (uint64_t off = 0; off < size; off += BLK) {
             uint64_t n = size - off < BLK ? size - off : BLK;
-            if (!nvn_dirty_since_span(p->span, lo + off, n, p->stamp0)) continue;
-            nvn_dirty_protect(lo + off, n); memcpy(p->shadow + off, lo + off, n); g_sync_bytes += n;
+            uint32_t bi = (uint32_t)(off / BLK);
+            int is_hot = p->hot && p->hot[bi] >= 2;
+            if (!is_hot && !nvn_dirty_since_span(p->span, lo + off, n, p->stamp0)) continue;
+            if (p->hot) {
+                if (is_hot) {
+                    if (cool) { p->hot[bi] = 1; nvn_dirty_protect(lo + off, n); }
+                } else {
+                    if (p->hot[bi] < 2) p->hot[bi]++;
+                    if (p->hot[bi] < 2) nvn_dirty_protect(lo + off, n);
+                }
+            } else {
+                nvn_dirty_protect(lo + off, n);
+            }
+            memcpy(p->shadow + off, lo + off, n); g_sync_bytes += n;
         }
         p->stamp0 = p->stamp; p->stamp = st;
     }
@@ -614,9 +630,8 @@ static void pools_copy_back(const struct vksub *s) {
         int touched = 0;
         for (int k = 0; k < s->ngw && !touched; k++) if (s->gw[k].lo < p->hi && p->lo < s->gw[k].hi) touched = 1;
         if (!touched) continue;   // this submission wrote nothing here: copying the whole pool back would only move bytes that did not change (a 162 MB pool took seconds)
-        if (!(p->flags & 0x2)) { memcpy((void *)(uintptr_t)p->lo, p->shadow, p->hi - p->lo); continue; }
         for (int k = 0; k < s->ngw; k++) { uint64_t lo = s->gw[k].lo > p->lo ? s->gw[k].lo : p->lo, hi = s->gw[k].hi < p->hi ? s->gw[k].hi : p->hi;
-            if (lo < hi) memcpy((void *)(uintptr_t)lo, p->shadow + (lo - p->lo), hi - lo); } }
+            if (lo < hi) { dm_guest_write_prepare((void *)(uintptr_t)lo, hi - lo); memcpy((void *)(uintptr_t)lo, p->shadow + (lo - p->lo), hi - lo); } } }
     pthread_rwlock_unlock(&g_pool_mu);
 }
 static VkCommandBuffer g_slot_main_cb(void) { return g_slot[g_cur].main; }
