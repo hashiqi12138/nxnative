@@ -47,7 +47,6 @@ import feral_defaults
 import gro_defaults
 import ini_defaults
 import kt_defaults
-import redengine3_defaults
 import ue3_defaults
 import proc_group   # a tool's run in a process group of its own, stopped whole
 import run_saves   # cloud saves off for the build's host runs (tool_env, the prebuild)
@@ -1187,7 +1186,7 @@ def scratch_work(default_dir, gid, environ=None):
         except OSError: pass
 
 
-SLOW_SCRATCH_FS = ('exfat', 'msdos', 'smbfs', 'nfs')   # file systems where per-shader small-file churn is slow or fragile (FSKit user-space exFAT/FAT, network SMB/NFS)
+SLOW_SCRATCH_FS = vol_space.SLOW_SCRATCH_FS   # file systems where per-shader small-file churn is slow or fragile (FSKit user-space exFAT/FAT, network SMB/NFS)
 SCRATCH_GB = 4   # the free space the system's temporary folder needs to take WORK: Metroid Prime 4 Beyond's 260,000 shaders had at most about 700 MB there at once
 
 
@@ -1825,9 +1824,6 @@ def packed_romfs(repo, game, app, *, trinity_overlay=None):
                         and (source / commandline.name).is_file()
                         and (source / 'bin/gameconf.cfg').is_file() and (source / 'content/content0/shaderswitch2.cache').is_file()
                         and rfs.is_image(source))
-    main = game / 'ExeFS/main'
-    redengine_scripts = (app == 0x040012F028BC2000 and main.is_file() and build_id(main) == redengine3_defaults.MAIN
-                         and rfs.is_image(source) and redengine3_defaults.matches(source))
     trinity_scripts = (trinity_overlay is not None and rfs.is_image(source)
                        and (source / 'arc/data.trpfs').is_file() and (source / TRINITY_DESCRIPTOR).is_file()
                        and not (source / TRINITY_SCRIPT).exists()
@@ -1842,7 +1838,7 @@ def packed_romfs(repo, game, app, *, trinity_overlay=None):
         if rules.is_file():
             break
     else:
-        if not files and not redengine_layout and not redengine_scripts and not trinity_scripts:
+        if not files and not redengine_layout and not trinity_scripts:
             return source
         adapter, path = None, None
     # The title can have a provisional profile. Keep its native defaults with the title's build inputs in the repository.
@@ -1856,9 +1852,6 @@ def packed_romfs(repo, game, app, *, trinity_overlay=None):
             raise BuildError(f'{adapter.__name__} has no source file to fingerprint')
         input_files.extend((rules, Path(adapter.__file__)))
     generated_paths = [commandline.as_posix()] if redengine_layout else []
-    if redengine_scripts:
-        input_files.append(Path(redengine3_defaults.__file__))
-        generated_paths.append(redengine3_defaults.TYPE_ROOT)
     if trinity_scripts:
         input_files.extend(repo / 'dm/gfx/tools' / name for name in ('trinity_steps.py', 'shader_split.py'))
         generated_paths.extend(p.as_posix() for p in (TRINITY_DESCRIPTOR, TRINITY_SCRIPT))
@@ -1876,19 +1869,7 @@ def packed_romfs(repo, game, app, *, trinity_overlay=None):
                 if (overlay / TRINITY_SCRIPT).is_file():
                     script_changes.append((image.find(TRINITY_DESCRIPTOR.as_posix()), (overlay / TRINITY_DESCRIPTOR).read_bytes()))
                     additions.append((TRINITY_SCRIPT, (overlay / TRINITY_SCRIPT).read_bytes()))
-        if redengine_scripts:
-            script_changes = redengine3_defaults.script_changes(source, image)
-            options_path = source / commandline
-            if not options_path.is_file():
-                options_path = source / commandline.name
-            options = options_path.read_bytes().rstrip()
-            if b'-forcescriptcompilation' not in options.lower().split():
-                options += b' -forcescriptcompilation'
-            if options_path == source / commandline:
-                script_changes.append((image.find(commandline.as_posix()), options + b'\r\n'))
-            else:
-                additions.append((commandline, options + b'\r\n'))
-        elif redengine_layout:
+        if redengine_layout:
             additions.append((commandline, (source / commandline.name).read_bytes()))
         if adapter is not None:
             settings = [line.split('\t') for line in rules.read_text().splitlines() if line.strip() and not line.startswith('#')]
@@ -1922,8 +1903,6 @@ def packed_romfs(repo, game, app, *, trinity_overlay=None):
                 if updated != data:
                     changes.append((key, updated))
         for file, relative in zip(files, relpaths):
-            if relative == commandline and redengine_scripts:
-                continue
             try:
                 image.find(relative.as_posix())
             except FileNotFoundError:
@@ -1952,16 +1931,11 @@ def packed_romfs(repo, game, app, *, trinity_overlay=None):
                         image = rfs.Image(staged)
             parent = image.find(relative.parent.as_posix())
             romfs_image.add_file(image, parent, relative.name, data)
-        if redengine_scripts:
-            image = rfs.Image(staged)
-            romfs_image.lowercase_tree(image, image.find(redengine3_defaults.TYPE_ROOT))
         os.replace(staged, dst)
     atomic_text(stamp, fingerprint(inputs, romfs_image.file_identity(dst)) + '\n')
     if changes:
         location = paths[0] if len(paths) == 1 else f'{len(paths)} config archives'
         say(f'game defaults: applied {count} native settings in {location}')
-    if redengine_scripts:
-        say('game defaults: adapt the supplied Witcher 3 scripts to the executable and compile them at startup')
     for relative, _ in additions:
         say(f'game defaults: added {relative.as_posix()}')
     return rfs.Path(dst)
@@ -2118,6 +2092,20 @@ def resolve_exefs_patches(cli_dirs, setting_spec='', env_spec: str | None = None
     return ':'.join(resolved)
 
 
+def resolve_romfs_overlays(cli_dirs):
+    """The iOS app's packed mod folders (--romfs-overlay), each a RomFS root as DM_ROMFS_OVERLAY names one, in priority order (the first wins).
+
+    Returns a colon-separated string of resolved folder paths, or '' when none are given."""
+    resolved = []
+    for item in cli_dirs or []:
+        for d in exefs_patch.split_dirs(item):
+            p = Path(d).expanduser().resolve()
+            if not p.is_dir():
+                raise BuildError(f'--romfs-overlay folder does not exist: {p}')
+            resolved.append(str(p))
+    return ':'.join(resolved)
+
+
 def collect_nros(py, repo, romfs, dst, env, logs):
     """The NROs a game registers in NRR files (RomFS *.nrr) and loads at run time with nn::ro, found by their SHA-256 as loose files or inside the RomFS's archives (dm/tools/nro_collect.py):
     {module name: NRO path}, {} for a game without NRRs. The host maps their rewritten copies at start and loads one when the game asks (loader.c "NRO modules"; Super Smash Bros. Ultimate:
@@ -2185,7 +2173,7 @@ def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False):
     try: own = [l for l in (repo / 'dm/games' / Path(env.get('DM_GAME') or '-').name / 'game.tsv').read_text(encoding='utf-8').splitlines() if l.startswith('build\t')]
     except OSError: own = []
     exefs_files, exefs_entries = exefs_patch.folder_fingerprint_inputs(env.get('DM_EXEFS_PATCHES'))
-    key = fingerprint(('files', [repo / 'dm/tools' / f for f in ('patch_nso.py', 'exefs_patch.py', 'jump_solver.py', 'nso.py', 'mod_layout.py', 'nso_code.py', 'nso_asm.py', 'nso_syms.py', 'nso_match.py', 'ue_cvar.py', 'ue_malloc.py', 'ue_region.py', 'ue_ring.py', 'snowdrop_pools.py', 'loader_census.py', 'fps_target.py', 'monolith_fps.py', 'ue_fixed_rate.py', 'unity_fps.py', 'unity_bucket.py')] + patch_files(repo, exe_dir, mods, env.get('DM_GAME')) + list(src.values()) + ([manifest] if manifest.is_file() else [])), names, capstone.__version__,
+    key = fingerprint(('files', [repo / 'dm/tools' / f for f in ('patch_nso.py', 'exefs_patch.py', 'jump_solver.py', 'nso.py', 'mod_layout.py', 'nso_code.py', 'nso_asm.py', 'nso_syms.py', 'nso_match.py', 'ue_cvar.py', 'ue_malloc.py', 'ue_region.py', 'ue_ring.py', 'snowdrop_pools.py', 'monolith_region.py', 'loader_census.py', 'fps_target.py', 'monolith_fps.py', 'ue_fixed_rate.py', 'unity_fps.py', 'unity_bucket.py')] + patch_files(repo, exe_dir, mods, env.get('DM_GAME')) + list(src.values()) + ([manifest] if manifest.is_file() else [])), names, capstone.__version__,
                       {k: env.get(k) for k in ('DM_PATCH_FRONT', 'DM_GAME', 'DM_EXEFS_PATCHES')}, own,
                       ('files', exefs_files), exefs_entries)
     if rewrite_outputs_complete(out, names, manifest.is_file()) and reused(kf, key) is not None:
@@ -2301,7 +2289,11 @@ def glslc_done(d):   # capture files written whole: a GLSLC output (magic 0x1986
     return out
 
 
-def apple_silicon():   # hw.optional.arm64 is 1 on Apple silicon (for a Python under Rosetta too); an Intel Mac has no such key
+def apple_silicon():
+    """On macOS an arm64 process already proves Apple silicon, without spawning sysctl (a Seatbelt sandbox may refuse hw.optional.arm64 with "Operation not permitted").
+    For x86_64 Python, hw.optional.arm64 is 1 under Rosetta on Apple silicon (so check_native_python() names Rosetta) and missing on an Intel Mac"""
+    if sys.platform != 'darwin': return False
+    if os.uname().machine == 'arm64': return True
     return subprocess.run(['sysctl', '-n', 'hw.optional.arm64'], capture_output=True, text=True).stdout.strip() == '1'
 
 
@@ -2679,7 +2671,7 @@ def capture_shaders(repo, d, patched, work, env, logs, g, api, msl=None, aoc=Non
     for x in ('save', 'temp', 'msl'): (rd / x).mkdir(parents=True)
     # Everything the run writes stays in <id>_build, including the temporary GL compiler outputs.
     henv = dict(env, DM_ROMFS=str(rfs.source(d)), DM_SAVE=str(rd / 'save'), DM_TEMP=str(rd / 'temp'), DM_MSL_DIR=str(msl or rd / 'msl'), **{C['env']: str(cap)})
-    if api == 'vk' and (route := g.get('vk_capture_route', '')): henv['DM_KEYS'] = route
+    if route := g.get(f'{api}_capture_route', ''): henv['DM_KEYS'] = route
     if msl: henv['DM_NVN_SHMAP'] = str(g.table('shader_map.tsv'))
     if aoc: henv['DM_AOC_DIR'] = str(aoc)
     if api == 'gl':   # id Tech 4's BFG renderer: every render program converted by the game itself (exit 1: main has no such renderer)
@@ -3839,6 +3831,7 @@ def other_programs(args, g, first=None, *, provisional=False, discovered=None, a
             sub.in_programs = dict(first or {}, program_of=app if app is not None else g.title_id)
             sub.parent_romfs = parent_romfs
             sub.glslc_play = None   # captures were supplied for the selected program
+            sub.romfs_overlay = None   # packed once by program 0's iOS build
             if provisional: sub.profile_out = str(g.dir.parent)   # share program 0's profile root so one DM_GAMES_DIR reaches all provisional profiles
             if auto and info and info.get('in_base') and not info.get('in_update'):
                 sub.package = f'v{base_version}'   # sibling exists only in the base NSP (not patched by the update)
@@ -4054,6 +4047,7 @@ def parse_args(argv):
                     'a large file (AltServer: 2 GiB; the game files then need --romfs separate too) (default: the SHADER_FILES setting, off)')
     ap.add_argument('--prepare-xcode', action='store_true', help='prepare a per-game Xcode project and add it to the shared workspace instead of packing an IPA (requires keeping extracted files)')
     ap.add_argument('--acnh-speedfix', type=Path, metavar='DIR', help='opt in to Animal Crossing 60 fps on iOS using a checkout of tmouh/acnh-60fps v1.4.6')
+    ap.add_argument('--romfs-overlay', action='append', metavar='DIR', help='iOS: mod folder(s) of game files (each a RomFS root, as DM_ROMFS_OVERLAY takes one) packed into the app and layered over its RomFS, in priority order: the first wins (repeatable or :-separated)')
     ap.add_argument('--exefs-patches', action='append', metavar='DIR', help='folder(s) of Atmosphère/IPSwitch ExeFS code patches (*.ips, *.pchtxt) to bake into modules before rewriting, in priority order (repeatable or :-separated; default: EXEFS_PATCHES / DM_EXEFS_PATCHES)')
     ap.add_argument('--platform', choices=('ios', 'mac', 'mac-app'), help='ios = the IPA (or the Xcode project); mac = for development: build only what running the game on this Mac needs (the Mac shaders and the Mac host, '
                     'no iOS shaders, Xcode project or IPA), keep the extracted files and print the command that runs the game; mac-app = what mac builds, then a self-contained, double-clickable '
@@ -4308,6 +4302,9 @@ def _main(args, cleanup):
         if mac: raise BuildError('--acnh-speedfix needs --platform ios. Use scripts/prepare_acnh_60.py for the Mac.')
         speedfix = speedfix.expanduser().resolve()
         if not speedfix.is_dir(): raise BuildError(f'--acnh-speedfix checkout does not exist: {speedfix}')
+    romfs_overlay = getattr(args, 'romfs_overlay', None)
+    if romfs_overlay and mac:
+        raise BuildError(f'--romfs-overlay packs mod folders into the iPhone app: it cannot be combined with --platform {platform} (on the Mac, pass them in DM_ROMFS_OVERLAY when starting the game)')
     seen_shaders = SEEN_SHADERS if args.seen_shaders is None else args.seen_shaders
     if seen_shaders and not mac: raise BuildError('--seen-shaders / SEEN_SHADERS builds a partial library of Mac shaders: it needs --platform mac or mac-app')
     if args.mac_sign and not mac_pack: raise BuildError('--mac-sign signs the Mac app: it needs --platform mac-app')
@@ -4379,6 +4376,8 @@ def _main(args, cleanup):
         say(f'ExeFS code patches: {exefs_spec}')
     else:
         env.pop('DM_EXEFS_PATCHES', None)
+    overlay_spec = resolve_romfs_overlays(romfs_overlay)
+    if overlay_spec: say(f'mod folders packed into the app: {overlay_spec}')
     want = args.title_id or TITLE_ID
     if want and not re.fullmatch(r'[0-9A-Fa-f]{16}', want): raise BuildError(f'--title-id / TITLE_ID takes a title ID, 16 hex digits: {want}')
     if PROGRAM_INDEX and (dump == 'folder' or existing):
@@ -4751,6 +4750,8 @@ def _main(args, cleanup):
     ipa_env = dict(env, GAME=g.id, W=str(ipa_work), PATCHED=str(patched), ROMFS=str(romfs), MSL_IOS=str(ios), GFXAPI=gfx, DM_PYTHON=py, DM_DISPLAY_NAME=app_name, DM_BUNDLE_ID=bundle_id, AOC=str(aoc or ''), DM_XCODE_DERIVED_DATA=str(work / 'xcode-derived-data'), DM_TEAM_ID=team_id, DM_LANG=lang, CONTROL=str(control))
     if ios_variant:
         ipa_env.update(DM_IOS_VARIANT=str(ios_variant), PATCHED=str(ios_variant / 'patched'))
+    if overlay_spec: ipa_env['DM_IOS_ROMFS_OVERLAY'] = overlay_spec   # build_ipa.sh packs them as <App>/mods/<NNN>, which main.m layers over the RomFS
+    else: ipa_env.pop('DM_IOS_ROMFS_OVERLAY', None)
     ipa_env.pop('FONT_PY', None)
     if prepare_xcode: ipa_env['DM_XCODE_PROJECT_DIR'] = str(project.parent)
     separate = romfs_mode == 'separate'

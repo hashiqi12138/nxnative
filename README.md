@@ -17,6 +17,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Cyberpunk 2077](dm/games/0400DDB020648000/README.md)
 - [Devil May Cry 5](dm/games/0400CA902660C000/README.md) — opening tested
 - [Donkey Kong Bananza](dm/games/040074A01BF12000/README.md)
+- [eFootball Kick-Off!](dm/games/0400984020BE8000/README.md) — opening and training pitch tested with the Mac development build
 - [ELDEN RING Tarnished Edition](dm/games/0400F5802371E000/README.md)
 - [Fast Fusion](dm/games/040041E0212AE000/README.md)
 - [Fire Emblem Fortune's Weave](dm/games/04007EF01F8AE000/README.md) — up to 120 fps
@@ -31,13 +32,16 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Nintendo Switch 2 Welcome Tour](dm/games/040057C02159A000/README.md) — Area A tested; exhibits need further testing
 - [Nintendo Switch Sports Resort](dm/games/04008E001F098000/README.md)
 - [Orbitals](dm/games/040032B023CA4000/README.md) — two players: a controller for player 2
+- [Persona 3 Reload](dm/games/040091C0232EE000/README.md) — opening and Iwatodai Station tested with the Mac development build
 - [Pokémon Legends: Z-A – Nintendo Switch 2 Edition](dm/games/0100F43008C44000/README.md#nintendo-switch-2-edition) — opening and Lumiose Station tested
 - [Pokémon Pokopia](dm/games/0400A3A01EE4C000/README.md)
 - [PRAGMATA](dm/games/0400C76024710000/README.md)
 - [Red Dead Redemption: Nintendo Switch 2 Edition](dm/games/040000B0196AA000/README.md)
 - [Resident Evil 7 Biohazard Gold Edition](dm/games/0400101024F7A000/README.md) — opening tested
+- [Resident Evil Requiem](dm/games/0400A58024718000/README.md) — opening tested
 - [Splatoon Raiders](dm/games/0400380020056000/README.md)
 - [Star Fox](dm/games/0400E88025B1A000/README.md)
+- [Stellar Blade Complete Edition](dm/games/0400341027E14000/README.md) — opening tested with the Mac development build
 - [Super Mario Bros. Wonder – Nintendo Switch 2 Edition + Meetup in Bellabel Park](dm/games/040015100B514001/README.md)
 - [The Elder Scrolls V: Skyrim Anniversary Edition](dm/games/04008C6024BB4000/README.md) — opening tested
 - [The Legend of Zelda: Ocarina of Time](dm/games/0400486024DEC000/README.md)
