@@ -4784,7 +4784,7 @@ static BOOL obj_is_tex(id object) {
     return is_texture;
 }
 
-static int g_red_once[191];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
+static int g_red_once[193];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
 #define RED_ONCE(k, ...) do { _Static_assert((k) < sizeof g_red_once / sizeof *g_red_once, "a RED_ONCE key past g_red_once: raise its size"); if (!g_red_once[k]++) MLOG("[RED] " __VA_ARGS__); } while (0)
 // NVN vertex streams 0–15 → Metal vertex buffer slots: 0–13 go to 16–29 (30 is the constant fallback buffer), 14 and 15 to 14 and 15. Metal has only the 31 slots 0–30; translated shaders use only buffer(0) (the argument buffer),
 // and the host's own vertex functions read no vertex buffers. 13 Sentinels uses stream 15, and the old 16 + stream went out of range (Metal assertion: buffer index (31) must be < 31)
@@ -5962,6 +5962,60 @@ static void rb_swap_rows(uint8_t *p, size_t wb, size_t rows, size_t nz, size_t r
         else for (size_t i = 0; i < wb / 2; i++) q[i] = (uint16_t)((q[i] & ~m) | (q[i] & 31u) << shift | (q[i] >> shift & 31u));
     }
 }
+// Three-component uncompressed formats (0x19–0x24: RGB8 / RGB16 / RGB32): Metal has no 3-component pixel formats, so the host holds them in the matching 4-component format
+// (RGBA8 / RGBA16 / RGBA32, swizzled with alpha = 1 in nvn_fmt_to_mtl) and converts where bytes cross between guest memory and the host texture: uploads (pkg_upload_),
+// buffer ↔ texture copies (rgb3_expand_gpu / rgb3_pack_gpu), and ReadTexels (rgb3_pack_rows). Returns the bytes per component (1, 2 or 4), or 0 for any other format.
+static int rgb3_comp_bytes(int f) {
+    if (f >= NVN_FORMAT_RGB8 && f <= NVN_FORMAT_RGB8I) return 1;
+    if (f >= NVN_FORMAT_RGB16F && f <= NVN_FORMAT_RGB16I) return 2;
+    if (f >= NVN_FORMAT_RGB32F && f <= NVN_FORMAT_RGB32I) return 4;
+    return 0;
+}
+// Encoded alpha = 1 bits for the 4th component when widening a 3-component format to its 4-component Metal equivalent.
+static uint32_t rgb3_alpha_bits(int f) {
+    switch (f) {
+        case NVN_FORMAT_RGB8: return 0xFFu;
+        case NVN_FORMAT_RGB8SN: return 0x7Fu;
+        case NVN_FORMAT_RGB16F: return 0x3C00u;
+        case NVN_FORMAT_RGB16: return 0xFFFFu;
+        case NVN_FORMAT_RGB16SN: return 0x7FFFu;
+        case NVN_FORMAT_RGB32F: return 0x3F800000u;
+        default: return 1u;   // RGB8UI/I, RGB16UI/I, RGB32UI/I: raw integer 1
+    }
+}
+// Expands packed 3-component texels to 4-component in place within rows of `row` bytes (`row >= w * 4 * comp`, `row` aligned to `4 * comp`), setting alpha to `one`.
+static void rgb3_expand_rows(uint8_t *p, size_t w, size_t rows, size_t nz, size_t row, size_t img, int comp, uint32_t one) {
+    for (size_t z = 0; z < nz; z++) for (size_t y = 0; y < rows; y++) {
+        uint8_t *r = p + z * img + y * row;
+        if (comp == 4) {
+            uint32_t *q = (uint32_t *)r;
+            for (size_t x = w; x-- > 0; ) {
+                uint32_t c0 = q[3 * x], c1 = q[3 * x + 1], c2 = q[3 * x + 2];
+                q[4 * x] = c0; q[4 * x + 1] = c1; q[4 * x + 2] = c2; q[4 * x + 3] = one;
+            }
+        } else if (comp == 2) {
+            uint16_t *q = (uint16_t *)r;
+            for (size_t x = w; x-- > 0; ) {
+                uint16_t c0 = q[3 * x], c1 = q[3 * x + 1], c2 = q[3 * x + 2];
+                q[4 * x] = c0; q[4 * x + 1] = c1; q[4 * x + 2] = c2; q[4 * x + 3] = (uint16_t)one;
+            }
+        } else {
+            for (size_t x = w; x-- > 0; ) {
+                uint8_t c0 = r[3 * x], c1 = r[3 * x + 1], c2 = r[3 * x + 2];
+                r[4 * x] = c0; r[4 * x + 1] = c1; r[4 * x + 2] = c2; r[4 * x + 3] = (uint8_t)one;
+            }
+        }
+    }
+}
+// Packs 4-component host texels back to 3-component guest rows.
+static void rgb3_pack_rows(uint8_t *dst, size_t drow, size_t dimg, const uint8_t *src, size_t srow, size_t simg, size_t w, size_t rows, size_t nz, int comp) {
+    size_t sb = (size_t)comp * 4u, db = (size_t)comp * 3u;
+    for (size_t z = 0; z < nz; z++) for (size_t y = 0; y < rows; y++) {
+        const uint8_t *s = src + z * simg + y * srow;
+        uint8_t *d = dst + z * dimg + y * drow;
+        for (size_t x = 0; x < w; x++) memcpy(d + x * db, s + x * sb, db);
+    }
+}
 // A zero-copy buffer over [addr, addr + len) for the open upload batch, which retires it with its staging, for a large pool, or a pool no address was given out in and that is not resident: a
 // one-time read must not leave that memory wired. In Ocarina of Time's first scene, pools that hold only textures took 4.6 GB of the working set against 1.6 GB for the textures made from them.
 // nil elsewhere (or if it is refused: the caller looks the address up as usual). The GPU only reads it, so it is made over the pages the upload has just protected, not through pool_buf,
@@ -6029,8 +6083,9 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
     if (!d) return nil;
     d.usage |= keep & (MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView);
     int rb_shift = rb_packed_shift(t->d.format);   // the RGB565 family is repacked into Metal's order on the CPU (rb_packed_shift)
+    int rgb3 = rgb3_comp_bytes(t->d.format);       // 3-component formats are widened to 4 components on the CPU (rgb3_expand_rows)
     int linear = (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) != 0;   // linear storage no view could take (linear_fit): its rows are copied on the CPU
-    int direct = !linear && !rb_shift && stamp && direct_upload_on() && g_nvn_deswz_gpu && !(t->pool && nvn_sparse_pool(t->pool)) && nvn_deswz_gpu_direct_supported(&t->d);
+    int direct = !linear && !rb_shift && !rgb3 && stamp && direct_upload_on() && g_nvn_deswz_gpu && !(t->pool && nvn_sparse_pool(t->pool)) && nvn_deswz_gpu_direct_supported(&t->d);
     if (direct) d.usage |= MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView;
     id<MTLTexture> mt = reuse && reuse.pixelFormat == d.pixelFormat && reuse.width == d.width && reuse.height == d.height && reuse.mipmapLevelCount == d.mipmapLevelCount && reuse.textureType == d.textureType
                         && (reuse.usage & d.usage) == d.usage
@@ -6047,6 +6102,7 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
         *stamp = nvn_dirty_now();
         if (sparse) nvn_sparse_protect(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size); else nvn_dirty_protect(t->mem, t->L.size); }
     int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
+    size_t mbpb = rgb3 ? (size_t)rgb3 * 4u : (size_t)bpb;
     unsigned layers = (t->d.target == 4 || t->d.target == 9) ? t->d.depth : t->d.target == 8 ? 6 : t->d.target == 3 ? t->d.height : 1;   // a cube array's depth counts layer-faces (tex_desc)
     // Taken after the stamp and the protect: a write that lands from here on faults and is found at the next look
     uint8_t *need = NULL; unsigned nimg = (unsigned)d.mipmapLevelCount * layers, nup = 0;
@@ -6059,25 +6115,25 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
     for (unsigned l = 0; l < d.mipmapLevelCount; l++) {
         uint32_t w, h, z; tex_lsize(t, l, &w, &h, &z);
         unsigned n = layers; if (need) { n = 0; for (unsigned y = 0; y < layers; y++) n += need[l * layers + y]; }
-        total += (size_t)((w + bw - 1) / bw) * bpb * ((h + bh - 1) / bh) * z * n;
+        total += (size_t)((w + bw - 1) / bw) * mbpb * ((h + bh - 1) / bh) * z * n;
     }
     g_bp_up_bytes += total;
     void *mb; uint64_t mo;
     // A texture in a large pool (BIG_MIN) or one that holds only textures is read through a buffer of its own, held by the upload batch: a one-time read must not leave that memory wired for good
     id<MTLBuffer> upsrc = nil; unsigned src_batch = 0;   // the upload batch that holds upsrc (g_up_seq)
-    if (!linear && !rb_shift && !sparse && g_nvn_deswz_gpu) { up_begin(); upsrc = up_big_src((uint64_t)t->mem, t->L.size, &mo, 1); src_batch = g_up_seq; if (upsrc) mb = (__bridge void *)upsrc; }
+    if (!linear && !rb_shift && !rgb3 && !sparse && g_nvn_deswz_gpu) { up_begin(); upsrc = up_big_src((uint64_t)t->mem, t->L.size, &mo, 1); src_batch = g_up_seq; if (upsrc) mb = (__bridge void *)upsrc; }
     // Deswizzle a sparse pool's texture directly through its GPU page table. DM_NVN_ZBLOCK takes the CPU path to count blocks there.
     uint64_t *spt = NULL, spn = 0;
     t_tex_upload_lookup = 1;
-    if (sparse && !linear && !rb_shift && g_nvn_deswz_gpu && nvn_deswz_gpu_sparse_supported() && !((uintptr_t)t->mem & 15) && !(zblock_on() && t->d.format >= 0x79 && t->d.format <= 0x94)) {
+    if (sparse && !linear && !rb_shift && !rgb3 && g_nvn_deswz_gpu && nvn_deswz_gpu_sparse_supported() && !((uintptr_t)t->mem & 15) && !(zblock_on() && t->d.format >= 0x79 && t->d.format <= 0x94)) {
         spn = sp_pages_n((uint64_t)(uintptr_t)t->mem, t->L.size);
         if (!(spt = malloc((size_t)spn * sizeof *spt))) MDIE("sparse page table of %llu pages", (unsigned long long)spn);
         up_begin(); src_batch = g_up_seq;
         if (!sp_pages_gpu(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size, spt, 0)) { free(spt); spt = NULL; }
     }
-    int use_gpu = !linear && !rb_shift && g_nvn_deswz_gpu && (sparse ? spt != NULL : upsrc || mtl_addr((uint64_t)t->mem, t->L.size, &mb, &mo));
+    int use_gpu = !linear && !rb_shift && !rgb3 && g_nvn_deswz_gpu && (sparse ? spt != NULL : upsrc || mtl_addr((uint64_t)t->mem, t->L.size, &mb, &mo));
     t_tex_upload_lookup = 0;
-    if (g_nvn_deswz_gpu && !use_gpu && !sparse && !rb_shift && !linear) RED_ONCE(40, "swizzled texture storage is not in a memory pool; falling back to the CPU");
+    if (g_nvn_deswz_gpu && !use_gpu && !sparse && !rb_shift && !rgb3 && !linear) RED_ONCE(40, "swizzled texture storage is not in a memory pool; falling back to the CPU");
     if (use_gpu) {
         // The GPU reads the memory pool at execution time, which is closer to a real Switch than a snapshot at CPU upload time; the dirty-page stamp is still taken before encoding, and later writes still trigger a re-upload.
         up_begin();
@@ -6162,20 +6218,21 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
     int zb = zblock_on() && t->d.format >= 0x79 && t->d.format <= 0x94; if (zb) { g_zb_ser = t->serial; g_zb_n = (int)MIN(d.mipmapLevelCount, 16u); memset(g_zb, 0, sizeof g_zb); memset(g_zb_tot, 0, sizeof g_zb_tot); }
     for (unsigned l = 0; l < d.mipmapLevelCount; l++) {
         uint32_t w, h, z; tex_lsize(t, l, &w, &h, &z);
-        size_t pitch = (size_t)((w + bw - 1) / bw) * bpb, rows = (h + bh - 1) / bh;
+        size_t pitch = (size_t)((w + bw - 1) / bw) * bpb, mpitch = (size_t)((w + bw - 1) / bw) * mbpb, rows = (h + bh - 1) / bh;
         for (unsigned y = 0; y < layers; y++) {
             if (need && !need[l * layers + y]) { up_copy_add(prev, MTLSizeMake(w, h, z), mt, y, l); continue; }
             if (linear) {   // one 2D level (linear_fit): rows of the storage's stride, the same pitch GetStorageSize counts
                 size_t srow = tex_linear_row(t);
                 if (l || y || z != 1 || !srow || rows > t->L.size / srow) { RED_ONCE(153, "linear texture upload: %ux%u format %#x target %d levels %u is not one 2D level of rows (stride %zu)", t->d.width, t->d.height, t->d.format, t->d.target, t->d.levels, srow); break; }
-                for (size_t r = 0; r < rows; r++) linear_copy_row((uint8_t *)stg.contents + off + r * pitch, src, t->L.size, r * srow, pitch);
-            } else if (nvn_deswizzle(&t->d, l, y, src, (uint8_t *)stg.contents + off, pitch)) { RED_ONCE(9, "deswizzle failed format %#x target %d", t->d.format, t->d.target); break; }
+                for (size_t r = 0; r < rows; r++) linear_copy_row((uint8_t *)stg.contents + off + r * mpitch, src, t->L.size, r * srow, pitch);
+            } else if (nvn_deswizzle(&t->d, l, y, src, (uint8_t *)stg.contents + off, mpitch)) { RED_ONCE(9, "deswizzle failed format %#x target %d", t->d.format, t->d.target); break; }
+            if (rgb3) rgb3_expand_rows((uint8_t *)stg.contents + off, w, rows, z, mpitch, mpitch * rows, rgb3, rgb3_alpha_bits(t->d.format));
             if (rb_shift) rb_swap_rows((uint8_t *)stg.contents + off, pitch, rows, z, pitch, pitch * rows, rb_shift);
-            if (zb && l < 16) { const uint64_t *q = (const uint64_t *)((const uint8_t *)stg.contents + off); size_t nb = pitch * rows * z / 16;
+            if (zb && l < 16) { const uint64_t *q = (const uint64_t *)((const uint8_t *)stg.contents + off); size_t nb = mpitch * rows * z / 16;
                 for (size_t i = 0; i < nb; i++) g_zb[l] += !(q[2 * i] | q[2 * i + 1]);
                 g_zb_tot[l] += (uint32_t)nb; }
-            up_blit_add(stg, off, pitch, pitch * rows, MTLSizeMake(w, h, z), mt, y, l);
-            off += pitch * rows * z;
+            up_blit_add(stg, off, mpitch, mpitch * rows, MTLSizeMake(w, h, z), mt, y, l);
+            off += mpitch * rows * z;
         }
     }
     free(part); free(need);
@@ -6356,7 +6413,7 @@ static id<MTLBuffer> zero_buf(size_t need);
 static NvSparse *sparse_make(const tex_t *t, int gpu, __strong id<MTLTexture> *made) {
     static int on = -1; if (on < 0) { const char *e = getenv("DM_NVN_SPARSE_TILES"); on = !e || atoi(e); }
     int is3d = t->d.target == NVN_TEXTURE_TARGET_3D;
-    if (!on || !t->pool || !nvn_sparse_pool(t->pool) || !t->mem || (!is3d && t->d.target != NVN_TEXTURE_TARGET_2D && t->d.target != 4) || t->d.samples > 1 || rb_packed_shift(t->d.format)) return nil;
+    if (!on || !t->pool || !nvn_sparse_pool(t->pool) || !t->mem || (!is3d && t->d.target != NVN_TEXTURE_TARGET_2D && t->d.target != 4) || t->d.samples > 1 || rb_packed_shift(t->d.format) || rgb3_comp_bytes(t->d.format)) return nil;
     uint32_t tw, th, td; int n = nvn_tex_sparse_tiles(&t->d, &tw, &th, &td);
     if (n <= 0 || n > 15 || t->d.levels > 16 || (is3d ? (td != 16 && td != 32) : td != 1)) return nil;
     MTLTextureDescriptor *d = tex_desc(t, !gpu); if (!d) return nil;
@@ -6972,6 +7029,7 @@ static int linear_fit(const tex_t *t, uint32_t *pf, void **mb, uint64_t *mo, siz
         if (t->pool && nvn_sparse_pool(t->pool)) return -2;   // unmapped sparse run: wait for a mapping rather than falling back to a standalone private texture
         RED_ONCE(64, "linear texture storage is not in a memory pool (%ux%u format %#x)", t->d.width, t->d.height, t->d.format); return 0;
     }
+    if (rgb3_comp_bytes(t->d.format)) return -1;
     if (*row < (size_t)MAX(t->d.width, 1u) * bpb) return -1;
     NSUInteger al = tbuf_align([g_dev minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)*pf]);
     if (*mo % al || *row % al) {
@@ -7524,6 +7582,7 @@ static void movie_kept_flush(void) {
 }
 static int movie_fmt_compat(uint32_t a, uint32_t b) {
     if (a == b) return 1;
+    if (rgb3_comp_bytes((int)a) || rgb3_comp_bytes((int)b)) return 0;
     uint32_t pa = 0, pb = 0; uint8_t sw[4];
     if (!nvn_fmt_to_mtl((int)a, &pa, sw) || !pa || !nvn_fmt_to_mtl((int)b, &pb, sw) || !pb) return 0;
     return pa == pb || !tex_need_pfv((MTLPixelFormat)pa, (MTLPixelFormat)pb);
@@ -7668,7 +7727,7 @@ int mtl_tex_movie_write(const tex_t *t, const void *src, int w, int h, size_t ro
     if (t->d.width > 16384 || t->d.height > 16384) return 0;
     int bw = 0, bh = 0, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
     uint32_t pf = 0; uint8_t swz[4];
-    if (bw != 1 || bh != 1 || bpb <= 0 || rb_packed_shift(t->d.format) || !nvn_fmt_to_mtl(t->d.format, &pf, swz) || !pf) return 0;
+    if (bw != 1 || bh != 1 || bpb <= 0 || rb_packed_shift(t->d.format) || rgb3_comp_bytes(t->d.format) || !nvn_fmt_to_mtl(t->d.format, &pf, swz) || !pf) return 0;
     size_t tw = t->d.width, th = t->d.height, dst_row = tw * (size_t)bpb, cap = dst_row * th;
     size_t wb = (size_t)w * (size_t)bpb, src_row = row ? row : wb;
     @autoreleasepool {
@@ -7971,7 +8030,7 @@ static int wt_subregion_on(void) { static int on = -1; if (on < 0) { const char 
 static int wt_pkg_eligible(const NvPkg *pk, const tex_t *t) {
     return pk && pk->tex && !pk->tex.parentTexture && !pk->sparse && !pk->ps && !pk->view && !pk->movie_gen
         && !(t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET))
-        && t->d.samples <= 1 && !rb_packed_shift(t->d.format) && !fmt_depth(t->d.format)
+        && t->d.samples <= 1 && !rb_packed_shift(t->d.format) && !rgb3_comp_bytes(t->d.format) && !fmt_depth(t->d.format)
         && (t->d.target == NVN_TEXTURE_TARGET_2D || t->d.target == NVN_TEXTURE_TARGET_2D_ARRAY ||
             t->d.target == NVN_TEXTURE_TARGET_3D || t->d.target == NVN_TEXTURE_TARGET_CUBEMAP ||
             t->d.target == NVN_TEXTURE_TARGET_CUBEMAP_ARRAY);
@@ -8694,9 +8753,9 @@ static const uint8_t *srgb_twins(uint32_t f) {
     static uint8_t tw[256][5]; static dispatch_once_t once;
     dispatch_once(&once, ^{
         for (int a = 1; a < 256; a++) { uint32_t pa = 0, pb = 0; uint8_t sw[4]; int n = 0;
-            if (!nvn_fmt_to_mtl(a, &pa, sw) || !pa) continue;
+            if (rgb3_comp_bytes(a) || !nvn_fmt_to_mtl(a, &pa, sw) || !pa) continue;
             for (int b = 1; b < 256 && n < 4; b++) {
-                if (b == a || !nvn_fmt_to_mtl(b, &pb, sw) || !pb || pa == pb) continue;
+                if (b == a || rgb3_comp_bytes(b) || !nvn_fmt_to_mtl(b, &pb, sw) || !pb || pa == pb) continue;
                 for (size_t i = 0; i < sizeof g_pfv_srgb / sizeof *g_pfv_srgb; i++)
                     if ((pa == g_pfv_srgb[i].a && pb == g_pfv_srgb[i].b) || (pa == g_pfv_srgb[i].b && pb == g_pfv_srgb[i].a)) { tw[a][n++] = (uint8_t)b; break; }
             }
@@ -8751,7 +8810,7 @@ static MTLTextureUsage tbuf_usage(MTLPixelFormat pf) {
 static id<MTLTexture> tex_buffer(const tex_t *t) {
     uint32_t pf = 0; uint8_t swz[4]; int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
     void *mb; uint64_t mo;
-    if (!nvn_fmt_to_mtl(t->d.format, &pf, swz) || !pf || !bpb) { RED_ONCE(36, "buffer texture format %#x not mapped", t->d.format); return nil; }
+    if (rgb3_comp_bytes(t->d.format) || !nvn_fmt_to_mtl(t->d.format, &pf, swz) || !pf || !bpb) { RED_ONCE(36, "buffer texture format %#x not mapped", t->d.format); return nil; }
     NSUInteger tw = t->d.width;   // clipped when declared past the mapped Metal buffer holding its start (Metal texture_buffer returns 0 and drops writes out of bounds, matching unmapped Switch sparse pages)
     uint64_t need = (uint64_t)t->d.width * (uint64_t)bpb;
     if (t->mem && !mtl_addr((uint64_t)t->mem, need, &mb, &mo)) {
@@ -17989,17 +18048,24 @@ static void warm_enqueue(WarmItem *item) {
     atomic_store_explicit(&g_warm_ready, 1, memory_order_release);
     os_unfair_lock_unlock(&g_warm_lock);
 }
+// Maximum accepted rows per same-pair grouping window on live launches (!g_pre_tool).
+// Grouping nearby R rows of the same (vs, fs) pair avoids concurrent workers racing on the same
+// Metal 4 base or fn_claim capture, while resetting at file boundaries and every WARM_PAIR_WINDOW
+// rows prevents late community-manifest variants from hoisting ahead of pso_user.tsv or early-game
+// shaders when startup prewarm stops early on memory budget (#3561).
+#define WARM_PAIR_WINDOW 512
 // The lists' lines as tasks; *lines: the lines they hold. max_lines > 0 caps total accepted rows (recording skipped count in *skipped and g_warm_capped).
 // Scans the raw UTF-8 buffer in one pass so large manifests avoid allocating NSString/NSArray copies of every line (especially rows skipped past the cap).
 static NSArray<WarmTask *> *warm_parse_cap(NSArray<NSString *> *paths, long max_lines, long *lines, long *skipped) {
     NSMutableArray<WarmTask *> *tasks = [NSMutableArray array]; NSMutableDictionary<NSString *, WarmTask *> *pairs = [NSMutableDictionary dictionary];
-    NSMutableSet<NSString *> *seen_c = [NSMutableSet set], *stale = [NSMutableSet set]; long n = 0, drop = 0;
+    NSMutableSet<NSString *> *seen_c = [NSMutableSet set], *stale = [NSMutableSet set]; long n = 0, drop = 0, pair_win = 0;
     NSMutableSet<NSData *> *seen_k = [NSMutableSet set];   // rows recorded before pso_key_norm that are one pipeline now
     NSMutableDictionary<NSString *, NSMutableSet<NSData *> *> *seen_mesh = [NSMutableDictionary dictionary];
     int capped = 0;
     char hex[sizeof(pso_skey) * 2 + 1];
     for (NSString *path in paths) {
         if (capped) break;
+        if (!g_pre_tool) { [pairs removeAllObjects]; pair_win = 0; }
         @autoreleasepool {
             NSData *data = pso_manifest_read_data(path);
             if (!data) { MLOG("[RED] cannot read prewarm list: %s", path.UTF8String); continue; }
@@ -18068,6 +18134,7 @@ static NSArray<WarmTask *> *warm_parse_cap(NSArray<NSString *> *paths, long max_
                     [tasks addObject:t];
                 } else continue;
                 n++;
+                if (!g_pre_tool && ++pair_win >= WARM_PAIR_WINDOW) { [pairs removeAllObjects]; pair_win = 0; }
             }
             MLOG("pipeline prewarm list %s: %lu lines", path.UTF8String, nl);   // Diagnostics: how many lines each manifest gave (when a device warms up 0, shows which one was missing)
         }
@@ -19323,7 +19390,7 @@ static int stand_make(int id_) {   // Caller holds g_rmu
 static int stand_make_(int id_) {
     treg_t *r = &g_treg[id_]; const tex_t *t = &r->t;
     r->stand_no = STAND_NO;   // looked at: not again while this registration stands
-    if (!t->mem || t->d.samples > 1 || t->d.width > 16384 || t->d.height > 16384 || fmt_depth(t->d.format) || rb_packed_shift(t->d.format)
+    if (!t->mem || t->d.samples > 1 || t->d.width > 16384 || t->d.height > 16384 || fmt_depth(t->d.format) || rb_packed_shift(t->d.format) || rgb3_comp_bytes(t->d.format)
         || (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET))) return 0;
     int sp = t->pool && nvn_sparse_pool(t->pool);   // a sparse pool's: read through its page table (stand_fill)
     if ((t->d.flags & NVN_TEXTURE_FLAGS_SPARSE) && !sp) return 0;
@@ -27587,6 +27654,26 @@ static int rb_swap_gpu(uint64_t src, size_t row, size_t img, uint64_t dst, size_
     static int once; if (!once++) MLOG("RGB565-family copy between guest memory and a host texture: red and blue exchanged on the GPU (first case %zux%zux%zu texels)", wb / 2, rows, nz);
     return 1;
 }
+// Three-component (RGB8 / RGB16 / RGB32) expansion (pack == 0: 3 → 4, alpha = one) and packing (pack == 1: 4 → 3) on the GPU,
+// ordered on the GPU timeline with buffer ↔ texture copies (dm/gfx/msl/rgb3_conv.metal).
+static int rgb3_conv_gpu(int pack, uint64_t src, size_t srow, size_t simg, uint64_t dst, size_t drow, size_t dimg, uint32_t w, uint32_t h, uint32_t nz, uint32_t comp, uint32_t one) {
+    static id<MTLComputePipelineState> ps[2]; static int failed[2];
+    if (failed[pack]) return 0;
+    if (!ps[pack]) {
+        NSError *e = nil; id<MTLLibrary> lib = host_lib("rgb3_conv", &e);
+        id<MTLFunction> fn = [lib newFunctionWithName:pack ? @"rgb3_pack" : @"rgb3_expand"];
+        ps[pack] = fn ? dev_cps(fn, &e) : nil;
+        if (!ps[pack]) { failed[pack] = 1; MLOG("[RED] cannot create the three-component %s pipeline: %s", pack ? "pack" : "expand", e.localizedDescription.UTF8String); return 0; }
+    }
+    id<MTLBuffer> pb; size_t po = arena_alloc(64, &pb);
+    struct { uint64_t s, d, srow, simg, drow, dimg; uint32_t w, h, comp, one; } *p = (void *)((uint8_t *)pb.contents + po);
+    *p = (typeof(*p)){src, dst, (uint64_t)srow, (uint64_t)simg, (uint64_t)drow, (uint64_t)dimg, w, h, comp, one};
+    id<MTL4ComputeCommandEncoder> e = dispatch_enc();
+    at_addr(g_ct, pb.gpuAddress + po, 0, "rgb3 conv table slot", 0); enc_c_pso(e, ps[pack]);
+    enc_c_dispatch(e, MTLSizeMake((w + 63u) / 64u, h, nz), MTLSizeMake(64, 1, 1));
+    static int once[2]; if (!once[pack]++) MLOG("three-component %s on the GPU (first case %ux%ux%u texels, %u B/comp)", pack ? "texture→buffer pack" : "buffer→texture expand", w, h, nz, comp);
+    return 1;
+}
 // Metal requires buffer<->texture copy offsets, row strides, and (for multi-slice / 3D copies) image strides to be multiples of the texture's pixel or compressed-block byte size;
 // Apple Silicon hardware silently truncates misaligned offsets/strides and Metal API validation aborts. NVN accepts arbitrary linear byte offsets and strides (A Hat in Time uploads
 // a 256x256 BC1 splash from +2 mod 8, issue #3514). Stage misaligned copies through a 256-byte-aligned frame-arena slot on the GPU so command order is preserved.
@@ -27681,6 +27768,21 @@ static void copy_t2b(const p_copy_b2t *c, uint32_t size) {
         (!c->has_view || !c->view.set_format || c->view.format == NVN_FORMAT_DEPTH24_STENCIL8) &&
         t.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 && t.sampleCount == 1) {
         copy_d24s8_to_buffer(t, &c->r, level, layer0 + c->r.zoffset, nz, db, mo, row, img);
+        return;
+    }
+    int rgb3 = rgb3_comp_bytes(c->tex->d.format);
+    if (rgb3) {
+        if (c->r.width <= 0 || !rows || nz <= 0) return;
+        size_t trow = (size_t)c->r.width * (size_t)rgb3 * 4u, timg = trow * rows;
+        id<MTLBuffer> tb; uint64_t to = arena_alloc(timg * (size_t)nz, &tb);
+        id<MTL4ComputeCommandEncoder> b = blit();
+        if (is3d)
+            enc_b_copy_texture_buffer(b, t, 0, level, MTLOriginMake(c->r.xoffset, c->r.yoffset, c->r.zoffset), MTLSizeMake(c->r.width, c->r.height, nz), tb, to, trow, nz > 1 ? timg : 0);
+        else
+            for (int z = 0; z < nz; z++)
+                enc_b_copy_texture_buffer(b, t, layer0 + c->r.zoffset + z, level, MTLOriginMake(c->r.xoffset, c->r.yoffset, 0), MTLSizeMake(c->r.width, c->r.height, 1), tb, to + (size_t)z * timg, trow, 0);
+        if (!rgb3_conv_gpu(1, tb.gpuAddress + to, trow, timg, db.gpuAddress + mo, row, img, (uint32_t)c->r.width, (uint32_t)rows, (uint32_t)nz, (uint32_t)rgb3, 0))
+            RED_ONCE(192, "three-component texture→buffer copy format %#x: GPU packing failed; buffer not written", c->tex->d.format);
         return;
     }
     size_t align = copy_buf_align(t, bpb);
@@ -27791,14 +27893,17 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
     if (in_storage) { read_texels_storage(t, level, layer0, r, dst, row, img); return; }
     if (!mt || !tex_level_ok(mt, level, "CPU readback") || !fam_is_valid(mt)) { memset(dst, 0, img * nz); return; }
     mtl_finish_gpu_at(WS_READTEX);
-    id<MTLBuffer> buf = [g_dev newBufferWithLength:wb * hb * nz options:MTLResourceStorageModeShared];
+    int rgb3 = rgb3_comp_bytes(t->d.format);
+    size_t mwb = rgb3 ? (size_t)r->width * (size_t)rgb3 * 4u : wb;
+    id<MTLBuffer> buf = [g_dev newBufferWithLength:mwb * hb * nz options:MTLResourceStorageModeShared];
     id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> b = enc_b_begin(cb);
     if (wt_pk) wt_flush_pkg_on_blit(wt_pk, cb, b, mt);
     for (int z = 0; z < nz; z++)
         [b copyFromTexture:mt sourceSlice:is3d ? 0 : layer0 + r->zoffset + z sourceLevel:level sourceOrigin:MTLOriginMake(r->xoffset, r->yoffset, is3d ? r->zoffset + z : 0)
-                sourceSize:MTLSizeMake(r->width, r->height, 1) toBuffer:buf destinationOffset:z * wb * hb destinationBytesPerRow:wb destinationBytesPerImage:wb * hb];
+                sourceSize:MTLSizeMake(r->width, r->height, 1) toBuffer:buf destinationOffset:z * mwb * hb destinationBytesPerRow:mwb destinationBytesPerImage:mwb * hb];
     enc_b_end(b); [cb commit]; [cb waitUntilCompleted];
-    for (int z = 0; z < nz; z++) for (size_t y = 0; y < hb; y++) memcpy(dst + z * img + y * row, (uint8_t *)buf.contents + z * wb * hb + y * wb, wb);
+    if (rgb3) rgb3_pack_rows(dst, row, img, (const uint8_t *)buf.contents, mwb, mwb * hb, (size_t)r->width, hb, (size_t)nz, rgb3);
+    else for (int z = 0; z < nz; z++) for (size_t y = 0; y < hb; y++) memcpy(dst + z * img + y * row, (uint8_t *)buf.contents + z * wb * hb + y * wb, wb);
     int shift = rb_copy_shift(t, mt); if (shift) rb_swap_rows(dst, wb, hb, (size_t)nz, row, img, shift);   // into the guest's order
     }
 }
@@ -27886,40 +27991,53 @@ static void copy_b2t(const p_copy_b2t *c, uint32_t size) {
     if (is3d && passdump()) { const char *dd = getenv("DM_NVN_CBDUMP"); if (dd) {   // the source bytes of a 3D upload, beside the uniform dumps (F<frame>_c3d_<serial>.bin)
         char p[1024]; snprintf(p, sizeof p, "%s/F%llu_c3d_%llu.bin", dd, (unsigned long long)atomic_load(&g_cur_frame), (unsigned long long)c->tex->serial);
         FILE *f = fopen(p, "wb"); if (f) { fwrite((const uint8_t *)sb.contents + mo, 1, img * nz, f); fclose(f); } } }
-    size_t align = copy_buf_align(t, bpb);
-    int bad_off = align > 1 && (mo % align != 0);
-    int bad_row = align > 1 && (row % align != 0);
-    int bad_img = align > 1 && nz > 1 && (img % align != 0);
-    if ((bad_off || bad_row || bad_img) && wb && rows && nz > 0) {
-        size_t avail = img * (size_t)nz;
-        size_t drow = bad_row ? (wb + align - 1) / align * align : row;
-        size_t dimg = (bad_row || bad_img) ? drow * rows : (nz > 1 ? img : row * rows);
-        size_t need = dimg * (size_t)nz;
-        id<MTLBuffer> ab; size_t ao = arena_alloc(need, &ab);
-        id<MTL4ComputeCommandEncoder> e = blit();
-        if (!bad_row && !bad_img) {
-            size_t n = MIN(need, avail);
-            if (n) enc_b_copy_buffer(e, sb, mo, ab, ao, n);
-        } else if (!bad_row) {
-            for (int z = 0; z < nz; z++) {
-                size_t so = (size_t)z * img, n = so < avail ? MIN(dimg, avail - so) : 0;
-                if (n) enc_b_copy_buffer(e, sb, mo + so, ab, ao + (size_t)z * dimg, n);
-            }
-        } else {
-            for (int z = 0; z < nz; z++) for (size_t y = 0; y < rows; y++) {
-                size_t so = (size_t)z * img + y * row, n = so < avail ? MIN(wb, avail - so) : 0;
-                if (n) enc_b_copy_buffer(e, sb, mo + so, ab, ao + (size_t)z * dimg + y * drow, n);
-            }
+    int rgb3 = rgb3_comp_bytes(c->tex->d.format);
+    uint64_t gsrc = sb.gpuAddress + mo; size_t grow = row, gimg = img;   // the guest's bytes, the storage's order (gsb_store_buf)
+    if (rgb3) {
+        if (c->r.width <= 0 || !rows || nz <= 0) return;
+        size_t drow = (size_t)c->r.width * (size_t)rgb3 * 4u, dimg = drow * rows;
+        id<MTLBuffer> ab; size_t ao = arena_alloc(dimg * (size_t)nz, &ab);
+        if (!rgb3_conv_gpu(0, gsrc, grow, gimg, ab.gpuAddress + ao, drow, dimg, (uint32_t)c->r.width, (uint32_t)rows, (uint32_t)nz, (uint32_t)rgb3, rgb3_alpha_bits(c->tex->d.format))) {
+            RED_ONCE(191, "three-component buffer→texture copy format %#x: GPU expansion failed; copy skipped", c->tex->d.format);
+            return;
         }
         sb = ab; mo = ao; row = drow; img = dimg;
-    }
-    // Into Metal's order (rb_copy_shift): converted on the GPU into a staging area of the frame arena, which the blit copies from
-    int shift = rb_copy_shift(c->tex, t);
-    uint64_t gsrc = sb.gpuAddress + mo; size_t grow = row, gimg = img;   // the guest's bytes, the storage's order (gsb_store_buf)
-    if (shift) {
-        id<MTLBuffer> ab; size_t ao = arena_alloc(wb * rows * nz, &ab);
-        if (rb_swap_gpu(sb.gpuAddress + mo, row, img, ab.gpuAddress + ao, wb, wb * rows, wb, rows, nz, shift)) { sb = ab; mo = ao; row = wb; img = wb * rows; }
-        else RED_ONCE(7, "RGB565-family buffer→texture copy left in the guest's order: red and blue exchanged");
+    } else {
+        size_t align = copy_buf_align(t, bpb);
+        int bad_off = align > 1 && (mo % align != 0);
+        int bad_row = align > 1 && (row % align != 0);
+        int bad_img = align > 1 && nz > 1 && (img % align != 0);
+        if ((bad_off || bad_row || bad_img) && wb && rows && nz > 0) {
+            size_t avail = img * (size_t)nz;
+            size_t drow = bad_row ? (wb + align - 1) / align * align : row;
+            size_t dimg = (bad_row || bad_img) ? drow * rows : (nz > 1 ? img : row * rows);
+            size_t need = dimg * (size_t)nz;
+            id<MTLBuffer> ab; size_t ao = arena_alloc(need, &ab);
+            id<MTL4ComputeCommandEncoder> e = blit();
+            if (!bad_row && !bad_img) {
+                size_t n = MIN(need, avail);
+                if (n) enc_b_copy_buffer(e, sb, mo, ab, ao, n);
+            } else if (!bad_row) {
+                for (int z = 0; z < nz; z++) {
+                    size_t so = (size_t)z * img, n = so < avail ? MIN(dimg, avail - so) : 0;
+                    if (n) enc_b_copy_buffer(e, sb, mo + so, ab, ao + (size_t)z * dimg, n);
+                }
+            } else {
+                for (int z = 0; z < nz; z++) for (size_t y = 0; y < rows; y++) {
+                    size_t so = (size_t)z * img + y * row, n = so < avail ? MIN(wb, avail - so) : 0;
+                    if (n) enc_b_copy_buffer(e, sb, mo + so, ab, ao + (size_t)z * dimg + y * drow, n);
+                }
+            }
+            sb = ab; mo = ao; row = drow; img = dimg;
+        }
+        // Into Metal's order (rb_copy_shift): converted on the GPU into a staging area of the frame arena, which the blit copies from
+        int shift = rb_copy_shift(c->tex, t);
+        gsrc = sb.gpuAddress + mo; grow = row; gimg = img;   // the guest's bytes, the storage's order (gsb_store_buf)
+        if (shift) {
+            id<MTLBuffer> ab; size_t ao = arena_alloc(wb * rows * nz, &ab);
+            if (rb_swap_gpu(sb.gpuAddress + mo, row, img, ab.gpuAddress + ao, wb, wb * rows, wb, rows, nz, shift)) { sb = ab; mo = ao; row = wb; img = wb * rows; }
+            else RED_ONCE(7, "RGB565-family buffer→texture copy left in the guest's order: red and blue exchanged");
+        }
     }
     int fam_full = !c->r.xoffset && !c->r.yoffset && (NSUInteger)c->r.width == MAX(t.width >> level, 1ul) && (NSUInteger)c->r.height == MAX(t.height >> level, 1ul);
     fam_prepare_write(t, fam_full);
@@ -32254,7 +32372,11 @@ __attribute__((weak)) uint64_t dm_focus_in_since(void) { return 0; }
 // Focus is not involved: the window may be covered while the game keeps focus (DM_FOCUS_KEEP) and in front while another app is active
 __attribute__((weak)) int front_window_covered(void) { return 0; }   // front_mac.m; graphics unit tests and iOS have none
 static _Atomic int g_covered;   // link_sync's sample of front_window_covered; also read by link_on, NvMetalDisplayLinkDelegate and mtl_present_wait without g_pq_mu
-static int link_watchdog_active(void) { return dm_focus_now() == 1 && !atomic_load(&g_covered) && !front_window_covered(); }
+// Bypass CAMetalDisplayLink for plain 60/30 fps in fullscreen on a multiple-of-120 Hz variable-refresh screen (ProMotion, issue #3816): on macOS 27.2.1 (M2 Max and M4 Pro),
+// presenting on every 2nd tick of a 120 Hz CAMetalDisplayLink shifts the link's targetPresentationTimestamp cadence from 8.33 ms to 12.50/20.83 ms after ~96-110 s (53.3-58.6 fps,
+// +4.17 ms offset), even at 2 ms GPU, SDR, no HUD, and classic Metal 3. Set by link_sync; also read by link_on, NvMetalDisplayLinkDelegate and link_watchdog_active without g_pq_mu
+static _Atomic int g_vrr_no_link;
+static int link_watchdog_active(void) { return dm_focus_now() == 1 && !atomic_load(&g_covered) && !front_window_covered() && !atomic_load(&g_vrr_no_link); }
 // DM_PRESENT_DRAIN=1 / 0: whether frames standing in the present queue are drained (nvn_link_drain.h). On by default on the Mac; off on iOS, where it has not been measured
 static int g_link_drain_on = -1;   // -1 = not read yet (file-level so that t_present_rescue can set it)
 static int link_drain_on(void) {
@@ -32309,7 +32431,7 @@ static struct timespec link_deadline(uint64_t ns);
     double cb = CACurrentMediaTime();
     pthread_mutex_lock(&g_pq_mu);
     // A callback that cannot take a present must not reset the watchdog or count a pacing tick. The next enqueue that hands off the layer may be waiting for a texture.
-    if (!g_dm_present_link || g_rescue_mode || atomic_load(&g_covered)) { pthread_mutex_unlock(&g_pq_mu); return; }
+    if (!g_dm_present_link || g_rescue_mode || atomic_load(&g_covered) || atomic_load(&g_vrr_no_link)) { pthread_mutex_unlock(&g_pq_mu); return; }
     g_link_probe_at = 0;   // the tried link called back: off probation
     if (g_stall_t0) { uint64_t since = dm_focus_in_since(), t = now_ns();
         MLOG("display link recovered: stalled %.0f ms (%.0f ms of it active), fallback dropped %llu frames (stall #%llu)", (t - g_stall_t0) / 1e6, (t - (g_stall_t0 > since ? g_stall_t0 : since)) / 1e6, (unsigned long long)g_stall_drop, (unsigned long long)g_stall_n); g_stall_t0 = 0; }
@@ -32337,7 +32459,7 @@ static struct timespec link_deadline(uint64_t ns);
     pthread_mutex_unlock(&g_link_mu);
     pthread_mutex_lock(&g_pq_mu);
     // Checked again: the queue lock was released to publish the tick, and rescue or a mode change can take the queue away from this callback in that interval.
-    if (!g_dm_present_link || g_rescue_mode || atomic_load(&g_covered)) { fg_owe_clear_locked(); pthread_mutex_unlock(&g_pq_mu); return; }
+    if (!g_dm_present_link || g_rescue_mode || atomic_load(&g_covered) || atomic_load(&g_vrr_no_link)) { fg_owe_clear_locked(); pthread_mutex_unlock(&g_pq_mu); return; }
     // Keep a multi-tick frame on screen until its hold ends, even if the next frame is already queued.
     // Release once either the counted hold ticks have elapsed (matching mtl_link_wait_ticks even when CAMetalDisplayLink callbacks jitter slightly short of the nominal period) or the wall-clock presentation hold has elapsed (when macOS skipped a callback).
     const int hold = g_link_hold_until > 0 && tick < g_link_hold_tick && tick_time < g_link_hold_until - 0.002;
@@ -32483,7 +32605,7 @@ static struct timespec link_deadline(uint64_t ns);
 
 static CAMetalDisplayLink *g_link; static CFRunLoopRef g_link_rl; static int g_link_started;
 static int g_link_owns_layer, g_classic_busy;   // Under g_pq_mu: nextDrawable throws while the layer has the display link object attached, so the present thread that takes its own drawable and the display link object are mutually exclusive
-static int link_on(void) { return g_dm_present_link && !atomic_load(&g_rescue_mode) && !atomic_load(&g_covered) && g_link != nil; }
+static int link_on(void) { return g_dm_present_link && !atomic_load(&g_rescue_mode) && !atomic_load(&g_covered) && !atomic_load(&g_vrr_no_link) && g_link != nil; }
 // Screens whose refresh rate is not a multiple of the link's (144 or 165 Hz against 60 or 30): asked for 60 Hz, the system fires the link on every third refresh of a 165 Hz screen,
 // 55 Hz, and a game paced by the link runs at 55 fps (27.5 at 30). There the link runs at the screen's rate and only the refreshes nearest a steady clock of the wanted rate count as
 // ticks (g_link_vperiod, NvMetalDisplayLinkDelegate): 60 a second on average, each frame shown on the refreshes nearest its 1/60 s slot. DM_LINK_VTICK=0 keeps the system's choice.
@@ -32545,14 +32667,14 @@ static const char *link_latency_why(void) { return g_present_latency > 0 ? "DM_P
 // 15.5 ms in the queue at 30 fps on the 60 Hz link against 32.2 ms on the 30 Hz one (Ocarina of Time in a window: 65 against 82 ms from the game's present to the screen),
 // for 60 callbacks a second instead of 30. Without the drain the 60 Hz link gains nothing reliably: the takes stay on the acquire's ticks or not as the last late frame left them
 static int link_30hz(void) { return front_fullscreen() ? front_screen_variable_refresh() : !link_drain_on() || mtl_snap_on(); }
-// The 120 Hz link (mode 2: 2 ticks per 60 fps frame, 4 ticks per 30 fps frame) in place of the 60 Hz or 30 Hz one in fullscreen on a variable-refresh screen whose rate is
-// a multiple of 120 (a ProMotion screen), unless DM_PRESENT_LINK chose the mode. There, with the 60 Hz link at frame latency 2, the system showed every present one 120 Hz
-// refresh after the link's target time (@pres_at_ms − @link_target_ms = 8.33 ms) and the link then skipped every other tick (@link_gap_ms 16.7, 33.3, 16.7, …): 40 callbacks
-// a second, so a game paced by the link ran at 40 fps with its GPU at 10 ms of the 16.7 (Ocarina of Time on an M5 Pro, macOS 27.2; at latency 1 the frame step went to 4 vsyncs,
-// 15 fps). The 120 Hz link showed frames sooner than fixed 60 Hz at both 60 fps and 30 fps (and faster than the 30 Hz link at 30 fps), so the Mac front end keeps the variable
-// mode when switching would drop the screen below 120 Hz (front_screen_match, mtl_link_vrr_120_hz), avoiding mid-gameplay mode switches too. A window keeps the 60 Hz link,
-// where every present lands on its target (docs/reference/frame-rate.md)
-int mtl_link_vrr_120_hz(int hz) { return !g_present_link_env && hz >= 120 && hz % 120 == 0; }   // whether link_vrr_120 takes a variable-refresh screen at this rate (front_mac.m asks on its main thread)
+// Fullscreen on a variable-refresh screen whose rate is a multiple of 120 Hz (a ProMotion screen), unless DM_PRESENT_LINK chose the mode:
+// - The 60 Hz display link misses targets there (every present +8.33 ms late and every other tick skipped -> 40 fps on M5 Pro at latency 2; 1 -> 2 -> 3 vsync steps at latency 1, #347).
+// - The 120 Hz display link (mode 2) avoids the 40 fps miss initially, but on macOS 27.2.1 (M2 Max and M4 Pro, #3816) presenting every 2nd tick shifts CAMetalDisplayLink's own
+//   targetPresentationTimestamp cadence from 8.33 ms to 12.50/20.83 ms after ~96-110 s (53.3-58.6 fps, +4.17 ms offset), even at 2 ms GPU, SDR, no HUD, and classic Metal 3.
+// - Therefore link_sync bypasses CAMetalDisplayLink (mode 0: present thread + nvn_pace + DM_PRESENT_SCREEN + presentAfterMinimumDuration) for plain 60 and 30 fps while keeping
+//   the variable-refresh mode (front_screen_match, mtl_link_vrr_120_hz) when switching would drop the screen below 120 Hz, avoiding fixed-60 Hz latency and mid-gameplay mode switches.
+//   Frame generation (fg_on), Switch 2 VRR (mtl_vrr_fps), 40 fps, and 120 fps keep the 120 Hz display link; a window keeps the 60 Hz link (docs/reference/frame-rate.md)
+int mtl_link_vrr_120_hz(int hz) { return !g_present_link_env && hz >= 120 && hz % 120 == 0; }   // whether VRR fullscreen at this rate is handled without dropping to fixed 60 Hz (front_mac.m asks on its main thread)
 static int link_vrr_120(void) { return front_fullscreen() && front_screen_variable_refresh() && mtl_link_vrr_120_hz(front_screen_max_fps()); }
 static _Atomic int g_test_link_hold;   // DM_TEST_LINK_STALL: a link made during the stall (tried again after a rescue) starts paused, silent from its start as one that never calls back
 static int g_link_mode = 1;   // Current mode of the display link object: 1 / 2 same as g_dm_present_link, 3 = power-saving mode 30 Hz
@@ -32574,7 +32696,7 @@ static void *link_main(void *arg) {   // Display link thread: started when switc
     g_link_rl = CFRunLoopGetCurrent(); g_link = link;
     if (g_link_probe_pending) {
         g_link_probe_pending = 0;
-        if (!g_rescue_mode && !atomic_load(&g_covered) && g_dm_present_link) {
+        if (!g_rescue_mode && !atomic_load(&g_covered) && !atomic_load(&g_vrr_no_link) && g_dm_present_link) {
             g_stall_t0 = 0; g_link_probe_at = now_ns();
             __atomic_store_n(&g_link_tick_ns, g_link_probe_at, __ATOMIC_RELAXED);
         }
@@ -32610,10 +32732,21 @@ static void link_sync(void) {   // Called every frame by the game's present thre
     if (!g_present_link_env && want && tgt == 30 && !vrr120 && link_30hz() && !fg_on()) want = 3;   // 30 Hz power-saving mode when the link rate is automatic (not with frame generation, which shows a frame on every 60 Hz tick)
     if (!g_present_link_env && want && tgt == 40) want = 2;   // 40 fps needs the 120 Hz link (3 ticks = 25 ms) when the link rate is automatic
     if (want) front_screen_match(want == 3 ? 30 : want == 2 ? 120 : 60);   // the game's rate: a variable-refresh screen goes to a fixed-rate mode at a multiple where it has one
-    static int vrr_was; int vrr = want == 1 && vrr120;   // variable-refresh fullscreen that kept its mode: the 120 Hz link paces 60 and 30 fps (link_vrr_120)
-    if (vrr != vrr_was) { vrr_was = vrr; MLOG("display link: %s (frame %llu)", vrr ? "120 Hz in fullscreen on a variable-refresh screen (DM_PRESENT_LINK=1 keeps 60 Hz)" : "60 Hz again (window, fixed-rate screen or another frame rate)", (unsigned long long)atomic_load(&g_cur_frame)); }
-    if (vrr) want = 2;
-    // Active Switch 2 VRR rate in a window (in fullscreen on ProMotion, link_vrr_120 above already holds the 120 Hz link): run the 120 Hz link without touching g_dm_present_link or front_screen_match
+    int vrr_keep_link = want == 1 && vrr120 && (fg_on() || mtl_vrr_fps() > 0);
+    int vrr_no_link = want == 1 && vrr120 && !vrr_keep_link;
+    if (vrr_no_link != atomic_load(&g_vrr_no_link)) {
+        pthread_mutex_lock(&g_pq_mu);
+        atomic_store(&g_vrr_no_link, vrr_no_link);
+        if (vrr_no_link) { g_link_probe_pending = 0; g_link_probe_at = 0; }
+        else { g_stall_t0 = 0; __atomic_store_n(&g_link_tick_ns, now_ns(), __ATOMIC_RELAXED); }
+        pthread_mutex_unlock(&g_pq_mu);
+        if (vrr_no_link || want) MLOG("display link: %s (frame %llu)", vrr_no_link ? "bypassed in fullscreen on a variable-refresh screen (presents follow the host's clock; DM_PRESENT_LINK=2 forces the 120 Hz link, DM_SCREEN_MATCH=1 switches to fixed 60 Hz)" : "back to the display link (window, fixed-rate screen or another pacing mode)", (unsigned long long)atomic_load(&g_cur_frame));
+    }
+    if (vrr_no_link) want = 0;
+    static int vrr_was;
+    if (vrr_keep_link != vrr_was) { vrr_was = vrr_keep_link; MLOG("display link: %s (frame %llu)", vrr_keep_link ? "120 Hz in fullscreen on a variable-refresh screen (framegen or VRR; DM_PRESENT_LINK=1 keeps 60 Hz)" : "60 Hz again (window, fixed-rate screen or another frame rate)", (unsigned long long)atomic_load(&g_cur_frame)); }
+    if (vrr_keep_link) want = 2;
+    // Active Switch 2 VRR rate in a window (in fullscreen on ProMotion, vrr_keep_link above already holds the 120 Hz link): run the 120 Hz link without touching g_dm_present_link or front_screen_match
     static int gvrr_was; int gvrr = !g_present_link_env && want == 1 && mtl_vrr_fps() > 0 && front_screen_max_fps() >= 120;
     if (gvrr != gvrr_was) { gvrr_was = gvrr; MLOG("display link: %s (frame %llu)", gvrr ? "120 Hz for the game's VRR rate (DM_PRESENT_LINK=1 keeps 60 Hz)" : "60 Hz again (game VRR cleared or screen below 120 Hz)", (unsigned long long)atomic_load(&g_cur_frame)); }
     if (gvrr) want = 2;
