@@ -447,7 +447,7 @@ static uint64_t img_budget_bytes(void) {
     if (b == 1) {
         const char *e = getenv("DM_VK_IMG_BUDGET_MB");
 #if defined(DM_OHOS)
-        b = (e && atoi(e) > 0 ? (uint64_t)atoi(e) : 1024ull) << 20;
+        b = (e && atoi(e) > 0 ? (uint64_t)atoi(e) : 2048ull) << 20;
 #else
         b = e && atoi(e) > 0 ? (uint64_t)atoi(e) << 20 : 0;
 #endif
@@ -504,12 +504,15 @@ typedef struct { uint64_t used; vkimg_t *im; uint8_t is_key; akey key; } pkg_age
 static int pkg_age_cmp(const void *a, const void *b) { uint64_t x = ((const pkg_age *)a)->used, y = ((const pkg_age *)b)->used; return x < y ? -1 : x > y; }
 static void tex_evict_budget(uint64_t budget) {
     if (!budget || g_img_alloc_bytes <= budget) return;
+    static uint64_t last_sweep = 0;
+    if (last_sweep && g_tex_frame >= last_sweep && g_tex_frame - last_sweep < 30) return;
+    last_sweep = g_tex_frame;
     pkg_age *ev = NULL; size_t nev = 0, ecap = 0;
     for (int m = 0; m < 2; m++) {
         nvn_hmap *h = m ? &g_by_serial : &g_by_key;
         for (uint32_t i = 0; i < h->cap; i++) {
             vkimg_t *im = h->vals[i];
-            if (!im || g_tex_frame - im->used < 4) continue;
+            if (!im || g_tex_frame - im->used < (im->packaged ? 15u : 60u)) continue;
             if (nev == ecap) { ecap = ecap ? ecap * 2 : 512; pkg_age *nw = realloc(ev, ecap * sizeof *ev); if (!nw) break; ev = nw; }
             pkg_age item = {im->used, im, (uint8_t)(m == 0), {0}};
             if (h->klen <= sizeof item.key) memcpy(&item.key, h->keys + (size_t)i * h->klen, h->klen);
