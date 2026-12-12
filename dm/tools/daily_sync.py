@@ -210,6 +210,12 @@ def main():
     if a.no_push:
         log('no-push: outer commit kept local at %s' % sh(['git', 'rev-parse', '--short', 'HEAD'], cwd=OUTER)[1].strip())
         return 0
+    # Push nested submodule FIRST so outer main never points at a commit missing on origin
+    for _ in range(3):
+        rc, out = git('push', 'origin', 'main', cwd=NESTED, timeout=600)
+        if rc == 0: break
+        time.sleep(30)
+    if rc: log('ABORT: nested push failed 3x (network): commits are local, push nested then outer by hand: %s' % out.strip()[:200]); return 1
     for _ in range(3):
         rc, out = git('push', 'origin', 'main', cwd=OUTER, timeout=600)
         if rc == 0: break
