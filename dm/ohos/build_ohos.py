@@ -62,6 +62,7 @@ obj = out / 'obj'; gen = out / 'gen'; obj.mkdir(parents=True, exist_ok=True); (g
 # ---- generated headers ---------------------------------------------------------------------------------------------------------------------
 subprocess.run([sys.executable, str(DM / 'games/game.py'), 'header', a.game or '-', str(gen / NAME / 'game_profile.h')]
                + (['--runtime'] if a.profile == 'runtime' else []), check=True)
+subprocess.run([sys.executable, str(DM / 'tools/gen_arm32_bridges.py'), str(gen / NAME / 'arm32_bridges_gen.h')], check=True)
 if a.profile == 'runtime' and a.game:   # the rows a pack carries; kept beside the library so a device test can push it
     subprocess.run([sys.executable, str(DM / 'games/game.py'), 'profile', a.game, str(out / 'profile.tsv')], check=True)
 
@@ -93,7 +94,7 @@ if a.gfx == 'null': VKB = srcs('gfx/vk/gfx_common.c', 'gfx/vk/gfx_null.c')
 COMPAT = srcs('compat/*.c')
 PORT = srcs('ohos/*.c')
 if a.gfx != 'vk': PORT = [p for p in PORT if p.name != 'gfx_vk_present_ohos.c']
-ASM = srcs('host/entry.S', 'gfx/nvn/nvn_entry.S', 'gfx/nvn/nvn_thunks.S')
+ASM = srcs('host/entry.S', 'host/arm32_entry.S', 'gfx/nvn/nvn_entry.S', 'gfx/nvn/nvn_thunks.S')
 VPX = srcs('third_party/libvpx/**/*.c')   # VP9, for the movie decoder (hle_movie.c); its own config headers, warnings off
 # libopus: the single-stream and multi-stream Opus decoders the hwopus service hands to hle_codec.c. Upstream
 # builds it the same way (Makefile: OPUS_SRC = find third_party/opus -name '*.c'). Its headers come from
@@ -165,7 +166,7 @@ def compile_one(s):
         if not src.exists() or src.stat().st_mtime < s.stat().st_mtime:
             subprocess.run([sys.executable, str(DM / 'tools/darwin2elf.py'), str(s), str(src)], check=True)
     if not dep_stale(o, d, src): return s, o, 0, ''
-    if s.suffix == '.S': fl = [TARGET, f'--sysroot={SYSROOT}'] + DBG
+    if s.suffix == '.S': fl = [TARGET, f'--sysroot={SYSROOT}', f'-I{DM / "host"}'] + DBG
     elif 'third_party/libvpx' in str(s).replace(os.sep, '/'): fl = VPX_FLAGS
     elif 'third_party/opus' in str(s).replace(os.sep, '/'): fl = OPUS_FLAGS
     else: fl = CFLAGS + INC
