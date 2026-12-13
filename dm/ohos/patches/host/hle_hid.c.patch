@@ -1,6 +1,6 @@
 --- a/host/hle_hid.c
 +++ b/host/hle_hid.c
-@@ -630,6 +630,24 @@
+@@ -631,6 +631,24 @@
      atexit(dm_rec_finish);
      LOG("DM_REC: recording player 1's input to %s as DM_KEYS steps in presented frames", e);
  }
