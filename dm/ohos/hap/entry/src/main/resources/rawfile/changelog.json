@@ -1,6 +1,26 @@
 {
   "releases": [
     {
+      "version": "v0.6.1",
+      "date": "2026-12-14",
+      "sections": [
+        {
+          "key": "feat",
+          "title": "新特性",
+          "items": [
+            "[ohos] set nx2ohos app name/icon and sync versionName from DM_RELEASE_TAG"
+          ]
+        },
+        {
+          "key": "fix",
+          "title": "问题修复",
+          "items": [
+            "[release] sync HAP versionName from tag and fetch full git history for release notes"
+          ]
+        }
+      ]
+    },
+    {
       "version": "v0.6.0",
       "date": "2026-12-14",
       "sections": [
@@ -30,7 +50,9 @@
           "key": "other",
           "title": "工程与维护",
           "items": [
+            "[release] prepare v0.6.0",
             "nxnative: fix TotK 3D ASTC dirty upload and BC4 ReadTexels",
+            "[hap] update embedded changelog.json for v0.6.0",
             "vk/ohos: wire tex_dirty_upload and storage ReadTexels for TotK 3D textures",
             "gfx/vk: supply bank 27 (DMSH_SBLEN_BANK) storage buffer length table",
             "games/picross-s9: register PICROSS S9 1.0.0",
