@@ -849,11 +849,17 @@ class Build(BuildCase):
             po.main(['--game', '0100000000001000', '--msl', str(self.lib), '--out', str(self.out), '--work', str(self.work), '--os-min', '27.0', '--no-compute'])
         compiles = [names for kind, names in observed if kind == 'compile']
         self.assertEqual(compiles[0], [f'vertex{i}' for i in range(5)])
-        self.assertEqual(compiles[-1], ['vertex0', 'vertex1', 'vertex3', 'vertex4'])   # the archive: every base but the one that fails
-        self.assertIn(['vertex2'], compiles)                                            # tried alone before it is named
+        self.assertEqual(compiles, [
+            ['vertex0', 'vertex1', 'vertex2', 'vertex3', 'vertex4'],
+            ['vertex0', 'vertex1'],
+            ['vertex2'],
+            ['vertex3', 'vertex4'],
+        ])                                                                              # clean halves compiled once and merged (no recompile of all clean bases, no duplicate single try)
+        self.assertIn(('merge', 2), observed)
         self.assertTrue((self.out / 'applegpu_g18p.mtl4a').is_file())
         self.assertEqual((self.out / 'rest_pairs.tsv').read_text(), 'v\tc\nv\tf\n')   # after the pairs with function constants
         self.assertIn('failed\t1 bases', (self.out / 'archive.tsv').read_text())
+        self.assertIn('pso_offline: applegpu_g18p: metal-tt failed on 5 pipelines, isolating ...', out.getvalue())
         self.assertRegex(out.getvalue(), r'\[RED\] pso_offline: applegpu_g18p: metal-tt cannot compile the base of v \+ f \(v_bp\.vertex2, f_b\.main0\)')
         self.assertEqual(out.getvalue().count('[RED]'), 1)
         n = len(observed); out = io.StringIO()   # a second run reuses the archive and still names the pair
@@ -863,6 +869,146 @@ class Build(BuildCase):
             po.main(['--game', '0100000000001000', '--msl', str(self.lib), '--out', str(self.out), '--work', str(self.work), '--os-min', '27.0', '--no-compute'])
         self.assertEqual(len(observed), n)
         self.assertEqual((self.out / 'rest_pairs.tsv').read_text(), 'v\tc\nv\tf\n')
+
+    def test_cross_batch_known_bad_function_pretests_and_clears_on_pass(self):
+        # Batch 1 isolates bad pixel shader fbad_b (while vertex v0_bp also succeeds with fgood_b, so only fbad_b becomes known_bad).
+        # Batch 2 pre-tests (v1_bp, fbad_b) alone and compiles the rest in one clean pass with zero full-batch failure or bisection.
+        # Batch 3 has a pair-specific pass (v2_bp, fbad_b): pre-test passes, keeps it in the batch, and clears fbad_b from known_bad.
+        bases = [
+            ('v0_bp', 'main0', 'fgood_b', 'main0'),
+            ('v0_bp', 'main0', 'fbad_b', 'main0'),
+            ('v1_bp', 'main0', 'fgood_b', 'main0'),
+            ('v1_bp', 'main0', 'fbad_b', 'main0'),
+            ('v2_bp', 'main0', 'fgood_b', 'main0'),
+            ('v2_bp', 'main0', 'fbad_b', 'main0'),
+        ]
+        for lib in ('v0_bp', 'v1_bp', 'v2_bp', 'fgood_b', 'fbad_b'):
+            (self.lib / f'{lib}.metallib').write_bytes(metallib([('main0', False)]))
+        original = self.fake_run
+        observed = []
+        def runner(cmd, **kw):
+            cmd = [str(c) for c in cmd]
+            if 'metal-pack' in cmd:
+                pieces = [Path(p) for p in cmd if p.endswith('.mtl4a')]
+                observed.append(('merge', len(pieces)))
+                Path(cmd[cmd.index('-o') + 1]).write_bytes(b''.join(p.read_bytes() for p in pieces))
+                return subprocess.CompletedProcess(cmd, 0)
+            if 'metal-tt' in cmd and '-o' in cmd:
+                cfg = json.loads(next(Path(p) for p in cmd if p.endswith('.mtl4-json')).read_text())
+                fns = {f['label']: (f['library'].removeprefix('lib:'), f['name']) for f in cfg['function_descriptors']['library_function_descriptors']}
+                pairs = [(fns[p['vertex_function_descriptor'].removeprefix('fnd:')][0], fns[p['fragment_function_descriptor'].removeprefix('fnd:')][0])
+                         for p in cfg['pipeline_descriptors']['render_pipeline_descriptors']]
+                observed.append(('compile', pairs))
+                if any(f == 'fbad_b' and v != 'v2_bp' for v, f in pairs):
+                    Path(cmd[cmd.index('-o') + 1]).write_bytes(b'partial')
+                    return subprocess.CompletedProcess(cmd, 1)
+                Path(cmd[cmd.index('-o') + 1]).write_bytes(b'arc')
+                return subprocess.CompletedProcess(cmd, 0)
+            return original(cmd, **kw)
+        real_calls = []
+        orig_real = po.real_libraries
+        def count_real(*a, **kw):
+            real_calls.append(a[1])
+            return orig_real(*a, **kw)
+        with mock.patch.object(self, 'fake_run', runner), mock.patch.object(po, 'plan', return_value=(bases, [], {})), \
+                mock.patch.object(po, 'real_libraries', side_effect=count_real):
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+        # Batch 1 bisected; Batch 2 pre-tested (v1, fbad) alone and compiled (v1, fgood) cleanly without crashing on the full batch;
+        # Batch 3 pre-tested (v2, fbad) alone -> passed -> kept both bases in Batch 3's single compile.
+        self.assertEqual(observed, [
+            ('compile', [('v0_bp', 'fgood_b'), ('v0_bp', 'fbad_b')]),
+            ('compile', [('v0_bp', 'fgood_b')]),
+            ('compile', [('v0_bp', 'fbad_b')]),
+            ('compile', [('v1_bp', 'fbad_b')]),
+            ('compile', [('v1_bp', 'fgood_b')]),
+            ('compile', [('v2_bp', 'fbad_b')]),
+            ('compile', [('v2_bp', 'fgood_b'), ('v2_bp', 'fbad_b')]),
+            ('merge', 3),
+        ])
+        self.assertEqual(len(real_calls), 3)   # staged once per batch, never re-staged during bisection
+        self.assertEqual((self.out / 'rest_pairs.tsv').read_text(), 'v0\tfbad\nv1\tfbad\n')
+
+        # Resumed run: remove batch 2's cache while keeping batch 1 cached; batch 1's reused failed.tsv must still seed known_bad for batch 2.
+        shutil.rmtree(self.work / 'batches.applegpu_g18p/00002')
+        (self.work / 'key.applegpu_g18p').unlink(missing_ok=True)
+        (self.work / 'run.key').unlink(missing_ok=True)
+        observed.clear()
+        with mock.patch.object(self, 'fake_run', runner), mock.patch.object(po, 'plan', return_value=(bases, [], {})):
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+        self.assertEqual(observed, [
+            ('compile', [('v1_bp', 'fbad_b')]),
+            ('compile', [('v1_bp', 'fgood_b')]),
+            ('merge', 3),
+        ])
+
+    def test_isolate_non_repeating_and_max_failed_edges(self):
+        # Failure that does not repeat on any single pipeline raises IsolateFailed.
+        calls = []
+        def pair_only_fail(sub):
+            calls.append(list(sub))
+            return 'boom' if len(sub) > 1 else None
+        with self.assertRaisesRegex(po.IsolateFailed, 'does not repeat on one pipeline alone'):
+            po.isolate(['a', 'b'], pair_only_fail)
+        self.assertEqual(calls, [['a', 'b'], ['a'], ['b']])
+        # Respects max_failed budget and reports the actual limit exceeded.
+        with self.assertRaisesRegex(po.IsolateFailed, 'more than 1 pipelines'):
+            po.isolate(['bad1', 'bad2', 'ok'], lambda sub: 'err' if any(x.startswith('bad') for x in sub) else None, max_failed=1)
+
+    def test_isolate_intrabatch_known_bad_and_scaled_limits(self):
+        # Limits stay at MAX_FAILED for small groups and scale gently for 1,000-base batches.
+        self.assertEqual(po._fail_limits(16), (8, 8))
+        self.assertEqual(po._fail_limits(40), (8, 10))
+        self.assertEqual(po._fail_limits(200), (10, 50))
+        self.assertEqual(po._fail_limits(1000), (50, 250))
+
+        # Intra-batch known_bad: one crashing pixel shader appearing 12 times (> MAX_FAILED) in a 64-base batch is bisected once;
+        # all 11 later pairs in the same batch are pre-tested alone with zero additional multi-item crashes.
+        bad_idx = {5, 11, 17, 23, 29, 35, 41, 47, 53, 57, 60, 62}
+        items = [(f'v{i}', 'fbad' if i in bad_idx else f'fgood{i}') for i in range(64)]
+        calls, saved, merged = [], [], []
+        def run(sub):
+            calls.append(list(sub))
+            return 'applegpu-nt crash' if any(f == 'fbad' for _, f in sub) else None
+        bad = po.isolate(
+            items, run,
+            save_piece=lambda: (saved.append(len(saved)), len(saved) - 1)[1],
+            merge_pieces=lambda ps: merged.append(list(ps)),
+            item_fns=lambda it: it,
+        )
+        self.assertEqual([it for it, _ in bad], [items[i] for i in sorted(bad_idx)])
+        self.assertEqual(len(merged), 1)
+        # Only the single bisection path down to index 5 (depth <= 7) has multi-item failing runs; every other failure is a singleton pre-test.
+        multi_fails = [c for c in calls if len(c) > 1 and any(f == 'fbad' for _, f in c)]
+        self.assertLessEqual(len(multi_fails), 7)
+        self.assertTrue(all(items[5] in c for c in multi_fails), f'unexpected multi-item failures after first fbad: {multi_fails}')
+
+        # Cross-batch known_bad: 15 pairs (> MAX_FAILED) of an already-known-bad shader in a 100-base batch pre-test alone and compile the clean 85 in one pass.
+        items100 = [(f'v{i}', 'fbad' if i < 15 else f'fgood{i}') for i in range(100)]
+        calls.clear()
+        kb, ec = {'fbad'}, set()
+        bad = po.isolate(items100, run, item_fns=lambda it: it, known_bad=kb, ever_clean=ec)
+        self.assertEqual(len(bad), 15)
+        self.assertEqual(len(calls), 16)   # 15 singleton pre-tests + 1 clean compile of the remaining 85
+        self.assertEqual(len(calls[-1]), 85)
+
+        # Scaled bisection cap: 200 items allow 10 distinct bisected failures (5%) and stop at 11.
+        distinct_ok = [(f'v{i}', f'f{i}') for i in range(200)]
+        fail10 = {f'f{i * 19}' for i in range(10)}
+        bad10 = po.isolate(distinct_ok, lambda sub: 'err' if any(f in fail10 for _, f in sub) else None, item_fns=lambda it: it)
+        self.assertEqual(len(bad10), 10)
+        fail11 = fail10 | {'f199'}
+        with self.assertRaisesRegex(po.IsolateFailed, 'more than 10 pipelines'):
+            po.isolate(distinct_ok, lambda sub: 'err' if any(f in fail11 for _, f in sub) else None, item_fns=lambda it: it)
+
+        # Total-group cap: >25% failing still aborts even when all failures come from one known-bad shader.
+        items_sys = [(f'v{i}', 'fbad' if i < 26 else f'fgood{i}') for i in range(100)]
+        with self.assertRaisesRegex(po.IsolateFailed, 'more than 25 pipelines'):
+            po.isolate(items_sys, run, item_fns=lambda it: it, known_bad={'fbad'}, ever_clean=set())
+
+        # All items failing in pre-testing raises IsolateFailed (nothing compiled).
+        all_bad = [(f'v{i}', 'fbad') for i in range(4)]
+        with self.assertRaises(po.IsolateFailed):
+            po.isolate(all_bad, run, item_fns=lambda it: it, known_bad={'fbad'}, ever_clean=set())
 
     def test_a_failing_base_in_one_group_keeps_the_other_groups(self):
         bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(5)]
@@ -1240,8 +1386,14 @@ class Prewarm(BuildCase):
     def test_groups_and_a_pipeline_metal_tt_cannot_compile(self):
         self.tt_fail = ('p01',)
         self.assertEqual(self.main('--batch-size', '4', '--prewarm-host', str(self.host)), 0)
-        self.assertEqual(self.tt[0], ('applegpu_g18p', ['p00', 'p01', 'p02', 'm0']))
-        self.assertIn(('applegpu_g18p', ['p00', 'p02', 'm0']), self.tt)
+        self.assertEqual(self.tt, [
+            ('applegpu_g18p', ['p00', 'p01', 'p02', 'm0']),
+            ('applegpu_g18p', ['p00', 'p01']),
+            ('applegpu_g18p', ['p00']),
+            ('applegpu_g18p', ['p01']),
+            ('applegpu_g18p', ['p02', 'm0']),
+            ('pack', 2),
+        ])
         self.assertIn('1 pipelines left out', (self.out / 'archive.tsv').read_text())
         # Exact index: complete=1 with ONLY the 3 compiled keys (omitted p01 key 0x12 is excluded, never shadowing device capture)
         kdata = (self.out / 'applegpu_g18p-prewarm-00.keys').read_bytes()
