@@ -1277,6 +1277,18 @@ static void drv_segment(int st, int bank, uint8_t *d) {
             uint32_t sz = u->addr ? (u->size < 65536 ? (uint32_t)((u->size + 255) & ~255ull) : 65536u) : 0u;
             memcpy(d + 4 * r, &sz, 4);
         }
+    } else if (bank == 27) {
+        // DMSH_SBLEN_BANK (27): bounded storage buffer lengths (two u32 per slot: before-words, total-words)
+        for (int r = 0; r < 16; r++) {
+            uint64_t a = S.ssbo[st][r].addr, n = S.ssbo[st][r].size;
+            vkpool_t *p = a ? vk_pool_of(a, 1) : NULL;
+            if (!p) continue;
+            uint64_t off = a - p->lo;
+            if (!n || off + n > p->hi - p->lo) n = p->hi - p->lo - off;
+            uint64_t words = (n + (off % SB_ALIGN)) >> 2;
+            uint32_t pair[2] = {0u, words > UINT32_MAX ? UINT32_MAX : (uint32_t)words};
+            memcpy(d + 8 * r, pair, 8);
+        }
     } else for (int off = 0x20; off < 0x968; off += 8) { uint64_t h = c2_handle(st, off); memcpy(d + off, &h, 8); }
 }
 // vk_samp_by_id without the registry lock while no sampler ID was registered with other parameters (g_samp_gen): a 32-slot texture array took the lock
@@ -1358,7 +1370,7 @@ static inline uint64_t fnv(uint64_t h, const void *p, size_t n) {
 static void drv_shared(int st, int bank, VkBuffer *buf, VkDeviceSize *off) {   // the driver segment: built, then one copy per distinct content in the submission
     uint8_t d[0x1000]; drv_segment(st, bank, d);
     // only the bytes drv_segment can write are hashed (bank 0 ends at 0x648, bank 25 at 64 bytes, the c2 table at 0x968; the rest is always zero): 4 KB was 512 hash steps a segment
-    uint64_t h = fnv(0xcbf29ce484222325ull ^ (uint64_t)bank, d, bank == 25 ? 64 : bank ? 0x968 : 0x648); unsigned k = (unsigned)(h % DRVC);
+    uint64_t h = fnv(0xcbf29ce484222325ull ^ (uint64_t)bank, d, bank == 25 ? 64 : bank == 27 ? 256 : bank ? 0x968 : 0x648); unsigned k = (unsigned)(h % DRVC);
     if (g_drvc[k].epoch == g_set_epoch && g_drvc[k].h == h && !g_x_nodrvc) { *buf = g_drvc[k].b; *off = g_drvc[k].o; return; }
     uint8_t *p = vk_scratch(0x1000, V.props.limits.minUniformBufferOffsetAlignment, buf, off); memcpy(p, d, sizeof d);
     g_drvc[k].h = h; g_drvc[k].epoch = g_set_epoch; g_drvc[k].b = *buf; g_drvc[k].o = *off;
@@ -1418,7 +1430,7 @@ extern uint64_t g_ubd_gen; uint32_t vk_pool_gen(void);
 static int set_memo_ok(vkshader_t *s) {
     if (!s->setmemo) { int ok = 1, ncb = 0;
         for (int i = 0; i < s->nbind; i++) { const dmsv_bind *b = &s->b[i]; ncb += b->kind == RK_CBUF;
-            ok &= b->kind != RK_SBUF_UBO && b->kind != RK_UBO_PTR && b->kind != RK_TEX_UBO && b->kind != RK_IMG_UBO && b->kind != RK_TBUF_UBO && b->samp != RS_UBO && !(b->kind == RK_DRV && b->reg == 25) && i < 256; }
+            ok &= b->kind != RK_SBUF_UBO && b->kind != RK_UBO_PTR && b->kind != RK_TEX_UBO && b->kind != RK_IMG_UBO && b->kind != RK_TBUF_UBO && b->samp != RS_UBO && !(b->kind == RK_DRV && (b->reg == 25 || b->reg == 27)) && i < 256; }
         s->setmemo = ok && ncb <= MEMO_CB ? 1 : 2; s->memo_bind_gen = ~0ull; }
     return s->setmemo == 1;
 }
