@@ -23,9 +23,10 @@
 #include "nvn_obj.h"
 #include "nvn_mtl.h"
 
-// render-condition counter notes: a per-game profile key the OHOS porter does not emit; off (the counter field keeps its timestamp)
+// render-condition counter notes: hle_nvn.c always records OP_RENDER_COND and the host evaluates NVN conditional rendering
+// unconditionally (game.py removed render_cond); timestamp reports must write counter=0 and rc_note must track pending reports.
 #ifndef DM_GAME_RENDER_COND
-#define DM_GAME_RENDER_COND 0
+#define DM_GAME_RENDER_COND 1
 #endif
 
 #define VKLOG(...) LOG("[vk] " __VA_ARGS__)
