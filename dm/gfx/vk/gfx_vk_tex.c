@@ -18,6 +18,7 @@ int nvn_dirty_since_span(const void *span, const void *addr, size_t len, uint64_
 const void *nvn_dirty_span(const void *addr, size_t len);
 void nvn_dirty_protect(const void *addr, size_t len); void nvn_dirty_release(const void *addr, size_t len); uint64_t nvn_dirty_released(void); int nvn_dirty_runs(void);
 uint64_t nvn_dirty_now(void);
+int nvn_ft_written(const tex_t *t);
 
 // ---------------- formats ----------------
 enum { K_NONE, K_FLOAT, K_INT, K_SINT };
@@ -507,7 +508,7 @@ static vkimg_t *vk_tex_(const tex_t *t) {
     pthread_mutex_unlock(&g_img_mu);
     if (!vk_sub_open()) return fresh ? NULL : im;   // looked up outside a submission (present): nothing can be recorded, a new image has no contents yet
     if (t->mem && lin_copy(im, t, f)) {}
-    else if (t->mem && packaged_tex(t)) {
+    else if (t->mem && (packaged_tex(t) || (!im->gpu_w && !(f->depth || f->stencil) && nvn_ft_written(t) && (mtl_tex_cpu_written(t), 1)))) {
         im->pkg_used = g_tex_frame;
         if (!im->packaged) { im->packaged = 1; pkg_upload(im, t, f); }
         else {
@@ -621,6 +622,22 @@ void vk_tex_drop_pool(const void *pool) {   // the pool is finalized: its textur
 // CPU-written textures (WriteTexels / a dirty first use): packaged from now on
 static nvn_hmap g_cpu_written = {.klen = sizeof(uint64_t)}; static pthread_mutex_t g_cw_mu = PTHREAD_MUTEX_INITIALIZER;
 void mtl_tex_cpu_written(const tex_t *t) { if (!t->serial) return; pthread_mutex_lock(&g_cw_mu); nvn_hm_put(&g_cpu_written, &t->serial, (void *)1); pthread_mutex_unlock(&g_cw_mu); }
+int vk_tex_cpu_rewritten(const tex_t *t) {
+    if (!t || !t->serial || !t->mem || !t->pool || t->d.samples > 1 ||
+        (t->d.flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)))
+        return MTL_REWRITE_GPU;
+    const vkfmt_t *f = vk_fmt(t->d.format);
+    if (!f || f->depth || f->stencil) return MTL_REWRITE_GPU;
+    akey k; memset(&k, 0, sizeof k); k.pool = (uint64_t)(uintptr_t)t->pool; k.off = t->off; k.d = t->d;
+    k.d.flags &= NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_MINIMAL_LAYOUT | NVN_TEXTURE_FLAGS_IMAGE;
+    pthread_mutex_lock(&g_img_mu);
+    vkimg_t *im = nvn_hm_get(&g_by_key, &k);
+    if (im && im->gpu_w) { pthread_mutex_unlock(&g_img_mu); return MTL_REWRITE_GPU_NOW; }
+    if (im) im->pkg_seen = 0;
+    pthread_mutex_unlock(&g_img_mu);
+    mtl_tex_cpu_written(t);
+    return MTL_REWRITE_UPLOADED;
+}
 // Linear textures (LINEAR) in a pool are their storage on the Switch: the CPU writes the pool memory and the GPU reads it (Metal's tex_linear makes them on the pool buffer).
 // Hades II rasterizes its glyphs on the CPU into a 1024x1216 R8 IMAGE|LINEAR atlas (pool CPU_UNCACHED|GPU_CACHED, no flush, no WriteTexels) and decodes its Bink movies
 // into linear planes: as GPU-only images of zeros all text, the title art and the movies were blank. A Vulkan image cannot be bound to the pool's memory (a dedicated
@@ -994,8 +1011,52 @@ VkBufferView vk_tbuf_view(const tex_t *t) {
     pthread_mutex_unlock(&mu);
     return v;
 }
-// CPU readback of texels (ReadTexels): the image copied to scratch memory by a submission of its own, waited for
+// ReadTexels from guest storage, undoing block-linear layout (handles CPU-decoded BCn textures and tex_dirty_upload textures read off the submit thread)
+static void read_texels_storage(const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, uint8_t *dst, size_t row, size_t img) {
+    int nvn_sparse_pool(const void *pool);
+    uint64_t nvn_sparse_copy(const void *pool, void *dst, uint64_t a, uint64_t n);
+    int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
+    size_t wb = (size_t)((r->width + bw - 1) / bw) * (size_t)bpb, hb = (size_t)((r->height + bh - 1) / bh);
+    size_t x0 = (size_t)(r->xoffset / bw) * (size_t)bpb, y0 = (size_t)(r->yoffset / bh);
+    size_t nz = r->depth ? (size_t)r->depth : 1;
+    int is3d = t->d.target == NVN_TEXTURE_TARGET_3D;
+    size_t cp = wb < row ? wb : row;
+    const uint8_t *mem = t->mem; uint8_t *part = NULL;
+    if (t->pool && nvn_sparse_pool(t->pool)) {
+        part = malloc(t->L.size ? t->L.size : 1);
+        if (!part) { for (size_t z = 0; z < nz; z++) for (size_t y = 0; y < hb; y++) memset(dst + z * img + y * row, 0, cp); return; }
+        nvn_sparse_copy(t->pool, part, (uint64_t)(uintptr_t)t->mem, t->L.size);
+        mem = part;
+    }
+    uint32_t lw = t->d.width >> level; if (!lw) lw = 1;
+    uint32_t lh = t->d.height >> level; if (!lh) lh = 1;
+    uint32_t lz = is3d ? (t->d.depth >> level ? t->d.depth >> level : 1) : 1;
+    size_t lp = (size_t)((lw + bw - 1) / bw) * (size_t)bpb, lr = (size_t)((lh + bh - 1) / bh);
+    uint8_t *lin = malloc(lp * lr * lz);
+    if (!lin) { free(part); for (size_t z = 0; z < nz; z++) for (size_t y = 0; y < hb; y++) memset(dst + z * img + y * row, 0, cp); return; }
+    for (size_t z = 0; z < nz; z++) {
+        unsigned layer = is3d ? 0 : layer0 + (unsigned)r->zoffset + (unsigned)z;
+        if ((is3d && z == 0) || !is3d) if (nvn_deswizzle(&t->d, level, layer, mem, lin, lp)) { VKRED_ONCE(18, "ReadTexels deswizzle failed (format %#x target %d)", t->d.format, t->d.target); break; }
+        const uint8_t *src = lin + (is3d ? ((size_t)r->zoffset + z) * lp * lr : 0);
+        for (size_t y = 0; y < hb; y++) memcpy(dst + z * img + y * row, src + (y0 + y) * lp + x0, cp);
+    }
+    free(lin); free(part);
+}
+// CPU readback of texels (ReadTexels): for CPU-written/packaged textures read directly from guest storage; the rest are copied from the GPU image to scratch memory
 void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, uint8_t *dst, size_t row, size_t img) {
+    if (t && t->mem && !linear_tex(t) && t->d.samples <= 1 && (packaged_tex(t) || nvn_ft_written(t))) {
+        const vkfmt_t *f = vk_fmt(t->d.format);
+        int gpu_w = 0;
+        if (f && !f->dec) {
+            akey k; memset(&k, 0, sizeof k); k.pool = (uint64_t)(uintptr_t)t->pool; k.off = t->off; k.d = t->d;
+            k.d.flags &= NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_MINIMAL_LAYOUT | (f->depth || f->stencil ? 0 : NVN_TEXTURE_FLAGS_IMAGE);
+            pthread_mutex_lock(&g_img_mu);
+            vkimg_t *im = t->pool ? nvn_hm_get(&g_by_key, &k) : nvn_hm_get(&g_by_serial, &t->serial);
+            gpu_w = im && im->gpu_w;
+            pthread_mutex_unlock(&g_img_mu);
+        }
+        if (!gpu_w) { read_texels_storage(t, level, layer0, r, dst, row, img); return; }
+    }
     void mtl_sub_begin(void); uint64_t mtl_sub_commit(void); int mtl_wait(uint64_t, uint64_t);
     mtl_sub_begin();
     vkimg_t *im = vk_tex(t); const vkfmt_t *f = vk_fmt(t->d.format);
