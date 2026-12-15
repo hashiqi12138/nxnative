@@ -260,6 +260,49 @@ uint32_t vk_pool_cap(int kind, uint32_t max_count) {
     }
     return max_count && cap > max_count ? max_count : cap;
 }
+static void spv_hoist_array_len_consts(uint32_t *w, uint32_t nw) {
+    // SPIR-V requires an OpTypeArray's length OpConstant to precede OpTypeArray.
+    // Some translated bindless shaders append pool-length OpConstants at the end of the type section;
+    // Maleoon's libbishenggpucompiler dereferences NULL (sig=11) when OpTypeArray forward-references an OpConstant.
+    uint32_t fn = nw, first_arr = nw;
+    uint32_t arr_pos[64], arr_len[64]; int narr = 0;
+    uint32_t h_pos[64], h_id[64]; int nh = 0;
+    for (uint32_t i = 5; i < nw;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if (!n || i + n > nw) return;
+        if (op == 54) { fn = i; break; }
+        if (op == 28 && n == 4 && narr < 64) { arr_pos[narr] = i; arr_len[narr++] = w[i + 3]; }
+        i += n;
+    }
+    if (!narr) return;
+    for (uint32_t i = 5; i < fn;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if (op == 43 && n == 4) {
+            uint32_t cid = w[i + 2], earliest = nw;
+            for (int a = 0; a < narr; a++) if (arr_len[a] == cid && arr_pos[a] < i && arr_pos[a] < earliest) earliest = arr_pos[a];
+            if (earliest < i && nh < 64) {
+                int dup = 0; for (int k = 0; k < nh; k++) if (h_id[k] == cid) dup = 1;
+                if (!dup) { h_pos[nh] = i; h_id[nh++] = cid; if (earliest < first_arr) first_arr = earliest; }
+            }
+        }
+        i += n;
+    }
+    if (!nh || first_arr >= fn) return;
+    uint32_t span = fn - first_arr;
+    uint32_t *tmp = malloc((size_t)span * 4);
+    if (!tmp) return;
+    uint32_t o = 0;
+    for (int k = 0; k < nh; k++) { memcpy(&tmp[o], &w[h_pos[k]], 16); o += 4; }
+    for (uint32_t i = first_arr; i < fn;) {
+        uint32_t n = w[i] >> 16;
+        int skip = 0;
+        for (int k = 0; k < nh; k++) if (h_pos[k] == i) { skip = 1; break; }
+        if (!skip) { memcpy(&tmp[o], &w[i], (size_t)n * 4); o += n; }
+        i += n;
+    }
+    if (o == span) memcpy(&w[first_arr], tmp, (size_t)span * 4);
+    free(tmp);
+}
 static void spv_shrink_pool_arrays(uint32_t *w, uint32_t nw, const dmsv_bind *binds, int nbind) {
     uint32_t caps[64], cb[64]; int ncap = 0;
     for (int i = 0; i < nbind && ncap < 64; i++) {
@@ -318,6 +361,69 @@ static VkDescriptorSetLayout shader_layout(const VkDescriptorSetLayoutBinding *b
     }
     return layout;
 }
+#if defined(DM_OHOS)
+// Maleoon 910 (libbishenggpucompiler) segfaults in vkCreateGraphicsPipelines on SPIR-V modules using
+// PhysicalStorageBuffer64. In Switch 2 shaders translated by shader_vk.py, PhysicalStorageBuffer64 is only
+// used by the dead sparse-storage fallback helpers (dmsh_sparse_storage_load / dmsh_sparse_storage_store),
+// which dm/gfx/vk never populates and which always return their fallback value / no-op.
+// When no OpConvertUToPtr/OpConvertPtrToU exists outside those helpers, stub them out and switch the
+// module back to Logical addressing so Maleoon compiles them cleanly.
+static uint32_t spv_strip_sparse_psb(uint32_t *w, uint32_t nw) {
+    int has_psb = 0;
+    uint32_t fn_load = 0, fn_store = 0, cur_fn = 0;
+    for (uint32_t i = 5; i < nw;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if (!n || i + n > nw) return nw;
+        if (op == 14 && n == 3 && w[i + 1] == 5348) has_psb = 1;   // OpMemoryModel PhysicalStorageBuffer64
+        else if (op == 5 && n >= 3) {   // OpName
+            const char *nm = (const char *)&w[i + 2];
+            size_t max_len = (size_t)(n - 2) * 4;
+            if (max_len >= 25 && !strncmp(nm, "dmsh_sparse_storage_load", max_len)) fn_load = w[i + 1];
+            else if (max_len >= 26 && !strncmp(nm, "dmsh_sparse_storage_store", max_len)) fn_store = w[i + 1];
+        } else if (op == 54 && n >= 3) cur_fn = w[i + 2];
+        else if (op == 56) cur_fn = 0;
+        else if ((op == 120 || op == 117) && cur_fn != fn_load && cur_fn != fn_store) return nw;   // OpConvertUToPtr / OpConvertPtrToU used elsewhere
+        i += n;
+    }
+    if (!has_psb || (!fn_load && !fn_store)) return nw;
+    uint32_t o = 5, pidx = 0, p4 = 0;
+    int stub_emitted = 0;
+    cur_fn = 0;
+    for (uint32_t i = 5; i < nw;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if (!n || i + n > nw) { while (i < nw) w[o++] = w[i++]; break; }
+        if (op == 17 && n == 2 && w[i + 1] == 5347) { i += n; continue; }   // OpCapability PhysicalStorageBufferAddresses
+        if (op == 10 && n >= 9 && !memcmp(&w[i + 1], "SPV_KHR_physical_storage_buffer", 31)) { i += n; continue; }
+        if (op == 14 && n == 3 && w[i + 1] == 5348) { w[o++] = w[i]; w[o++] = 0; w[o++] = w[i + 2]; i += n; continue; }   // -> Logical
+        if (op == 32 && n == 4 && w[i + 2] == 5349) { i += n; continue; }   // OpTypePointer PhysicalStorageBuffer
+        if (op == 54 && n >= 3) { cur_fn = w[i + 2]; pidx = 0; p4 = 0; stub_emitted = 0; }
+        if (cur_fn && (cur_fn == fn_load || cur_fn == fn_store)) {
+            if (op == 54 || op == 55) {
+                if (op == 55 && cur_fn == fn_load && n >= 3 && ++pidx == 4) p4 = w[i + 2];
+                for (uint32_t k = 0; k < n; k++) w[o++] = w[i++];
+                continue;
+            }
+            if (op == 248 && !stub_emitted && n == 2) {   // first OpLabel
+                w[o++] = w[i]; w[o++] = w[i + 1];
+                if (cur_fn == fn_load && p4) { w[o++] = (2u << 16) | 254; w[o++] = p4; }   // OpReturnValue p4
+                else w[o++] = (1u << 16) | 253;   // OpReturn
+                stub_emitted = 1;
+                i += n;
+                continue;
+            }
+            if (op == 56) {   // OpFunctionEnd
+                w[o++] = w[i];
+                cur_fn = 0; stub_emitted = 0; pidx = 0; p4 = 0;
+                i += n;
+                continue;
+            }
+            if (stub_emitted) { i += n; continue; }
+        }
+        for (uint32_t k = 0; k < n; k++) w[o++] = w[i++];
+    }
+    return o;
+}
+#endif
 vkshader_t *vk_shader(uint64_t key, int stage) {
     bundle_auto();
     struct { uint64_t key; uint64_t stage; } hk = {key, (uint64_t)stage};
@@ -363,7 +469,11 @@ vkshader_t *vk_shader(uint64_t key, int stage) {
                        (op == 10 && !memcmp(&w[i + 1], "SPV_EXT_fragment_shader_interlock", 33));
             if (drop) i += n; else for (uint32_t k = 0; k < n; k++) w[o++] = w[i++]; }
         nw = o; } }
+#if defined(DM_OHOS)
+    nw = spv_strip_sparse_psb(w, nw);
+#endif
     if (stage == 0) { uint32_t n2 = 0, *w2 = spv_vs_init(w, nw, &n2); if (w2) { free(w); w = w2; nw = n2; } }
+    spv_hoist_array_len_consts(w, nw);
     spv_shrink_pool_arrays(w, nw, s->b, s->nbind);
     spv_io_locs(w, nw, &s->in_locs, &s->out_locs);
     VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, (size_t)nw * 4, w};
