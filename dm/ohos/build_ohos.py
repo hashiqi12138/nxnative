@@ -103,13 +103,16 @@ VPX = srcs('third_party/libvpx/**/*.c')   # VP9, for the movie decoder (hle_movi
 # defines OPUS_HAVE_RTCD and has the intrinsics Opus' own configure tests for. The generic C paths in the same
 # files decode the same streams, which is what this port needs.
 OPUS = [p for p in srcs('third_party/opus/**/*.c') if '_neon_intr' not in p.name]
+DAV1D_CORE = [p for p in srcs('third_party/dav1d/src/*.c') if not p.name.endswith('_tmpl.c')]
+DAV1D_TMPLS = srcs('third_party/dav1d/src/*_tmpl.c')
 PORT_SKIP = {'build_ohos.py'}
 
 INC = (['-include', str(DM / 'compat/include/darwin_compat.h')]
        + ['-I' + str(p) for p in (
            DM / 'compat/include', DM / 'ohos/include', DM / 'ohos', DM / 'gfx/vk', DM / 'host',
            DM / 'gfx/nvn', DM / 'gfx/tex', DM / 'gfx/nvn/include', gen / NAME,
-           DM / 'third_party/libvpx', DM / 'third_party/stb_vorbis', DM / 'third_party/opus/include')])
+           DM / 'third_party/libvpx', DM / 'third_party/stb_vorbis', DM / 'third_party/opus/include',
+           DM / 'third_party/dav1d/include', DM / 'third_party/dav1d/config')])
 def _read_git_sha():
     try:
         git_dir = DM.parent / '.git'
@@ -143,8 +146,13 @@ OPUS_FLAGS = [TARGET, f'--sysroot={SYSROOT}', '-O2'] + DBG + [
     '-fPIC', '-ffixed-x18', '-w', '-DVAR_ARRAYS', '-DOPUS_BUILD',
     f'-I{DM / "third_party/opus/include"}', f'-I{DM / "third_party/opus/celt"}',
     f'-I{DM / "third_party/opus/silk"}', f'-I{DM / "third_party/opus"}']
+DAV1D_FLAGS = [TARGET, f'--sysroot={SYSROOT}', '-O2'] + DBG + [
+    '-fPIC', '-ffixed-x18', '-w', '-D_GNU_SOURCE',
+    f'-I{DM / "ohos/dav1d_config"}',
+    f'-I{DM / "third_party/dav1d/include"}', f'-I{DM / "third_party/dav1d/config"}',
+    f'-I{DM / "third_party/dav1d/src"}', f'-I{DM / "third_party/dav1d"}']
 
-stamp = obj / 'flags.stamp'; flags = hashlib.sha256(repr((CFLAGS, INC, CC)).encode()).hexdigest()
+stamp = obj / 'flags.stamp'; flags = hashlib.sha256(repr((CFLAGS, INC, DAV1D_FLAGS, VPX_FLAGS, OPUS_FLAGS, CC)).encode()).hexdigest()
 if not stamp.exists() or stamp.read_text() != flags:   # compiler flags changed: every object is rebuilt
     shutil.rmtree(obj, ignore_errors=True); obj.mkdir(parents=True, exist_ok=True); stamp.write_text(flags)
 
@@ -158,8 +166,10 @@ def dep_stale(o, d, s):
         if f and Path(f).exists() and Path(f).stat().st_mtime > t: return True
     return False
 
-def compile_one(s):
-    rel = s.relative_to(DM); o = obj / (str(rel).replace(os.sep, '_').replace('/', '_') + '.o'); d = o.with_suffix('.d')
+def compile_one(item):
+    s, bd = item if isinstance(item, tuple) else (item, None)
+    rel = s.relative_to(DM); tag = f'_b{bd}' if bd else ''
+    o = obj / (str(rel).replace(os.sep, '_').replace('/', '_') + tag + '.o'); d = o.with_suffix('.d')
     src = s
     if s.suffix == '.S':   # Mach-O assembly → ELF
         src = gen / (s.stem + '.elf.S')
@@ -169,6 +179,7 @@ def compile_one(s):
     if s.suffix == '.S': fl = [TARGET, f'--sysroot={SYSROOT}', f'-I{DM / "host"}'] + DBG
     elif 'third_party/libvpx' in str(s).replace(os.sep, '/'): fl = VPX_FLAGS
     elif 'third_party/opus' in str(s).replace(os.sep, '/'): fl = OPUS_FLAGS
+    elif 'third_party/dav1d' in str(s).replace(os.sep, '/'): fl = DAV1D_FLAGS + ([f'-DBITDEPTH={bd}'] if bd else [])
     else: fl = CFLAGS + INC
     r = subprocess.run([CC] + fl + ['-MMD', '-MF', str(d), '-c', str(src), '-o', str(o)], capture_output=True, text=True, errors='replace')
     return s, o, r.returncode, r.stderr
@@ -182,7 +193,7 @@ def build(files):
             elif err.strip() and '--verbose' in sys.argv: print(err, file=sys.stderr)
     return objs, failed
 
-all_files = HOST + GFX + VKB + COMPAT + PORT + ASM + VPX + OPUS
+all_files = HOST + GFX + VKB + COMPAT + PORT + ASM + VPX + OPUS + DAV1D_CORE + [(p, 8) for p in DAV1D_TMPLS] + [(p, 16) for p in DAV1D_TMPLS]
 objs, failed = build(all_files)
 print(f'compiled {len(all_files)} sources, {len(failed)} failed' + (': ' + ', '.join(str(f.relative_to(DM)) for f in failed) if failed else ''))
 if failed and not a.keep_going: sys.exit(1)
@@ -201,14 +212,15 @@ LIBS = ['-lvulkan', '-lEGL', '-lGLESv3', '-lhilog_ndk.z', '-lohaudio', '-lnative
 LDFLAGS = [TARGET, f'--sysroot={SYSROOT}', '-fuse-ld=lld', '-Wl,--error-limit=0', '-Wl,-z,max-page-size=16384', '-Wl,--build-id', '-Wl,-z,nostart-stop-gc',
            '-Wl,--no-undefined']   # the loader on the device has no weak fallback: every symbol must resolve at link time
 if a.exe:
-    r = subprocess.run([CC] + LDFLAGS + ['-pie', '-o', str(out / 'dmhost')] + [str(o) for o in objs] + LIBS, capture_output=True, text=True, errors='replace')
-    print(r.stderr.strip() if r.returncode else f'linked {out / "dmhost"}', file=sys.stderr if r.returncode else sys.stdout)
-    if r.returncode: sys.exit(1)
+    r = subprocess.run([CC] + LDFLAGS + ['-pie', '-o', str(out / 'dmhost')] + [o.name for o in objs] + LIBS,
+                       cwd=str(obj), capture_output=True, text=True, errors='replace')
+    if r.returncode: print(r.stderr.strip(), file=sys.stderr); sys.exit(1)
+    print(f'linked {out / "dmhost"}')
 if a.lib:
-    r = subprocess.run([CC] + LDFLAGS + ['-shared', '-Wl,-soname,libdmhost.so', '-o', str(out / 'libdmhost.so')] + [str(o) for o in objs] + LIBS,
-                       capture_output=True, text=True, errors='replace')
-    print(r.stderr.strip() if r.returncode else f'linked {out / "libdmhost.so"}', file=sys.stderr if r.returncode else sys.stdout)
-    if r.returncode: sys.exit(1)
+    r = subprocess.run([CC] + LDFLAGS + ['-shared', '-Wl,-soname,libdmhost.so', '-o', str(out / 'libdmhost.so')] + [o.name for o in objs] + LIBS,
+                       cwd=str(obj), capture_output=True, text=True, errors='replace')
+    if r.returncode: print(r.stderr.strip(), file=sys.stderr); sys.exit(1)
+    print(f'linked {out / "libdmhost.so"}')
     if a.release:
         subprocess.run([str(bin_ / ('llvm-strip.exe' if os.name == 'nt' else 'llvm-strip')), '--strip-unneeded', str(out / 'libdmhost.so')], check=True)
         print(f'stripped {out / "libdmhost.so"}: {(out / "libdmhost.so").stat().st_size // 1024} KB')

@@ -248,6 +248,59 @@ static uint32_t *spv_add_outputs(const uint32_t *w, uint32_t nw, uint32_t mask, 
 static nvn_hmap g_shaders = {.klen = 16};   // {key, stage} → vkshader_t*
 static pthread_mutex_t g_sh_mu = PTHREAD_MUTEX_INITIALIZER;
 // Shared layouts keep pipeline layouts and descriptor bindings reusable across shaders; g_sh_mu protects this cache too.
+uint32_t vk_pool_cap(int kind, uint32_t max_count) {
+    uint32_t cap = 32;
+    if (kind == RK_TEX_POOL || kind == RK_IMG_POOL) {
+        uint32_t lim = kind == RK_IMG_POOL ? V.props.limits.maxPerStageDescriptorStorageImages
+                                           : V.props.limits.maxPerStageDescriptorSampledImages;
+        cap = lim >= 4096 ? 1024 : lim >= 1024 ? 256 : lim >= 256 ? 64 : 16;
+    } else if (kind == RK_SAMP_POOL) {
+        uint32_t lim = V.props.limits.maxPerStageDescriptorSamplers;
+        cap = lim >= 512 ? 256 : lim >= 128 ? 64 : 16;
+    }
+    return max_count && cap > max_count ? max_count : cap;
+}
+static void spv_shrink_pool_arrays(uint32_t *w, uint32_t nw, const dmsv_bind *binds, int nbind) {
+    uint32_t caps[64], cb[64]; int ncap = 0;
+    for (int i = 0; i < nbind && ncap < 64; i++) {
+        const dmsv_bind *b = &binds[i];
+        if (b->kind != RK_TEX_POOL && b->kind != RK_IMG_POOL && b->kind != RK_SAMP_POOL) continue;
+        uint32_t c = vk_pool_cap(b->kind, b->count);
+        if (b->count && c < b->count) { cb[ncap] = b->binding; caps[ncap++] = c; }
+    }
+    if (!ncap) return;
+    for (int ci = 0; ci < ncap; ci++) {
+        uint32_t vid = 0, pt = 0, arr = 0, cid = 0;
+        for (uint32_t i = 5; i < nw;) {
+            uint32_t n = w[i] >> 16, op = w[i] & 0xffff; if (!n || i + n > nw) break;
+            if (op == 71 && n >= 4 && w[i + 2] == 33 && w[i + 3] == cb[ci]) vid = w[i + 1];
+            else if (op == 59 && n >= 4 && w[i + 2] == vid) pt = w[i + 1];
+            else if (op == 54) break;
+            i += n;
+        }
+        if (!pt) continue;
+        for (uint32_t i = 5; i < nw;) {
+            uint32_t n = w[i] >> 16, op = w[i] & 0xffff; if (!n || i + n > nw) break;
+            if (op == 32 && n >= 4 && w[i + 1] == pt) arr = w[i + 3];
+            else if (op == 54) break;
+            i += n;
+        }
+        if (!arr) continue;
+        for (uint32_t i = 5; i < nw;) {
+            uint32_t n = w[i] >> 16, op = w[i] & 0xffff; if (!n || i + n > nw) break;
+            if (op == 28 && n >= 4 && w[i + 1] == arr) cid = w[i + 3];
+            else if (op == 54) break;
+            i += n;
+        }
+        if (!cid) continue;
+        for (uint32_t i = 5; i < nw;) {
+            uint32_t n = w[i] >> 16, op = w[i] & 0xffff; if (!n || i + n > nw) break;
+            if (op == 43 && n == 4 && w[i + 2] == cid) { w[i + 3] = caps[ci]; break; }
+            else if (op == 54) break;
+            i += n;
+        }
+    }
+}
 static VkDescriptorSetLayout shader_layout(const VkDescriptorSetLayoutBinding *b, uint32_t n) {
     struct { uint32_t n, b[96][4]; } k = {.n = n};
     static nvn_hmap cache = {.klen = sizeof k};
@@ -311,6 +364,7 @@ vkshader_t *vk_shader(uint64_t key, int stage) {
             if (drop) i += n; else for (uint32_t k = 0; k < n; k++) w[o++] = w[i++]; }
         nw = o; } }
     if (stage == 0) { uint32_t n2 = 0, *w2 = spv_vs_init(w, nw, &n2); if (w2) { free(w); w = w2; nw = n2; } }
+    spv_shrink_pool_arrays(w, nw, s->b, s->nbind);
     spv_io_locs(w, nw, &s->in_locs, &s->out_locs);
     VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, (size_t)nw * 4, w};
     VkResult vr = vkCreateShaderModule(V.dev, &ci, NULL, &s->mod); s->spv = w; s->nspv = nw;
@@ -326,7 +380,8 @@ vkshader_t *vk_shader(uint64_t key, int stage) {
         const dmsv_bind *b = &s->b[i];
         int dyn = b->desc == RD_UBO && (b->kind == RK_CBUF || b->kind == RK_DRV) && b->count == 1 && (uint32_t)s->ndyn < dynmax;
         s->dyn[i] = (uint8_t)dyn; s->ndyn += dyn;
-        lb[nl++] = (VkDescriptorSetLayoutBinding){b->binding, dyn ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : desc_type(b->desc), b->count ? b->count : 32, stage_flag(stage), NULL};
+        uint32_t cnt = (b->kind == RK_TEX_POOL || b->kind == RK_IMG_POOL || b->kind == RK_SAMP_POOL) ? vk_pool_cap(b->kind, b->count) : (b->count ? b->count : 32);
+        lb[nl++] = (VkDescriptorSetLayoutBinding){b->binding, dyn ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : desc_type(b->desc), cnt, stage_flag(stage), NULL};
     }
     s->dsl = shader_layout(lb, nl);
     nvn_hm_put(&g_shaders, &hk, s);

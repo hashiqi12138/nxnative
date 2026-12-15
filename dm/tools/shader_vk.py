@@ -202,6 +202,88 @@ def spirv_bindings(spv):
         if k == 'u': io[sc][2] |= 1 << loc
     return out, local, io
 
+
+# The translator numbers bindings from 1 and gives a pool array (a texture or sampler handle it cannot trace to one slot) the whole ID range as its length
+# (Program.cs QueryTextureArrayLengthFromPool: 1 << 20 textures, 1 << 12 samplers), so its counter runs past 0x100000 and every binding allocated after it is a
+# number the backend cannot hold: dmsv_bind.binding is 16 bits (gfx_vk.h). Ocarina of Time's fp_c4 came out as 1052699 (0x10101B) and aborted the bundle build.
+# The numbers are only names a shader's own set layout and its draws agree on - nothing reads the translator's values - so compact them to 0..n-1 in first-use
+# order and rewrite the SPIR-V's Binding decorations the same way; spv_remap_bindings does that, and the set layout (gfx_vk_shader.c) then matches the module.
+def compact_bindings(binds):
+    """Renumber binds' bindings to 0..n-1 in first-use order, in place; returns {old number: new number} for spv_remap_bindings."""
+    remap = {}
+    for e in binds:
+        b = e['binding']
+        if b not in remap: remap[b] = len(remap)
+        e['binding'] = remap[b]
+    return remap
+
+
+def spv_remap_bindings(spv, remap):
+    """Rewrite every OpDecorate Binding through remap (compact_bindings' map). A shader with nothing to rename comes back as it is."""
+    if all(k == v for k, v in remap.items()): return spv
+    words = struct.unpack(f'<{len(spv) // 4}I', spv)
+    out = bytearray(spv)
+    i = 5
+    while i < len(words):
+        n, op = words[i] >> 16, words[i] & 0xffff
+        if not n or i + n > len(words): break
+        if op == OP_DECORATE and n >= 4 and words[i + 2] == DEC_BINDING and words[i + 3] in remap:
+            struct.pack_into('<I', out, (i + 3) * 4, remap[words[i + 3]])
+        i += n
+    return bytes(out)
+
+
+def spv_cap_pool_arrays(spv, binds, tex_cap=1024, samp_cap=256):
+    """Cap full-pool bindless OpTypeArray lengths (e.g. 1<<20 / 4096) to fit dmsv_bind u16 and Vulkan limits."""
+    caps = {}
+    for e in binds:
+        k = e.get('kind')
+        if k in ('tex_pool', 'img_pool') and e['count'] > tex_cap:
+            caps[e['binding']] = tex_cap
+            e['count'] = tex_cap
+        elif k == 'samp_pool' and e['count'] > samp_cap:
+            caps[e['binding']] = samp_cap
+            e['count'] = samp_cap
+    if not caps:
+        return spv
+    words = list(struct.unpack(f'<{len(spv) // 4}I', spv))
+    deco, types, vars_pos = {}, {}, {}
+    u32_type = None
+    fn_pos = len(words)
+    i = 5
+    while i < len(words):
+        n, op = words[i] >> 16, words[i] & 0xffff
+        if not n or i + n > len(words): break
+        if op == 54 and fn_pos == len(words): fn_pos = i
+        elif op == OP_DECORATE and n >= 4 and words[i + 2] == DEC_BINDING: deco[words[i + 1]] = words[i + 3]
+        elif op == 21 and n == 4 and words[i + 2] == 32 and words[i + 3] == 0: u32_type = words[i + 1]
+        elif op == OP_TYPE_POINTER: types[words[i + 1]] = ('ptr', words[i + 3], i)
+        elif op == OP_TYPE_ARRAY: types[words[i + 1]] = ('array', words[i + 2], i)
+        elif op == OP_VARIABLE: vars_pos[words[i + 2]] = words[i + 1]
+        i += n
+    if u32_type is None:
+        return spv
+    bound = words[3]
+    extra = []
+    for vid, bnum in deco.items():
+        if bnum not in caps or vid not in vars_pos:
+            continue
+        pt = types.get(vars_pos[vid])
+        if not pt or pt[0] != 'ptr':
+            continue
+        arr = types.get(pt[1])
+        if not arr or arr[0] != 'array':
+            continue
+        cid = bound
+        bound += 1
+        extra.extend([4 << 16 | OP_CONSTANT, u32_type, cid, caps[bnum]])
+        words[arr[2] + 3] = cid
+    if not extra:
+        return spv
+    words[3] = bound
+    words[fn_pos:fn_pos] = extra
+    return struct.pack(f'<{len(words)}I', *words)
+
 # Handle decoding: as dmsh_build.py decode_tex / decode_ubo_tex / reflect (names: <stage>_t<type>_cb<slot>_<handle>, <stage>_c<n>, <stage>_s<n>, <stage>_i…)
 TEX_BASE, IMG_BASE, IMG_SLOTS, SEPTEX_BASE, SEPTEX_SLOT0, SAMP_BASE = 0x20, 0x120, 8, 0x168, 128, 0x568
 SSBO = {'vs': 0x110, 'cs': 0x310, 'ps': 0x510}
@@ -225,10 +307,15 @@ def classify(stage, b, res):
     # cb<slots> = texture buffer slot in the low 16 bits, sampler buffer slot + 1 in the high 16 bits. Handle: word offsets o0 (bits 0-13), o1 (14-27), type (28-31):
     # 0 one combined handle (the sampler is the texture handle's high bits), 1 the sampler handle in another word, 3 a constant sampler ID in o1.
     # Vulkan binds each as a combined image sampler: 'tex' / 'tbuf' slots name the texture, samp_* where the sampler comes from.
+    m = re.match(r'[a-z]+_s_cb0_([0-9A-F]+)', nm)
+    if m:
+        e.update(kind='samp_pool'); return e
     m = re.match(r'[a-z]+_([ti])\w*?_(?:cb(\d+)|tcb)_([0-9A-F]+)', nm)
     if m:
         kind = m.group(1); slots = int(m.group(2)) if m.group(2) else -1; h = int(m.group(3), 16)
         tb = (slots & 0xffff) if slots >= 0 else 2; sb = ((slots >> 16) - 1) if slots >= 0 and (slots >> 16) else tb
+        if tb == 0:
+            e.update(kind='img_pool' if kind == 'i' else 'tex_pool'); return e
         o0, o1, ty = h & 0x3fff, (h >> 14) & 0x3fff, h >> 28
         if tb == 2:   # the driver's handle table c2
             def slot(word, base, cb_): return (word * 4 - base) // 8 if cb_ == 2 and word * 4 >= base and (word * 4 - base) % 8 == 0 else None
@@ -259,7 +346,7 @@ def classify(stage, b, res):
 # binding: u8 kind, u8 desc (descriptor type), u8 dim (SPIR-V Dim, 0xff none), u8 flags (1 arrayed, 2 multisampled, 4 written), u16 binding, u16 count,
 #          i16 reg, u8 samp (sampler source), u8 fmt (SPIR-V image format), i32 off, i32 samp_arg
 KIND = {'support': 0, 'cbuf': 1, 'c1': 2, 'drvcb': 3, 'sbuf': 4, 'ubo_ptr': 5, 'sbuf_ubo': 6, 'tex': 7, 'tbuf': 8, 'img': 9, 'img_tbuf': 10, 'tex_c2a': 11,
-        'tex_ubo': 12, 'tbuf_ubo': 13, 'img_ubo': 14, '?': 255}
+        'tex_ubo': 12, 'tbuf_ubo': 13, 'img_ubo': 14, 'tex_pool': 15, 'samp_pool': 16, 'img_pool': 17, '?': 255}
 DESC = {'ubo': 0, 'ssbo': 1, 'sampled': 2, 'storage': 3, 'tbuf': 4, 'storage_tbuf': 5, 'image': 6, 'sampler': 7, '?': 255}
 SAMP_NONE, SAMP_TEX, SAMP_SLOT, SAMP_ID, SAMP_UBO = 0, 1, 2, 3, 4
 kinds_all = collections.Counter()
@@ -276,8 +363,12 @@ def refl_bin(binds, c1, local):
         elif e.get('samp_id') is not None: samp, sarg = SAMP_ID, e['samp_id']
         elif e.get('samp_ubo'): samp, sarg = SAMP_UBO, e['samp_ubo'][0] | e['samp_ubo'][1] << 8
         flags = (1 if e.get('arrayed') else 0) | (2 if e.get('ms') else 0) | (4 if e.get('rw') else 0) | (8 if e.get('fetch1d') else 0)
-        out.append(struct.pack('<BBBBHHhBBii', kind, DESC.get(e['type'], 255), 0xff if e.get('dim') is None else e['dim'], flags, e['binding'], e['count'],
-                               reg, samp, e.get('fmt') or 0, off, sarg))
+        try:
+            out.append(struct.pack('<BBBBHHhBBii', kind, DESC.get(e['type'], 255), 0xff if e.get('dim') is None else e['dim'], flags, e['binding'], e['count'],
+                                   reg, samp, e.get('fmt') or 0, off, sarg))
+        except struct.error as ex:
+            raise SystemExit(f'[refl_bin] {ex}: kind={e["kind"]} type={e.get("type")} binding={e.get("binding")} count={e.get("count")} reg={reg} '
+                             f'samp={samp} sarg={sarg} off={off} fmt={e.get("fmt")} dim={e.get("dim")} name={e.get("name")} set={e.get("set")}') from None
     return b''.join(out) + bytes(c1)
 
 def main():
@@ -331,6 +422,10 @@ def main():
         st = stages[k]
         cl = [classify(st, b, res) for b in binds]
         for e in cl: kinds_all[e['kind']] += 1
+        spv = spv_cap_pool_arrays(spv, cl)
+        # the numbers the translator gave (past 16 bits once a pool array is among them) become 0..n-1; the module's decorations take the same numbers
+        remap = compact_bindings(cl)
+        if remap: spv = spv_remap_bindings(spv, remap)
         # header words 2-4: a compute shader's local size; a vertex shader's input locations (all, signed int, unsigned int); a pixel shader's output locations
         hdr3 = (local or jobs[k].get('local') or [1, 1, 1]) if st == 'cs' else io[1] if st == 'vs' else io[3] if st == 'ps' else [0, 0, 0]
         entries.append((int(k, 16), STAGES.get(st, 0), spv, refl_bin(cl, c1s[k], hdr3)))

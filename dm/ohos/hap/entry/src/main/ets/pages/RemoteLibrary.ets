@@ -141,7 +141,8 @@ export async function downloadPack(source: string, pack: RemotePack, destPath: s
       method: http.RequestMethod.GET,
       header: hdr,
       connectTimeout: 10000,
-      readTimeout: 600000
+      // readTimeout covers the whole HTTP stream request; 28 GB over Wi-Fi needs hours, not 10 min.
+      readTimeout: 21600000
     });
     if (code !== 200 && code !== 206) {
       throw new Error('HTTP ' + code);

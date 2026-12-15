@@ -39,6 +39,7 @@ static struct {
     p_poly_offset pofs; float blendc[4]; int depth_clamp, rast_discard, prim_restart;
     tex_t rt_col[8], rt_dep; view_t rt_cview[8], rt_dview; uint8_t rt_has_col[8], rt_has_cview[8], rt_has_dep, rt_has_dview; int rt_n; uint32_t rt_bad[8];   // rt_bad: the first word of a colour slot that is not a texture object (traces)
     int64_t row_stride, image_stride;
+    uint8_t push[2][0x800];   // NVN2 push constants (c[24]): graphics [0], compute [1] (8 x 256-byte banks)
     // the open render pass
     int pass_open; uint32_t pass_w, pass_h; VkFormat cfmt[8], dfmt; VkImageAspectFlags daspect; uint32_t samples; int ncol;
     VkPipeline bound_pipe; int rp_pass;   // rp_pass: the open pass began with vkCmdBeginRenderPass
@@ -216,8 +217,14 @@ static void render_cond(const p_render_cond *rc) {
     g_rc_skip = known && (rc->mode ? x == y : x != y);
 }
 
+#if defined(DM_OHOS)
+static vkimg_t *g_last_cs_img;
+#endif
 void vk_exec_reset(void) {   // a new submission: NVN state does not carry over between command buffers, the replay starts from the defaults
     static int inited; if (!inited) { inited = 1; state_reset(); crash_add_note_hook(build_dump); prewarm_start(); compute_warm_start(); }
+#if defined(DM_OHOS)
+    g_last_cs_img = NULL;
+#endif
     g_rc_npend = 0; g_rc_skip = 0;
     S.pass_open = 0; S.bound_pipe = VK_NULL_HANDLE; g_cb_draws = 0; g_ord_parts = 0; g_psplit_now = 0; P_sp_capture = 0; P_sp_owe = 0; P_nsp = 0; g_set_epoch++; x_read();
     if (g_memo_prof) { static unsigned submissions; if (++submissions % 300 == 0) memo_prof_report(); }
@@ -1264,13 +1271,15 @@ static uint32_t ubo_word(int st, int reg, int off) {
 }
 static uint32_t g_dispatch[3], g_draw_binst;
 #define SB_ALIGN 256   // storage buffers are bound from this boundary below their address (dm/android/tools/shader_vk.py SB_ALIGN, which the shaders were translated for)
-static void drv_segment(int st, int bank, uint8_t *d) {
+static void drv_segment(int st, const vkshader_t *s, int bank, uint8_t *d) {
     memset(d, 0, 0x1000);
     if (bank == 0) {
         int base = st == 0 ? 0x110 : st == 5 ? 0x310 : st == 1 ? 0x510 : -1;
         if (base >= 0) for (int r = 0; r < 16; r++) { uint64_t a = S.ssbo[st][r].addr; uint32_t n = (uint32_t)S.ssbo[st][r].size; memcpy(d + base + 16 * r, &a, 8); memcpy(d + base + 16 * r + 8, &n, 4); }
         if (st != 5) { const float mp = 2047.0f; memcpy(d + 0x610, &mp, 4); memcpy(d + 0x644, &g_draw_binst, 4); }
         else { memcpy(d + 0x200, g_dispatch, 12); for (int r = 0; r < 16; r++) { uint64_t a = S.ubo[5][r].addr; uint32_t n = (uint32_t)S.ubo[5][r].size; memcpy(d + 0x210 + 16 * r, &a, 8); memcpy(d + 0x210 + 16 * r + 8, &n, 4); } }
+    } else if (bank == 24) {
+        memcpy(d, S.push[st == 5 ? 1 : 0], sizeof S.push[0]);
     } else if (bank == 25) {
         for (int r = 0; r < 14; r++) {
             const p_bind_buf *u = &S.ubo[st][r];
@@ -1278,16 +1287,27 @@ static void drv_segment(int st, int bank, uint8_t *d) {
             memcpy(d + 4 * r, &sz, 4);
         }
     } else if (bank == 27) {
-        // DMSH_SBLEN_BANK (27): bounded storage buffer lengths (two u32 per slot: before-words, total-words)
-        for (int r = 0; r < 16; r++) {
-            uint64_t a = S.ssbo[st][r].addr, n = S.ssbo[st][r].size;
+        // DMSH_SBLEN_BANK (27): bounded storage buffer lengths indexed by the shader's translator storage slot (s0, s1, ...),
+        // NOT by NVN SSBO register. Each RK_SBUF / RK_UBO_PTR / RK_SBUF_UBO binding in s->b[] is slot 0, 1, 2... in order.
+        int slot = 0;
+        for (int i = 0; s && i < s->nbind && slot < 32; i++) {
+            const dmsv_bind *b = &s->b[i];
+            if (b->kind != RK_SBUF && b->kind != RK_UBO_PTR && b->kind != RK_SBUF_UBO) continue;
+            uint64_t a = 0, n = 0;
+            if (b->kind == RK_SBUF && b->reg >= 0 && b->reg < 16) { a = S.ssbo[st][b->reg].addr; n = S.ssbo[st][b->reg].size; }
+            else if (b->kind == RK_UBO_PTR && b->reg >= 0 && b->reg < 16) { a = S.ubo[st][b->reg].addr; n = S.ubo[st][b->reg].size; }
+            else if (b->kind == RK_SBUF_UBO) { a = (uint64_t)ubo_word(st, b->reg, b->off) | (uint64_t)ubo_word(st, b->reg, b->off + 4) << 32; }
             vkpool_t *p = a ? vk_pool_of(a, 1) : NULL;
-            if (!p) continue;
-            uint64_t off = a - p->lo;
-            if (!n || off + n > p->hi - p->lo) n = p->hi - p->lo - off;
-            uint64_t words = (n + (off % SB_ALIGN)) >> 2;
-            uint32_t pair[2] = {0u, words > UINT32_MAX ? UINT32_MAX : (uint32_t)words};
-            memcpy(d + 8 * r, pair, 8);
+            if (p) {
+                uint64_t off = a - p->lo;
+                if (!n || off + n > p->hi - p->lo) n = p->hi - p->lo - off;
+                uint64_t before = (off % SB_ALIGN) >> 2;
+                uint64_t total = before + (n >> 2);
+                if (total > UINT32_MAX) { total = UINT32_MAX; if (before > total) before = total; }
+                uint32_t pair[2] = {(uint32_t)before, (uint32_t)total};
+                memcpy(d + 8 * slot, pair, 8);
+            }
+            slot++;
         }
     } else for (int off = 0x20; off < 0x968; off += 8) { uint64_t h = c2_handle(st, off); memcpy(d + off, &h, 8); }
 }
@@ -1367,10 +1387,10 @@ static inline uint64_t fnv(uint64_t h, const void *p, size_t n) {
     for (; i < n; i++) { h ^= b[i]; h *= 0x100000001b3ull; }
     return h;
 }
-static void drv_shared(int st, int bank, VkBuffer *buf, VkDeviceSize *off) {   // the driver segment: built, then one copy per distinct content in the submission
-    uint8_t d[0x1000]; drv_segment(st, bank, d);
+static void drv_shared(int st, const vkshader_t *s, int bank, VkBuffer *buf, VkDeviceSize *off) {   // the driver segment: built, then one copy per distinct content in the submission
+    uint8_t d[0x1000]; drv_segment(st, s, bank, d);
     // only the bytes drv_segment can write are hashed (bank 0 ends at 0x648, bank 25 at 64 bytes, the c2 table at 0x968; the rest is always zero): 4 KB was 512 hash steps a segment
-    uint64_t h = fnv(0xcbf29ce484222325ull ^ (uint64_t)bank, d, bank == 25 ? 64 : bank == 27 ? 256 : bank ? 0x968 : 0x648); unsigned k = (unsigned)(h % DRVC);
+    uint64_t h = fnv(0xcbf29ce484222325ull ^ (uint64_t)bank, d, bank == 24 ? 0x800 : bank == 25 ? 64 : bank == 27 ? 256 : bank ? 0x968 : 0x648); unsigned k = (unsigned)(h % DRVC);
     if (g_drvc[k].epoch == g_set_epoch && g_drvc[k].h == h && !g_x_nodrvc) { *buf = g_drvc[k].b; *off = g_drvc[k].o; return; }
     uint8_t *p = vk_scratch(0x1000, V.props.limits.minUniformBufferOffsetAlignment, buf, off); memcpy(p, d, sizeof d);
     g_drvc[k].h = h; g_drvc[k].epoch = g_set_epoch; g_drvc[k].b = *buf; g_drvc[k].o = *off;
@@ -1430,7 +1450,7 @@ extern uint64_t g_ubd_gen; uint32_t vk_pool_gen(void);
 static int set_memo_ok(vkshader_t *s) {
     if (!s->setmemo) { int ok = 1, ncb = 0;
         for (int i = 0; i < s->nbind; i++) { const dmsv_bind *b = &s->b[i]; ncb += b->kind == RK_CBUF;
-            ok &= b->kind != RK_SBUF_UBO && b->kind != RK_UBO_PTR && b->kind != RK_TEX_UBO && b->kind != RK_IMG_UBO && b->kind != RK_TBUF_UBO && b->samp != RS_UBO && !(b->kind == RK_DRV && (b->reg == 25 || b->reg == 27)) && i < 256; }
+            ok &= b->kind != RK_SBUF_UBO && b->kind != RK_UBO_PTR && b->kind != RK_TEX_UBO && b->kind != RK_IMG_UBO && b->kind != RK_TBUF_UBO && b->samp != RS_UBO && !(b->kind == RK_DRV && (b->reg == 24 || b->reg == 25 || b->reg == 27)) && i < 256; }
         s->setmemo = ok && ncb <= MEMO_CB ? 1 : 2; s->memo_bind_gen = ~0ull; }
     return s->setmemo == 1;
 }
@@ -1506,6 +1526,7 @@ static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs) {
     uint64_t gtex = g_tex_gen, gsamp = __atomic_load_n(&g_samp_gen, __ATOMIC_ACQUIRE); uint32_t gpool = vk_pool_gen();   // before collecting: a change racing it (game thread) leaves the memo outdated
     VkDescriptorSet set = VK_NULL_HANDLE; struct { uint32_t b, o; int i; } dp[96]; int nd = 0; uint64_t tb0 = tick();
     VkWriteDescriptorSet w[96]; VkDescriptorBufferInfo bi[96]; VkDescriptorImageInfo ii[96 * 4]; VkBufferView bv[96]; uint32_t nw = 0, nii = 0;
+    VkDescriptorImageInfo *dyn_ii[16]; int ndyn_ii = 0;
     int ncb = 0; uint8_t mci[MEMO_CB]; VkDescriptorBufferInfo mcd[MEMO_CB];   // the constant buffers, for the memo
     g_num_um = g_num_im = 0;
     for (int i = 0; i < s->nbind && nw < 96; i++) {
@@ -1517,7 +1538,7 @@ static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs) {
         case RK_SUPPORT: bi[nw] = (VkDescriptorBufferInfo){vk_support_buffer(), 0, ubo_range(65536)}; break;
         case RK_C1: vk_shader_c1(s, &buf, &off, &len); bi[nw] = (VkDescriptorBufferInfo){buf, off, len}; break;
         case RK_CBUF: cbuf_desc(st, s, b, &bi[nw]); if (ncb < MEMO_CB) { mci[ncb] = (uint8_t)i; mcd[ncb++] = bi[nw]; } break;
-        case RK_DRV: { VkBuffer sb; VkDeviceSize so; drv_shared(st, b->reg, &sb, &so); bi[nw] = (VkDescriptorBufferInfo){sb, so, 0x1000}; break; }
+        case RK_DRV: { VkBuffer sb; VkDeviceSize so; drv_shared(st, s, b->reg, &sb, &so); bi[nw] = (VkDescriptorBufferInfo){sb, so, 0x1000}; break; }
         case RK_SBUF: case RK_UBO_PTR: case RK_SBUF_UBO: {
             uint64_t a = 0, n = 0;
             if (b->kind == RK_SBUF && b->reg >= 0 && b->reg < 16) { a = S.ssbo[st][b->reg].addr; n = S.ssbo[st][b->reg].size; }
@@ -1541,6 +1562,40 @@ static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs) {
                 if (num && i < 64) { if (num == 1) g_num_um |= 1ull << i; else g_num_im |= 1ull << i; }
             }
             wr->pImageInfo = &ii[nii]; nii += (uint32_t)cnt; wr->descriptorCount = (uint32_t)cnt; wr->descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; nw++;
+            continue; }
+        case RK_TEX_POOL: case RK_IMG_POOL: {
+            uint32_t cnt = vk_pool_cap(b->kind, b->count);
+            int storage = b->kind == RK_IMG_POOL;
+            VkDescriptorImageInfo *p = calloc(cnt, sizeof *p);
+            if (!p) die("[vk] OOM allocating pool descriptor info (%u)", cnt);
+            if (ndyn_ii < 16) dyn_ii[ndyn_ii++] = p;
+            VkImageView dummy = vk_dummy_view(b->dim == 0xff ? 1 : b->dim, b->flags & 1, (b->flags & 2) != 0, storage, 0);
+            for (uint32_t k = 0; k < cnt; k++) {
+                const view_t *v = NULL; const tex_t *t = NULL; vkimg_t *im = NULL; VkImageView iv = VK_NULL_HANDLE;
+                if (k && g_var_now != 3 && vk_tex_by_id((int)k, &v, &t) && t) {
+                    iv = vk_tex_view(t, v, b->dim, b->flags & 1, 0, &im);
+                    if (storage && im) im->gpu_w = 1;
+                    if (im) im->last_use = mtl_last_fence() + 1;
+                }
+                p[k] = (VkDescriptorImageInfo){VK_NULL_HANDLE, iv ? iv : dummy, VK_IMAGE_LAYOUT_GENERAL};
+            }
+            wr->pImageInfo = p; wr->descriptorCount = cnt;
+            wr->descriptorType = storage ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+            nw++;
+            continue; }
+        case RK_SAMP_POOL: {
+            uint32_t cnt = vk_pool_cap(RK_SAMP_POOL, b->count);
+            VkDescriptorImageInfo *p = calloc(cnt, sizeof *p);
+            if (!p) die("[vk] OOM allocating sampler pool info (%u)", cnt);
+            if (ndyn_ii < 16) dyn_ii[ndyn_ii++] = p;
+            VkSampler dummy = vk_dummy_sampler();
+            for (uint32_t k = 0; k < cnt; k++) {
+                VkSampler sm = k ? samp_cached((int)k) : VK_NULL_HANDLE;
+                p[k] = (VkDescriptorImageInfo){sm ? sm : dummy, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL};
+            }
+            wr->pImageInfo = p; wr->descriptorCount = cnt;
+            wr->descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+            nw++;
             continue; }
         case RK_IMG: case RK_IMG_UBO: {
             uint64_t h = b->kind == RK_IMG ? (b->reg >= 0 && b->reg < 32 ? S.img[st][b->reg] : 0) : ubo_word(st, b->reg, b->off);
@@ -1619,6 +1674,7 @@ static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs) {
         m->s = s; m->epoch = g_set_epoch; m->bind = s->memo_bind_hash; m->ubo = g_ubo_gen[st]; m->ubd = g_ubd_gen; m->tex = gtex; m->samp = gsamp; m->pool = gpool; m->binst = g_draw_binst;
         m->h = h; m->um = g_num_um; m->im = g_num_im; m->set = set; memcpy(m->dofs, dofs, sizeof *dofs * (size_t)s->ndyn); m->ncb = ncb; memcpy(m->ci, mci, (size_t)ncb); memcpy(m->cd, mcd, sizeof *mcd * (size_t)ncb);
         for (int c = 0; c < ncb; c++) { m->cpos[c] = 0xff; for (int j = 0; j < nd; j++) if (dp[j].i == mci[c]) m->cpos[c] = (uint8_t)j; } }
+    for (int j = 0; j < ndyn_ii; j++) free(dyn_ii[j]);
     return set;
 }
 
@@ -2132,7 +2188,23 @@ static void draw_idx(const p_draw_idx *d) {
 }
 static nvn_hmap g_cpipes = {.klen = 24};   // {shader, its integer-texel bindings}
 static pthread_mutex_t g_cpipe_mu = PTHREAD_MUTEX_INITIALIZER;   // the replay thread and compute_warm
+#if defined(DM_OHOS)
+static int cs_skip_hmma(const vkshader_t *cs) {
+    // On OHOS/Maleoon, libbishenggpucompiler hangs indefinitely compiling massive Switch 2
+    // Ampere Tensor-Core HMMA compute shaders (dmsh_hmma*, e.g. NDVE neural video enhancer).
+    static int allow = -1;
+    if (allow < 0) { const char *e = getenv("DM_VK_ALLOW_HMMA"); allow = (e && atoi(e)) ? 1 : 0; }
+    if (allow || !cs->spv || cs->nspv <= 16384) return 0;
+    return memmem(cs->spv, (size_t)cs->nspv * 4, "dmsh_hmma", 9) != NULL;
+}
+#endif
 static VkPipeline compute_build(vkshader_t *cs, uint64_t um, uint64_t im) {   // (VkPipeline)1 when it fails
+#if defined(DM_OHOS)
+    if (cs_skip_hmma(cs)) {
+        VKLOG("skipping HMMA compute shader %016llx (%u KB) on OHOS/Maleoon", (unsigned long long)cs->key, (unsigned)(cs->nspv * 4 / 1024));
+        return (VkPipeline)1;
+    }
+#endif
     VkDescriptorSetLayout dsl[5] = {cs->dsl}; VkPipeline p;
     int bs = build_begin();   // (the crash dump's note: build_pipeline)
     if (bs >= 0) { snprintf(g_build[bs].what, sizeof g_build[bs].what, "compute pipeline, shader %016llx, integer-texel views %#llx/%#llx", (unsigned long long)cs->key, (unsigned long long)um, (unsigned long long)im); g_build[bs].phase = 1; }
@@ -2169,9 +2241,49 @@ static void compute_warm_start(void) {
 #endif
     pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_create(&t, &a, compute_warm, NULL); pthread_attr_destroy(&a);
 }
+#if defined(DM_OHOS)
+static vkimg_t *cs_color_img_out(const vkshader_t *cs) {
+    for (int i = 0; i < cs->nbind; i++) {
+        const dmsv_bind *b = &cs->b[i];
+        if (b->kind != RK_IMG && b->kind != RK_IMG_UBO) continue;
+        uint64_t h = b->kind == RK_IMG ? (b->reg >= 0 && b->reg < 32 ? S.img[5][b->reg] : 0) : ubo_word(5, b->reg, b->off);
+        int tid = (int)(h & 0xfffff);
+        const view_t *v = NULL; const tex_t *t = NULL;
+        if (!tid || !vk_tex_by_id(tid, &v, &t) || !t) continue;
+        vkimg_t *im = vk_tex(t);
+        if (im && im->aspect == VK_IMAGE_ASPECT_COLOR_BIT && im->w >= 640 && im->h >= 360) return im;
+    }
+    return NULL;
+}
+#endif
 static void dispatch(const p_dispatch *d) {
     vkshader_t *cs = S.sh[5];
     if (!cs) { VKRED_ONCE(60, "dispatch with no compute shader in the bundle: skipped"); return; }
+#if defined(DM_OHOS)
+    if (cs_skip_hmma(cs)) {
+        static int hlog;
+        if (hlog++ < 16) VKLOG("skipping HMMA dispatch %016llx (%u KB) before stage_set", (unsigned long long)cs->key, (unsigned)(cs->nspv * 4 / 1024));
+        if (g_last_cs_img) {
+            vkimg_t *dst = cs_color_img_out(cs);
+            if (dst && dst != g_last_cs_img && (dst->w > g_last_cs_img->w || dst->h > g_last_cs_img->h)) {
+                vk_end_pass_land();
+                VkCommandBuffer cb = vk_cmd();
+                vk_tex_prepare(cb, dst);
+                vk_img_barrier_all(cb);
+                VkImageBlit r = {
+                    {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)g_last_cs_img->w, (int32_t)g_last_cs_img->h, 1}},
+                    {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)dst->w, (int32_t)dst->h, 1}}
+                };
+                vkCmdBlitImage(cb, g_last_cs_img->img, VK_IMAGE_LAYOUT_GENERAL, dst->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r, VK_FILTER_LINEAR);
+                vk_img_barrier_all(cb);
+                static int blog;
+                if (blog++ < 4) VKLOG("HMMA fallback blit %ux%u -> %ux%u (shader %016llx)", g_last_cs_img->w, g_last_cs_img->h, dst->w, dst->h, (unsigned long long)cs->key);
+                g_last_cs_img = NULL;
+            }
+        }
+        return;
+    }
+#endif
     g_vkst.dispatches++;
     vk_end_pass_land();
     VkCommandBuffer cb = vk_cmd();
@@ -2193,6 +2305,9 @@ static void dispatch(const p_dispatch *d) {
     if (d->ind) { VkBuffer b; VkDeviceSize o; if (vk_buf_at(d->ind, 12, &b, &o)) vkCmdDispatchIndirect(cb, b, o); }
     else vkCmdDispatch(cb, (uint32_t)d->x, (uint32_t)d->y, (uint32_t)d->z);
     vk_img_barrier_all(cb);
+#if defined(DM_OHOS)
+    { vkimg_t *out_im = cs_color_img_out(cs); if (out_im) g_last_cs_img = out_im; }
+#endif
     if (crumbs_on()) { crumb_t *c = crumb_cur(); if (c->n < 8) { c->k[c->n][0] = 0; c->k[c->n][1] = 0; c->k[c->n][2] = cs->key; c->n++; } crumb_mark(1); }
     if (g_x_tracepass == -2) VKLOG("--- dispatch %016llx %dx%dx%d%s after pass %d", (unsigned long long)cs->key, d->x, d->y, d->z, d->ind ? " (indirect)" : "", g_sub_pass - 1);   // (DM_VK_TRACE_PASS=-2 lists the dispatches too)
 }
@@ -2597,7 +2712,22 @@ static void exec_ops(const uint8_t *p) {
         // the fill modes NVN games use. Same answer here: acknowledge the op so it does not hit the unknown-op
         // default (measured: BOTW in-game, two lines then silence - VKRED_ONCE).
         case OP_LINE_WIDTH: break;
-        default: VKRED_ONCE(82, "unknown record op %u", h.op); break;
+        case OP_PUSH_CONST: {
+            const p_push_const *b = (const p_push_const *)a;
+            int g = b->compute ? 1 : 0;
+            if ((size_t)b->offset + b->size <= sizeof S.push[0]) memcpy(S.push[g] + b->offset, b->data, b->size);
+            for (int st = 0; st < 6; st++) if ((st == 5) == g) g_bind_gen[st]++;
+            break;
+        }
+        default: {
+            static uint64_t unk_lo, unk_hi;
+            int fresh = h.op < 64 ? !((unk_lo >> h.op) & 1) : (h.op < 128 ? !((unk_hi >> (h.op - 64)) & 1) : 1);
+            if (fresh) {
+                if (h.op < 64) unk_lo |= 1ull << h.op; else if (h.op < 128) unk_hi |= 1ull << (h.op - 64);
+                VKLOG("[RED] unknown record op %u", h.op);
+            }
+            break;
+        }
         }
         p += h.size;
     }

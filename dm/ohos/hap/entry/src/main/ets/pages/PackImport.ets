@@ -112,25 +112,34 @@ export async function importPack(path: string, root: string, info: PackInfo,
   // game incomplete (measured). Scan the tar headers first (seek over the data, no read) to see which top-level dirs appear.
   const BLOCK0: number = 512;
   const present = new Set<string>();
-  {
+  let rootExists: boolean = false;
+  try { rootExists = fs.accessSync(root); } catch (e) { rootExists = false; }
+  if (rootExists) {
     const scan = fs.openSync(path, fs.OpenMode.READ_ONLY);
     const hb = new ArrayBuffer(BLOCK0);
     const hb8 = new Uint8Array(hb);
     let p = HEADER_SIZE;
-    while (p - HEADER_SIZE < info.tarSize) {
-      const got = fs.readSync(scan.fd, hb, { offset: p, length: BLOCK0 });
-      if (got !== BLOCK0) break;
-      let zero = true;
-      for (let i = 0; i < BLOCK0; i++) { if (hb8[i] !== 0) { zero = false; break; } }
-      if (zero) break;
-      const nm = tarString(hb8, 0, 100);
-      const pf = tarString(hb8, 345, 155);
-      const full = pf.length ? pf + '/' + nm : nm;
-      present.add(full.split('/')[0]);
-      const sz = tarOctal(hb8, 124, 12);
-      p += BLOCK0 + sz + ((BLOCK0 - (sz % BLOCK0)) % BLOCK0);
+    let scanned: number = 0;
+    try {
+      while (p - HEADER_SIZE < info.tarSize) {
+        const got = fs.readSync(scan.fd, hb, { offset: p, length: BLOCK0 });
+        if (got !== BLOCK0) break;
+        let zero = true;
+        for (let i = 0; i < BLOCK0; i++) { if (hb8[i] !== 0) { zero = false; break; } }
+        if (zero) break;
+        const nm = tarString(hb8, 0, 100);
+        const pf = tarString(hb8, 345, 155);
+        const full = pf.length ? pf + '/' + nm : nm;
+        present.add(full.split('/')[0]);
+        const sz = tarOctal(hb8, 124, 12);
+        p += BLOCK0 + sz + ((BLOCK0 - (sz % BLOCK0)) % BLOCK0);
+        if (++scanned % 500 === 0) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 1));
+        }
+      }
+    } finally {
+      fs.closeSync(scan);
     }
-    fs.closeSync(scan);
   }
   for (const owned of ['mods', 'RomFS', 'aoc']) {
     if (present.has(owned)) removeTree(root + '/' + owned);
@@ -141,6 +150,7 @@ export async function importPack(path: string, root: string, info: PackInfo,
   }
 
   const src = fs.openSync(path, fs.OpenMode.READ_ONLY);
+  const madeDirs = new Set<string>();
   let files: number = 0;
   // the path a GNU 'L' member carried for the header that follows it ('' when the header names itself)
   let longName: string = '';
@@ -195,9 +205,12 @@ export async function importPack(path: string, root: string, info: PackInfo,
       if (type === 0 || type === 0x30) {
         const dst: string = root + '/' + full;
         const dir: string = dst.substring(0, dst.lastIndexOf('/'));
-        try {
-          fs.mkdirSync(dir, true);
-        } catch (e) {
+        if (!madeDirs.has(dir)) {
+          try {
+            fs.mkdirSync(dir, true);
+          } catch (e) {
+          }
+          madeDirs.add(dir);
         }
         const out = fs.openSync(dst, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
         try {

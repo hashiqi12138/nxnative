@@ -304,6 +304,11 @@ static int mem_any(const uint8_t *p, size_t n) {
     return 0;
 }
 extern int nvn_flushed(const void *p, uint64_t n);
+extern int nvn_sparse_pool(const void *pool);
+extern uint64_t nvn_sparse_copy(const void *pool, void *dst, uint64_t a, uint64_t n);
+extern uint64_t nvn_sparse_gen(void);
+extern int nvn_sparse_since(const void *pool, uint64_t a, uint64_t n, uint64_t gen, uint64_t stamp);
+extern void nvn_sparse_protect(const void *pool, uint64_t a, uint64_t n);
 // First-use fill of a non-packaged texture whose storage the CPU flushed via nvnMemoryPoolFlushMappedRange
 // (e.g. BotW's precomputed System/KSys/sky.skybin 256x32x16 3D in-scattering table + 256x64 transmittance + 64x64 irradiance LUTs).
 static int tex_init_fill(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
@@ -325,15 +330,34 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f, int track
         VKLOG("upload: serial %llu %ux%ux%u nvn format %#x (vk %d) target %d levels %u layers %u flags %#x stride %u size %llu mem %p, tileH*100 %d%s",
               (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, f->vk, t->d.target, im->levels, im->layers, t->d.flags, t->d.stride, (unsigned long long)t->L.size,
               (const void *)t->mem, (int)t->L.tileH * 100, im->packaged > 1 ? " (again)" : ""); } }
+    int is_sp = t->pool && nvn_sparse_pool(t->pool);
+    uint8_t *sp_buf = NULL;
+    const uint8_t *src_mem = t->mem;
+    if (is_sp) {
+        if (!t->L.size) return;
+        sp_buf = malloc(t->L.size);
+        if (!sp_buf) return;
+        uint64_t miss = nvn_sparse_copy(t->pool, sp_buf, (uint64_t)(uintptr_t)t->mem, t->L.size);
+        src_mem = sp_buf;
+        static int splog;
+        if (splog++ < 12) VKLOG("sparse upload: ser=%llu %ux%u nvn %#x size %llu miss %llu", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, (unsigned long long)t->L.size, (unsigned long long)miss);
+    }
     if (track_dirty) {
         if (im->packaged < 100) im->packaged++;
-        nvn_dirty_protect(t->mem, t->L.size);
-        im->pkg_stamp = nvn_dirty_now(); im->pkg_span = nvn_dirty_span(t->mem, t->L.size); im->pkg_seen = im->pkg_stamp;
-        im->pkg_mem = t->mem; im->pkg_len = t->L.size; im->pkg_released = 0;
+        if (is_sp) {
+            im->sparse_pkg = 1;
+            nvn_sparse_protect(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size);
+            im->sp_gen = nvn_sparse_gen(); im->pkg_stamp = nvn_dirty_now(); im->pkg_seen = im->pkg_stamp;
+            im->pkg_mem = NULL; im->pkg_len = 0; im->pkg_released = 0;
+        } else {
+            nvn_dirty_protect(t->mem, t->L.size);
+            im->pkg_stamp = nvn_dirty_now(); im->pkg_span = nvn_dirty_span(t->mem, t->L.size); im->pkg_seen = im->pkg_stamp;
+            im->pkg_mem = t->mem; im->pkg_len = t->L.size; im->pkg_released = 0;
+        }
     }
     int linear = (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) != 0;
     unsigned bw = f->bw ? f->bw : 1, bh = f->bh ? f->bh : 1, bpb = f->bpb;
-    if (!bpb) { VKRED_ONCE(12, "packaged texture format %#x has no block size", t->d.format); return; }
+    if (!bpb) { free(sp_buf); VKRED_ONCE(12, "packaged texture format %#x has no block size", t->d.format); return; }
     for (unsigned lv = 0; lv < im->levels; lv++) {
         uint32_t w = im->w >> lv ? im->w >> lv : 1, h = im->h >> lv ? im->h >> lv : 1, z = im->d >> lv ? im->d >> lv : 1;
         uint32_t bx = (w + bw - 1) / bw, by = (h + bh - 1) / bh; size_t pitch = (size_t)bx * bpb, slab = pitch * by * z;
@@ -343,7 +367,7 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f, int track
             uint32_t up_by = f->dec ? h : by;
             size_t up_slab = up_row_bytes * up_by * z;
             uint8_t *blocks = f->dec ? malloc(slab) : NULL;
-            if (f->dec && !blocks) return;
+            if (f->dec && !blocks) { free(sp_buf); return; }
             uint8_t *cpu_tmp = NULL;
             VkBuffer sb = VK_NULL_HANDLE; VkDeviceSize so = 0;
 #if defined(DM_OHOS)
@@ -352,15 +376,15 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f, int track
             const size_t sync_thresh = 4u << 20;
 #endif
             uint8_t *dst = blocks ? blocks : (z == 1 && up_slab > sync_thresh ? (cpu_tmp = malloc(slab)) : vk_scratch(slab, 16, &sb, &so));
-            if (!dst) { free(blocks); return; }
+            if (!dst) { free(blocks); free(sp_buf); return; }
             if (linear) {   // linear storage: rows of the texture's stride, one level, one layer
                 size_t stride = t->d.stride ? t->d.stride : pitch;
-                for (uint32_t y = 0; y < by * z; y++) memcpy(dst + y * pitch, t->mem + (size_t)y * stride, pitch);
-            } else if (nvn_deswizzle(&t->d, lv + im->mip_skip, ly, t->mem, dst, pitch)) { free(blocks); free(cpu_tmp); VKRED_ONCE(13, "deswizzle refused texture format %#x target %d", t->d.format, t->d.target); return; }
+                for (uint32_t y = 0; y < by * z; y++) memcpy(dst + y * pitch, src_mem + (size_t)y * stride, pitch);
+            } else if (nvn_deswizzle(&t->d, lv + im->mip_skip, ly, src_mem, dst, pitch)) { free(blocks); free(cpu_tmp); free(sp_buf); VKRED_ONCE(13, "deswizzle refused texture format %#x target %d", t->d.format, t->d.target); return; }
             if (blocks) {
                 if (z == 1 && up_slab > sync_thresh) {
                     cpu_tmp = malloc(up_slab);
-                    if (!cpu_tmp) { free(blocks); return; }
+                    if (!cpu_tmp) { free(blocks); free(sp_buf); return; }
                     bc_decode(f, blocks, pitch, w, h, z, cpu_tmp);
                     dst = cpu_tmp;
                 } else {
@@ -423,6 +447,7 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f, int track
             }
         }
     }
+    free(sp_buf);
 }
 static int packaged_tex(const tex_t *t);
 static int lin_copy(vkimg_t *im, const tex_t *t, const vkfmt_t *f);
@@ -492,6 +517,11 @@ static vkimg_t *vk_tex_(const tex_t *t) {
     // IMAGE added; as separate images those were never written, the shadows were total and the stencil's material tags 0, and its lit scene black. IMAGE stays
     // in the key for colour formats (it gives the image storage usage), not for depth and stencil, which cannot be storage images
     k.d.flags &= NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_MINIMAL_LAYOUT | (f->depth || f->stencil ? 0 : NVN_TEXTURE_FLAGS_IMAGE);
+    // Uncompressed UNORM / sRGB twins over the same memory share one mutable VkImage; vk_tex_view supplies the requested format view.
+    // Ocarina of Time (Switch 2) presents its swapchain window texture as RGBA8 (0x25) while rendering its final pass through RGBA8_SRGB (0x38).
+    if (k.d.format == 0x38) k.d.format = 0x25;
+    else if (k.d.format == 0x9B) k.d.format = 0x99;
+    else if (k.d.format == 0x9C) k.d.format = 0x9A;
     int keyed = t->pool != NULL;
     pthread_mutex_lock(&g_img_mu);
     vkimg_t *im = keyed ? nvn_hm_get(&g_by_key, &k) : nvn_hm_get(&g_by_serial, &t->serial);
@@ -507,7 +537,19 @@ static vkimg_t *vk_tex_(const tex_t *t) {
     im->used = g_tex_frame;
     pthread_mutex_unlock(&g_img_mu);
     if (!vk_sub_open()) return fresh ? NULL : im;   // looked up outside a submission (present): nothing can be recorded, a new image has no contents yet
-    if (t->mem && lin_copy(im, t, f)) {}
+    if (t->mem && t->pool && nvn_sparse_pool(t->pool)) {
+        if (!im->gpu_w && !(f->depth || f->stencil) && t->d.samples <= 1 && t->L.size > 0) {
+            im->pkg_used = g_tex_frame;
+            if (!im->packaged) { im->packaged = 1; pkg_upload(im, t, f); }
+            else {
+                uint64_t sg = nvn_sparse_gen(), now = nvn_dirty_now();
+                if (sg != im->sp_gen || now != im->pkg_seen) {
+                    if (nvn_sparse_since(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size, im->sp_gen, im->pkg_stamp)) pkg_upload(im, t, f);
+                    else { im->sp_gen = sg; im->pkg_seen = now; }
+                }
+            }
+        } else if (fresh) vk_tex_prepare(vk_upload_cmd(), im);
+    } else if (t->mem && lin_copy(im, t, f)) {}
     else if (t->mem && (packaged_tex(t) || (!im->gpu_w && !(f->depth || f->stencil) && nvn_ft_written(t) && (mtl_tex_cpu_written(t), 1)))) {
         im->pkg_used = g_tex_frame;
         if (!im->packaged) { im->packaged = 1; pkg_upload(im, t, f); }
@@ -1050,6 +1092,11 @@ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNc
         if (f && !f->dec) {
             akey k; memset(&k, 0, sizeof k); k.pool = (uint64_t)(uintptr_t)t->pool; k.off = t->off; k.d = t->d;
             k.d.flags &= NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_MINIMAL_LAYOUT | (f->depth || f->stencil ? 0 : NVN_TEXTURE_FLAGS_IMAGE);
+    // Uncompressed UNORM / sRGB twins over the same memory share one mutable VkImage; vk_tex_view supplies the requested format view.
+    // Ocarina of Time (Switch 2) presents its swapchain window texture as RGBA8 (0x25) while rendering its final pass through RGBA8_SRGB (0x38).
+    if (k.d.format == 0x38) k.d.format = 0x25;
+    else if (k.d.format == 0x9B) k.d.format = 0x99;
+    else if (k.d.format == 0x9C) k.d.format = 0x9A;
             pthread_mutex_lock(&g_img_mu);
             vkimg_t *im = t->pool ? nvn_hm_get(&g_by_key, &k) : nvn_hm_get(&g_by_serial, &t->serial);
             gpu_w = im && im->gpu_w;

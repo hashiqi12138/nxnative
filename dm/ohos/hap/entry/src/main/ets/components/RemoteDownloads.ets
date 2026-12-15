@@ -127,7 +127,7 @@ class Registry {
   }
 
   private tmpPath(p: RemotePack): string {
-    return this.cacheDir + '/remote_' + p.title + '.nxpk';
+    return this.filesDir + '/tmp_remote_' + p.title + '.nxpk';
   }
 
   /** True while any pack is downloading: the library shows its banner then. */
@@ -178,20 +178,36 @@ class Registry {
     let lastGot: number = it.got;
     let lastAt: number = Date.now();
     try {
-      await downloadPack(this.source, it.pack, tmp, (got: number, total: number) => {
-        const now: number = Date.now();
-        const dt: number = now - lastAt;
-        if (dt >= 500) {
-          // smoothed over the last interval: a per-chunk rate jumps around too much to read
-          const inst: number = (got - lastGot) * 1000 / dt;
-          it.speed = it.speed > 0 ? (it.speed * 0.6 + inst * 0.4) : inst;
-          lastGot = got;
-          lastAt = now;
+      let retries = 0;
+      for (;;) {
+        const beforeAttempt: number = it.got;
+        try {
+          await downloadPack(this.source, it.pack, tmp, (got: number, total: number) => {
+            const now: number = Date.now();
+            const dt: number = now - lastAt;
+            if (dt >= 500) {
+              // smoothed over the last interval: a per-chunk rate jumps around too much to read
+              const inst: number = (got - lastGot) * 1000 / dt;
+              it.speed = it.speed > 0 ? (it.speed * 0.6 + inst * 0.4) : inst;
+              lastGot = got;
+              lastAt = now;
+            }
+            it.got = got;
+            if (total > 0) it.total = total;
+            this.notify();
+          });
+          break;
+        } catch (err) {
+          const errObj: Error = err instanceof Error ? err : new Error(JSON.stringify(err));
+          if (this.cancelled.has(title)) throw errObj;
+          if (it.got > beforeAttempt) retries = 0;
+          if (++retries > 30) throw errObj;
+          it.speed = 0;
+          this.notify();
+          await new Promise<void>((resolve) => setTimeout(resolve, 2000));
+          if (this.cancelled.has(title)) break;
         }
-        it.got = got;
-        if (total > 0) it.total = total;
-        this.notify();
-      });
+      }
       if (this.cancelled.has(title)) {
         it.state = PackState.Idle;
         it.note = '';
