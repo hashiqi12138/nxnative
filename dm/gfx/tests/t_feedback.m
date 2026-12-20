@@ -287,7 +287,7 @@ static void base_level_case(id<MTLLibrary> lib, int first, int sampled, int inde
     printf("feedback base level, shape %d, view base %d, sampled %d: %s\n", shape, first, sampled, before == failed ? "PASS" : "FAIL");
     S.tex[1][0] = 0; mtl_tex_release(&source); mtl_tex_release(&output);
 }
-// The rule without a listed shader: copy once, reuse until a barrier, end the pass when an earlier draw of it read the attachment directly.
+// The rule without a listed shader: copy once, reuse within an open pass (or across unwritten passes) until a barrier or a closed writing pass, end the pass when an earlier draw of it read the attachment directly.
 static void reuse_case(NvProg *pr) {
     int before = failed, tid = 650; NvShader *fs = pr->sh[1]; fs->rf.b[0].reg = 0;
     tex_t source; target(&source, 99790);
@@ -302,10 +302,10 @@ static void reuse_case(NvProg *pr) {
     fb_prepare(pr);
     CHECK(g_fb_n == 1 && !g_enc && g_fb_count == copies + 1, "a writing draw takes a snapshot");
     id<MTLTexture> first = g_fb_use[0];
-    clear(MTLClearColorMake(0, 1, 0, 1));
+    CHECK(rp_begin() != nil, "production render pass opens");
     fb_prepare(pr);
     CHECK(g_fb_n == 1 && g_enc && g_fb_count == copies + 1 && g_fb_use[0] == first, "the next writing draw reuses the snapshot without ending the pass");
-    S.chmask.mask = 0; rp_end(); clear(MTLClearColorMake(0, 1, 0, 1));
+    S.chmask.mask = 0; rp_end(); CHECK(rp_begin() != nil, "production render pass opens");
     fb_prepare(pr);
     CHECK(g_fb_n == 0 && g_enc, "a reading draw first in a pass reads directly");
     S.chmask.mask = 0xffffffffu;
@@ -336,6 +336,55 @@ static void reuse_case(NvProg *pr) {
     printf("feedback reuse: %s\n", before == failed ? "PASS" : "FAIL");
     mtl_tex_release(&source);
 }
+// A closed pass that wrote a color attachment (or a direct color clear) invalidates any cached color snapshot of that target even without an explicit barrier (Mario Tennis Fever #4058).
+static void pass_write_invalidation_case(NvProg *pr, id<MTLRenderPipelineState> pipeline) {
+    int before = failed, tid = 652; NvShader *fs = pr->sh[1]; fs->rf.b[0].reg = 0;
+    NSError *e = nil;
+    id<MTLLibrary> gl = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+        "vertex float4 v(uint i[[vertex_id]]) { return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0, 1); }\n"
+        "fragment float4 f() { return float4(0, 1, 0, 1); }\n" options:nil error:&e];
+    MTLRenderPipelineDescriptor *gd = [MTLRenderPipelineDescriptor new];
+    gd.vertexFunction = [gl newFunctionWithName:@"v"]; gd.fragmentFunction = [gl newFunctionWithName:@"f"]; gd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    id<MTLRenderPipelineState> green = gl ? [g_dev newRenderPipelineStateWithDescriptor:gd error:&e] : nil;
+    CHECK(green != nil, "green fill pipeline compiles"); if (!green) return;
+    tex_t source, output; target(&source, 99793); id<MTLTexture> destination = target(&output, 99794);
+    mtl_reg_tex(tid, &source, NULL);
+    id<MTLBuffer> result = [g_dev newBufferWithLength:2048 options:MTLResourceStorageModeShared]; res_add(result);
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); g_fb_bar++;
+    R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &source; S.tex[1][0] = tid; S.chmask.mask = 0xffffffffu;
+    // Pass 0: seed source with red.
+    clear(MTLClearColorMake(1, 0, 0, 1)); rp_end();
+    uint64_t copies = g_fb_count;
+    // Pass 1: writing feedback pass takes snapshot #1 (red), writes green into source, reuses snapshot #1 for draw 2, then ends with NO barrier.
+    fb_prepare(pr);
+    CHECK(g_fb_n == 1 && !g_enc && g_fb_count == copies + 1, "Pass 1 draw 1 takes a snapshot of pre-pass red");
+    id<MTLTexture> first = g_fb_use[0];
+    CHECK(rp_begin() != nil, "Pass 1 opens");
+    udc_note_draw(pr, 1);
+    enc_r_pso(g_enc, green); enc_r_viewport(g_enc, (MTLViewport){0, 0, 4, 4, 0, 1});
+    enc_r_draw(g_enc, MTLPrimitiveTypeTriangle, 0, 3);
+    fb_prepare(pr);
+    CHECK(g_fb_n == 1 && g_enc && g_fb_count == copies + 1 && g_fb_use[0] == first, "Pass 1 draw 2 reuses snapshot #1 while Pass 1 is open");
+    rp_end();
+    // Pass 2 (NO g_fb_bar++): must take a fresh snapshot #2 of post-Pass-1 green, not reuse stale red.
+    fb_prepare(pr);
+    CHECK(g_fb_n == 1 && !g_enc && g_fb_count == copies + 2, "Pass 2 after a closed writing pass takes a fresh snapshot without a barrier");
+    R.rt.color[0] = &output;
+    sample(fs, pipeline); readback(destination, result, 0);
+    // Direct color clear (clear_tex) with NO barrier must also invalidate snapshot #2 so the next pass reads blue.
+    R.rt.color[0] = &source;
+    p_clear_tex ct = {.tex = &source, .r = {0, 0, 0, 4, 4, 1}, .mask = 0xf, .c.f = {0, 0, 1, 1}};
+    clear_tex(&ct);
+    fb_prepare(pr);
+    CHECK(g_fb_n == 1 && !g_enc && g_fb_count == copies + 3, "direct color clear_tex invalidates cached snapshot without a barrier");
+    R.rt.color[0] = &output;
+    sample(fs, pipeline); readback(destination, result, 1024);
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "pass-write invalidation submission completed without error");
+    pixels(result, 0, (const uint8_t[]){0, 255, 0, 255}, "Pass 2 snapshot reads Pass 1's green output instead of stale red");
+    pixels(result, 1024, (const uint8_t[]){0, 0, 255, 255}, "post-clear_tex snapshot reads blue instead of stale green");
+    printf("feedback pass-write invalidation: %s\n", before == failed ? "PASS" : "FAIL");
+    S.tex[1][0] = 0; mtl_tex_release(&source); mtl_tex_release(&output);
+}
 static id<MTLLibrary> lib_file(NSString *path) {
     NSError *e = nil; NSString *src = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:&e];
     id<MTLLibrary> l = src ? [g_dev newLibraryWithSource:src options:nil error:&e] : nil;
@@ -355,6 +404,11 @@ static void tile_case(const char *dir) {
     NSError *bfe = nil;
     id<MTLLibrary> bfl = lib_from_file([d stringByAppendingPathComponent:@"fedcba9876543210_bf.metallib"], &bfe);
     CHECK(bfl && [bfl.functionNames containsObject:@"main0_f"], "the folded tile-read library exposes main0_f");
+    CHECK(bfl && [bfl.label isEqualToString:@"fedcba9876543210_bf"], "a loaded library's Metal label is its filename stem");
+    CHECK(lib_mark_file(vl, @"/shaders/rt_library_b.metallib") == vl && [vl.label isEqualToString:@"rt_library_b"] &&
+          lib_mark_file(vl, @"/shaders/0123456789abcdef_1122334455667788_m3.metallib") == vl && [vl.label isEqualToString:@"0123456789abcdef_1122334455667788_m3"] &&
+          lib_mark_file(vl, @"/shaders/.metallib") == vl && [vl.label isEqualToString:@".metallib"],
+          "lib_mark_file strips .metallib for guest and RT libraries without producing an empty label");
     NvProg *pr = [NvProg new]; NvShader *vs = [NvShader new], *fs = [NvShader new]; pr->sh[0] = vs; pr->sh[1] = fs;
     vs->stage = 0; strcpy(vs->key, "0123456789abcdef_b"); vs->fn = [vl newFunctionWithName:@"main0"]; vs->rf.pos_attr = -1;
     for (NSNumber *k in facts[@"screen"]) vs->rf.scr_locn |= 1u << k.intValue;
@@ -1304,6 +1358,74 @@ static void depth_snap_case(NvProg *pr) {
     mtl_tex_release(&output); mtl_tex_release(&depth);
     printf("depth copy: %s\n", before == failed ? "PASS" : "FAIL");
 }
+// A closed pass that wrote depth invalidates any cached depth snapshot without needing a barrier (Kirby #4115), while intra-pass reuse and unwritten passes keep the snapshot live.
+static void depth_pass_write_invalidation_case(NvProg *pr) {
+    int before = failed, tid = 656; NvShader *fs = pr->sh[1]; fs->rf.b[0].reg = 0;
+    NSError *err = nil;
+    id<MTLLibrary> dl = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+        "vertex float4 v(uint i[[vertex_id]]) { return float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0.25, 1.0); }\n" options:nil error:&err];
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = [dl newFunctionWithName:@"v"];
+    pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+    pd.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+    id<MTLRenderPipelineState> zfill = dl ? [g_dev newRenderPipelineStateWithDescriptor:pd error:&err] : nil;
+    MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new];
+    dd.depthCompareFunction = MTLCompareFunctionAlways; dd.depthWriteEnabled = YES;
+    id<MTLDepthStencilState> zwrite = [g_dev newDepthStencilStateWithDescriptor:dd];
+    CHECK(zfill != nil && zwrite != nil, "depth write pipeline compiles");
+    if (!zfill || !zwrite) return;
+    tex_t depth = {.magic=MAGIC('T','E','X',0), .serial=99928};
+    depth.d = (nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D, .format=NVN_FORMAT_DEPTH32F_STENCIL8, .width=4, .height=4, .depth=1, .levels=1, .samples=1};
+    id<MTLTexture> dt = [g_dev newTextureWithDescriptor:tex_desc(&depth, 0)];
+    CHECK(dt != nil, "depth pass-write invalidation target allocates");
+    if (!dt) return;
+    res_add(dt); mtl_tex_init(&depth); serial_put(depth.serial, dt);
+    mtl_reg_tex(tid, &depth, NULL);
+    id<MTLBuffer> rb = [g_dev newBufferWithLength:1024 options:MTLResourceStorageModeShared];
+    CHECK(rb != nil, "depth pass-write invalidation readback buffer allocates");
+    if (!rb) { mtl_tex_release(&depth); return; }
+    res_add(rb);
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); g_fb_bar++;
+    R.has_rt = 1; R.rt.n = 0; R.rt.depth = &depth; S.tex[1][0] = tid; S.ds.dt = 1; S.ds.dw = 1;
+    // Pass 0: seed depth with 0.75.
+    R.clear_d = 1; R.cd = 0.75; CHECK(rp_begin() != nil, "Pass 0 depth clear opens"); rp_end();
+    uint64_t copies = g_fb_dsnaps;
+    // Pass 1: initial depth-sampling+writing draw snapshots 0.75, writes 0.25, reuses the snapshot intra-pass, then closes with NO barrier.
+    fb_prepare(pr);
+    id<MTLTexture> first = g_fb_n == 1 ? g_fb_use[0] : nil;
+    CHECK(!g_enc && first != nil && g_fb_dsnaps == copies + 1, "Pass 1 draw 1 takes initial depth snapshot (0.75)");
+    CHECK(rp_begin() != nil, "Pass 1 opens");
+    udc_note_draw(pr, 0);
+    fbd_draw_note(pr, MTLPrimitiveTypeTriangle, (MTLScissorRect){0, 0, 4, 4}, 0);
+    enc_r_pso(g_enc, zfill); enc_r_dss(g_enc, zwrite); enc_r_viewport(g_enc, (MTLViewport){0, 0, 4, 4, 0, 1});
+    enc_r_draw(g_enc, MTLPrimitiveTypeTriangle, 0, 3);
+    fb_prepare(pr);
+    CHECK(g_enc != nil && g_fb_n == 1 && g_fb_use[0] == first && g_fb_dsnaps == copies + 1, "Pass 1 draw 2 reuses depth snapshot while Pass 1 stays open");
+    rp_end();
+    // After Pass 1 closes with NO barrier, the next depth-sampling+writing draw must take a fresh snapshot holding 0.25 (not stale 0.75).
+    fb_prepare(pr);
+    id<MTLTexture> second = g_fb_n == 1 ? g_fb_use[0] : nil;
+    CHECK(!g_enc && second != nil && g_fb_dsnaps == copies + 2, "closed depth-writing pass invalidates cached depth snapshot without a barrier");
+    if (second) { blit_barrier(); enc_b_copy_texture_buffer_opt(blit(), second, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(4, 4, 1), rb, 0, 256, 1024, MTLBlitOptionDepthFromDepthStencil); }
+    // An unwritten pass closing with NO barrier keeps snapshot #2 live.
+    CHECK(rp_begin() != nil, "unwritten Pass 2 opens"); rp_end();
+    fb_prepare(pr);
+    CHECK(!g_enc && g_fb_n == 1 && g_fb_use[0] == second && g_fb_dsnaps == copies + 2, "closed unwritten depth pass does not invalidate snapshot #2");
+    // Inside Pass 3 after a depth write, a read-only depth reader still reuses snapshot #2 with zero extra copies or pass splits.
+    CHECK(rp_begin() != nil, "Pass 3 opens");
+    id enc3 = g_enc;
+    fb_ds_note_write(FB_DS_DEPTH); S.ds.dw = 0;
+    fb_prepare(pr);
+    CHECK(g_enc == enc3 && g_fb_n == 1 && g_fb_use[0] == second && g_fb_dsnaps == copies + 2, "read-only depth reader in Pass 3 reuses fresh snapshot #2 without splitting");
+    rp_end();
+    R.rt.depth = NULL; S.ds.dt = S.ds.dw = 0; S.tex[1][0] = 0;
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "depth pass-write invalidation submission completed without error");
+    int ok = second != nil;
+    for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) ok &= *(const float *)((const uint8_t *)rb.contents + y * 256 + x * 4) == 0.25f;
+    CHECK(ok, "post-Pass-1 depth snapshot reads 0.25 written by Pass 1 instead of stale 0.75");
+    mtl_tex_release(&depth);
+    printf("depth pass-write invalidation: %s\n", before == failed ? "PASS" : "FAIL");
+}
 // Interleaved depth-writing and read-only depth-sampling draws separated only by ordering barriers (0x3) reuse the live depth snapshot instead of splitting the pass twice per read-only
 // draw; a cache-invalidating barrier (0x10) or an unbarriered depth clear invalidates the snapshot so a read-only draw ends the pass and sees the newly written depth.
 static void depth_readonly_reuse_case(NvProg *pr) {
@@ -1836,7 +1958,9 @@ int main(int argc, char **argv) { @autoreleasepool {
     const int slots[] = {0, 128, 255};
     for (int i = 0; i < 3; i++) slot_case(pr, pipeline, slots[i], i);
     reuse_case(pr);
+    pass_write_invalidation_case(pr, pipeline);
     depth_snap_case(pr);
+    depth_pass_write_invalidation_case(pr);
     depth_readonly_reuse_case(pr);
     depth_rect_case(pr);
     depth_after_write_case(pr,0); depth_after_write_case(pr,1);

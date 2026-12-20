@@ -23,6 +23,7 @@
 # REI stores its SPIR-V in size-delimited shader records inside UCFB archives.
 # Nintendo 64 – Nintendo Classics stores per-title fragment shaders in Hovercraft .dtz archives.
 # Serious Engine stores compressed SPIR-V in ZIP-backed GRO shader caches.
+# The Forge (FSL) stores compiled SPIR-V derivatives in @FSL binary shader containers.
 # Output: <out>/vk/vk_shaders.metallib and <out>/vk/vk_shaders.tsv; --ios <dir> also writes <dir>/vk/ with an iPhone library (same table)
 # Table rows: key <TAB> stage (vert / frag / comp:x,y,z / geomvp:location) <TAB> resources, space-separated kind:set.binding=slot[*count]; lower-case u/b/t/s/c/p bind discrete buffers, textures, samplers and push constants;
 #   upper-case U/B/T/S are argument-buffer members, with @id after the slot and count for the first element's Metal ID;
@@ -37,11 +38,14 @@ from hovercraft import read_dtz, records
 import nso
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dmsh_chain import SPIRV_CROSS, MAC_MIN_FLAG   # the in-repo spirv-cross build the NVN chain uses too (spirv_cross_bin)
+import vk_geom
 import vk_gro
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../ios/tools')); from ios_metal import IOS_FLAGS   # the iPhone's deployment target and math mode
 
 MAGIC = 0x07230203
 SPIRV_MAGIC = struct.pack('<I', MAGIC)
+FSL_MAGIC = b'@FSL'
+FSL_HEADER_SIZES = (36, 12)   # The Forge 1.54+ (36-byte FSLHeader) and 1.53 (12-byte)
 MATERIAL_MAGIC = struct.pack('<Q', 0x0A11DA1A)
 BGFX_SHADER = re.compile(rb'[VF]SH[\x05\x06\x08]|CSH\x03')
 OP_DECORATE, OP_MEMBER_DECORATE, OP_TYPE_ARRAY, OP_TYPE_RTARRAY, OP_TYPE_STRUCT = 71, 72, 28, 29, 30
@@ -52,11 +56,14 @@ KINDS = {'ubos': 'u', 'ssbos': 'b', 'separate_images': 't', 'images': 't', 'sepa
 SLOT_CLASS = {'u': 'buffer', 'b': 'buffer', 't': 'texture', 's': 'sampler', 'c': 'texture', 'p': 'buffer'}
 # Metal Feature Set Tables, buffers 0–30, textures 0–30 (Apple2/3 minimum), samplers 0–15: https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf
 METAL_BINDING_LIMITS = {'buffer': 31, 'texture': 31, 'sampler': 16}
-# GLSL's FMin / FMax / FClamp, which spirv-cross writes as fast::min / max / clamp, leave a NaN operand's result to the GPU; the Switch's GPU returns the other operand, as Metal's
-# precise:: functions (IEEE fmin / fmax) do on every GPU. Super Mario Galaxy 2's GX lighting normalizes light directions the game leaves at (0, 0, 0) (the key and fill lights of
-# its characters) and takes max(0, dot(ldir, NaN)) as the spot term: 0 on the Switch and on the M4 Pro, so the attenuation is 1; on an A20 Pro (iPhone) the half of Mario
-# that the fill light (from the camera's left) faces came out white (GitHub issue 72)
-PRECISE = re.compile(r'\bfast::(min|max|clamp)\(')
+# GLSL's FMin / FMax / FClamp and Normalize, which spirv-cross writes as fast::min / max / clamp / normalize, diverge from the Switch's GPU on NaN and near-zero vectors:
+#   · fast::min / max / clamp leave a NaN operand's result to the GPU, whereas Maxwell/Ampere FMNMX returns the other operand, as Metal's precise:: functions (IEEE fmin / fmax) do.
+#     Super Mario Galaxy 2's GX lighting normalizes light directions left at (0, 0, 0) and takes max(0, dot(ldir, NaN)): 0 on the Switch and M4 Pro, white on A20 Pro (GitHub issue 72).
+#   · fast::normalize computes v * fast::rsqrt(dot(v, v)): when dot(v, v) underflows to 0 on non-zero subnormal/near-FLT_MIN components (e.g. uninitialized GX lightDir holding guest
+#     pointers 0x00000070…), Apple Silicon keeps fp32 denormals (no FTZ) and produces (±inf, ±inf, ±inf), turning dot(ldir, n) into +inf and dot((1, +inf, +inf), (1, 0, 0)) into NaN
+#     (killing attenuation on SMG2 Switch 2's rim light in the x<0, y<0 quadrant). Metal's precise::normalize scales tiny/huge vectors before dot and never produces ±inf (float2/3/4 only;
+#     spirv-cross emits sign for scalar and normalize for half).
+PRECISE = re.compile(r'\bfast::(min|max|clamp|normalize)\(')
 
 def red(msg: str) -> NoReturn: sys.exit('[RED] ' + msg)
 
@@ -121,6 +128,25 @@ def ucfb_modules(f):
                 if len(data) == size and whole_module(data, 0, size): yield start, data
 
 
+def fsl_modules(data):
+    """Read SPIR-V derivatives from a The Forge @FSL shader binary."""
+    if len(data) < 36 or data[:4] != FSL_MAGIC: return
+    count = struct.unpack_from('<I', data, 4)[0]
+    if not count: return
+    for header_size in FSL_HEADER_SIZES:
+        table_end = header_size + 24 * count
+        if table_end > len(data): continue
+        entries = [struct.unpack_from('<QQQ', data, header_size + 24 * i) for i in range(count)]
+        pos = table_end
+        if any(offset < pos or (pos := offset + size) > len(data) for _, offset, size in entries):
+            continue
+        modules = [(offset, data[offset:offset + size]) for _, offset, size in entries
+                   if whole_module(data, offset, offset + size)]
+        if modules:
+            yield from modules
+            return
+
+
 def shader_inputs(root):
     if os.path.isfile(root):   # explicit ExeFS input for built-in shaders
         with open(root, 'rb') as f:
@@ -131,6 +157,7 @@ def shader_inputs(root):
             p = os.path.join(d, f)
             with open(p, 'rb') as fh: head = fh.read(8)
             if head.startswith(SPIRV_MAGIC): yield p, 'spirv'
+            elif head.startswith(FSL_MAGIC): yield p, 'fsl'
             elif head == MATERIAL_MAGIC: yield p, 'material'
             elif head.startswith(b'ucfb'): yield p, 'ucfb'
             elif f.lower().endswith('.dtz'): yield p, 'dtz'
@@ -155,6 +182,9 @@ def embedded_modules(path, kind):
             yield from ucfb_modules(f)
             return
         data = f.read()
+    if kind == 'fsl':
+        yield from fsl_modules(data)
+        return
     if kind == 'nso': data = nso.load(data, path).image
     yield from bgfx_modules(data)
 
@@ -495,7 +525,11 @@ def tess_layout(src, struct_name, variables):
     body = re.search(rf'struct {struct_name}\s*\{{([^}}]*)\}};', src)
     if body is None:
         return 0, '0' * 16
-    locations = {v['name']: v['location'] for v in variables if 'location' in v}
+    locations = {}
+    for v in variables:
+        if 'location' not in v: continue
+        locations[v['name']] = v['location']
+        if v['name'].startswith('_'): locations['m' + v['name']] = v['location']
     offset, alignment, layout = 0, 1, []
     for decl in body[1].strip().splitlines():
         member = re.fullmatch(r'\s*(spvUnsafeArray<)?((?:float|int|uint)([234])?)(?:, (\d+)>)?\s+(\w+);', decl)
@@ -512,7 +546,54 @@ def tess_layout(src, struct_name, variables):
     return stride, hashlib.sha256(repr(layout).encode()).hexdigest()[:16]
 
 
-def one(source, tmp, *, words=None, isolate=False, tess_points=()):
+def geom_capture_layout(src, struct_name, variables):
+    """Describe a vertex capture struct for lowered geometry mesh shaders.
+
+    Returns 'stride,pos_desc[,loc=desc...]' where stride is in bytes and each
+    desc packs (word_offset << 4) | word_count (0 when absent).
+    """
+    body = re.search(rf'struct {struct_name}\s*\{{([^}}]*)\}};', src)
+    if body is None:
+        return None
+    locations = {}
+    for v in variables:
+        if 'location' not in v: continue
+        locations[v['name']] = v['location']
+        if v['name'].startswith('_'): locations['m' + v['name']] = v['location']
+    offset, alignment = 0, 1
+    pos_desc, loc_descs = 0, {}
+    for decl in body[1].strip().splitlines():
+        member = re.fullmatch(r'\s*(spvUnsafeArray<)?((?:float|int|uint)([234])?)(?:, (\d+)>)?\s+(\w+);', decl)
+        if not member or bool(member[1]) != bool(member[4]):
+            return None
+        width = int(member[3] or 1)
+        align = 16 if width == 3 else 4 * width
+        count = int(member[4] or 1)
+        offset = (offset + align - 1) // align * align
+        name = member[5]
+        if name == 'gl_Position' and count == 1 and width == 4:
+            pos_desc = ((offset // 4) << 4) | 4
+        elif name in locations:
+            base_loc = locations[name]
+            if base_loc + count > 32:
+                return None
+            for i in range(count):
+                loc_descs[base_loc + i] = (((offset + i * align) // 4) << 4) | width
+        elif name not in ('gl_PointSize', 'gl_ClipDistance', 'gl_CullDistance'):
+            return None
+        offset += align * count
+        alignment = max(alignment, align)
+    stride = (offset + alignment - 1) // alignment * alignment
+    if not stride or (stride % 4) or (not pos_desc and not loc_descs):
+        return None
+    parts = [str(stride), str(pos_desc)] + [f'{loc}={desc}' for loc, desc in sorted(loc_descs.items())]
+    return ','.join(parts)
+
+
+GEOM_OUT_KINDS = {'points': 1, 'lines': 2, 'triangles': 3}
+
+
+def one(source, tmp, *, words=None, isolate=False, tess_points=(), has_geom=False):
     key, path, _ = source
     if words is None: words = shader_words(source)
     src_spv = os.path.join(tmp, key + '.in.spv')
@@ -534,7 +615,7 @@ def one(source, tmp, *, words=None, isolate=False, tess_points=()):
     if stage == 'geom':
         location = geometry_viewport(words)
         if location is not None: return key, f'geomvp:{location}', [], [], path
-    if stage not in ('vert', 'frag', 'comp', 'tesc', 'tese'): return stage   # skipped (main counts them)
+    if stage not in ('vert', 'frag', 'comp', 'tesc', 'tese', 'geom'): return stage   # skipped (main counts them)
     field = stage
     if stage == 'comp':
         wg = eps[0].get('workgroup_size') or []
@@ -550,21 +631,28 @@ def one(source, tmp, *, words=None, isolate=False, tess_points=()):
             count[pair] = dims[0]   # arrays occupy consecutive slots in a descriptor set
     pcs = refl.get('push_constants', [])
     if len(pcs) > 1: red(f'{path}: {len(pcs)} push constant blocks')
+    # Each decorated SPIR-V variable needs its own Metal slot / argument-buffer ID even when multiple
+    # variables alias the same Vulkan (set, binding) (legal in SPIR-V; Metal rejects duplicate indices).
+    vars_ = []
+    for vid, d in sorted(dec.items(), key=lambda t: (t[1].get('set', 0), t[1].get('binding', 0), t[0])):
+        if 'binding_at' not in d: continue
+        pair = (d.get('set', 0), d['binding'])
+        kind = by_pair.get(pair)
+        if not kind: continue   # declared but unused: spirv-cross drops it
+        vars_.append((vid, pair, kind, count[pair], d['binding_at']))
     # Keep sets discrete until their combined per-stage bindings exceed Apple's Metal limits; moving a set costs a buffer slot.
     set_counts = {}
-    dynamic_sets = {pair[0] for pair, kind in by_pair.items() if kind in ('u', 'b')}
-    for pair, kind in by_pair.items():
+    dynamic_sets = {pair[0] for _, pair, kind, _, _ in vars_ if kind in ('u', 'b')}
+    for _, pair, kind, n, _ in vars_:
         per_set = set_counts.setdefault(pair[0], {'buffer': 0, 'texture': 0, 'sampler': 0})
-        n = count[pair]
         if kind in ('u', 'b'): per_set['buffer'] += n
         if kind in ('t', 'c'): per_set['texture'] += n
         if kind in ('s', 'c'): per_set['sampler'] += n
     argsets = []
     def binding_totals():
         totals = {'buffer': int(bool(pcs)), 'texture': 0, 'sampler': 0}
-        for pair, kind in by_pair.items():
+        for _, pair, kind, n, _ in vars_:
             if pair[0] in argsets: continue
-            n = count[pair]
             if kind in ('u', 'b'): totals['buffer'] += n
             if kind in ('t', 'c'): totals['texture'] += n
             if kind in ('s', 'c'): totals['sampler'] += n
@@ -586,34 +674,40 @@ def one(source, tmp, *, words=None, isolate=False, tess_points=()):
     argsets.sort()
     # Vulkan descriptor arrays consume one binding. In a Metal argument buffer each element needs its own ID.
     arg_ids, next_id = {}, dict.fromkeys(argsets, 0)
-    for pair in sorted(count):
+    for vid, pair, _, n, _ in vars_:
         s, _ = pair
         if s not in next_id: continue
-        arg_ids[pair] = next_id[s]
-        next_id[s] += count[pair]
-    slots, nxt, res = {}, {'buffer': 0, 'texture': 0, 'sampler': 0}, []
-    for vid, d in sorted(dec.items(), key=lambda t: (t[1].get('set', 0), t[1].get('binding', 0))):
-        if 'binding_at' not in d: continue
-        pair = (d.get('set', 0), d['binding'])
-        kind = by_pair.get(pair)
-        if not kind: continue   # declared but unused: spirv-cross drops it
-        if pair in arg_ids:
-            words[d['binding_at']] = arg_ids[pair]
+        arg_ids[vid] = next_id[s]
+        next_id[s] += n
+    nxt, res = {'buffer': 0, 'texture': 0, 'sampler': 0}, []
+    for vid, pair, kind, k, binding_at in vars_:
+        if vid in arg_ids:
+            words[binding_at] = arg_ids[vid]
             continue
-        if pair in slots: n = slots[pair]
+        if kind == 'c':
+            n = max(nxt['texture'], nxt['sampler'])
+            nxt['texture'] = nxt['sampler'] = n + k
         else:
-            cls, k = SLOT_CLASS[kind], count[pair]; n = nxt[cls]; nxt[cls] += k
-            if kind == 'c': nxt['sampler'] = max(nxt['sampler'], n + k)
-            slots[pair] = n; res.append(f'{kind}:{pair[0]}.{pair[1]}={n}' + (f'*{k}' if k > 1 else ''))
-        words[d['binding_at']] = n
+            cls = SLOT_CLASS[kind]; n = nxt[cls]; nxt[cls] += k
+        res.append(f'{kind}:{pair[0]}.{pair[1]}={n}' + (f'*{k}' if k > 1 else ''))
+        words[binding_at] = n
     pc_slot = nxt['buffer'] if pcs else None
     if pcs: nxt['buffer'] += 1
     ab_slot = {}
     for s in argsets: ab_slot[s] = nxt['buffer']; nxt['buffer'] += 1
-    dyn = [p for p in sorted(count) if p[0] in argsets and by_pair[p] in ('u', 'b')]
+    dyn = [(vid, pair) for vid, pair, kind, _, _ in vars_ if pair[0] in argsets and kind in ('u', 'b')]
     dyn_slot = None
     if dyn: dyn_slot = nxt['buffer']; nxt['buffer'] += 1
     if any(nxt[cls] > limit for cls, limit in METAL_BINDING_LIMITS.items()): red(f'{path}: resource slots exceeded {nxt}')
+    geom_info = None
+    if stage == 'geom':
+        geom_set = next((s for s in range(7, -1, -1) if s not in argsets), None)
+        if geom_set is None or nxt['buffer'] > 28:
+            return 'geom'
+        mesh_words, geom_info = vk_geom.lower_geometry_to_mesh(words, geom_set=geom_set)
+        if mesh_words is None:
+            return 'geom'
+        words = mesh_words
     spv = os.path.join(tmp, key + '.spv'); msl = os.path.join(tmp, key + '.metal')
     with open(spv, 'wb') as f: f.write(struct.pack(f'<{len(words)}I', *words))
     # --msl-texture-1d-as-2d: a 1D image is a one-row 2D texture in the host (hle_vk.m vkCreateImage), since Metal's 1D texture cannot be drawn into, mipmapped or depth; spirv-cross samples it at
@@ -621,14 +715,16 @@ def one(source, tmp, *, words=None, isolate=False, tess_points=()):
     # the entry point keeps the name it has in the SPIR-V (HLSL-compiled shaders name theirs PSMain or ps_*, not main); the host finds the function by key, not pName.
     # Texel buffers are native texture_buffer<T>, as the host binds them (bview_tex: MTLTextureTypeTextureBuffer); spirv-cross's default emulates them as a 2D texture
     # 4096 texels wide, which reads garbage from the bound buffer texture (Metal validation: "incorrect type of texture", Re:ZERO's ClusteredLight kernel)
-    cmd = [SPIRV_CROSS, spv, '--msl', '--msl-version', '20300', '--msl-decoration-binding', '--msl-texture-1d-as-2d', '--msl-texture-buffer-native', '--rename-entry-point', eps[0]['name'], f'vk_{key}',
-           stage, '--output', msl]
+    cross_stage = 'mesh' if stage == 'geom' else stage
+    msl_ver = '30000' if stage == 'geom' else '20300'
+    cmd = [SPIRV_CROSS, spv, '--msl', '--msl-version', msl_ver, '--msl-decoration-binding', '--msl-texture-1d-as-2d', '--msl-texture-buffer-native', '--rename-entry-point', eps[0]['name'], f'vk_{key}',
+           cross_stage, '--output', msl]
     if argsets:
         cmd += ['--msl-argument-buffers', '--msl-argument-buffer-tier', '1']
         for s in range(8):
             if s not in argsets: cmd += ['--msl-discrete-descriptor-set', str(s)]
-        for s, b in dyn: cmd += ['--msl-dynamic-buffer', str(s), str(arg_ids[s, b])]
-    if stage in ('vert', 'tese'): cmd.append('--flip-vert-y')
+        for vid, (s, _) in dyn: cmd += ['--msl-dynamic-buffer', str(s), str(arg_ids[vid])]
+    if stage in ('vert', 'tese', 'geom'): cmd.append('--flip-vert-y')
     if stage == 'tesc': cmd.append('--msl-multi-patch-workgroup')
     if stage == 'tese': cmd.append('--msl-raw-buffer-tese-input')
     r = subprocess.run(cmd, capture_output=True, text=True)
@@ -657,15 +753,17 @@ def one(source, tmp, *, words=None, isolate=False, tess_points=()):
         names = {}   # (set, member name) → argument-buffer ID
         for s, body in re.findall(r'struct spvDescriptorSetBuffer(\d+)\s*\{(.*?)\};', src, re.S):
             for name, i in re.findall(r'(\w+)\s+\[\[id\((\d+)\)\]\]', body): names[(int(s), name)] = int(i)
-        by_arg_id = {(s, i): b for (s, b), i in arg_ids.items()}
+        by_arg_id = {(pair[0], arg_ids[vid]): pair[1] for vid, pair, _, _, _ in vars_ if vid in arg_ids}
         for s in argsets:
             if not param(rf'spvDescriptorSet{s}', ab_slot[s]): continue   # the shader uses nothing of the set
             ids = {i for (t, _), i in names.items() if t == s}
-            for p, i in arg_ids.items():
+            for vid, p, kind, k, _ in vars_:
+                if vid not in arg_ids: continue
+                i = arg_ids[vid]
                 if p[0] != s or i not in ids: continue
-                if by_pair[p] == 'c': red(f'{path}: combined image sampler {p} in an argument buffer not implemented')
-                array = f'*{count[p]}' if count[p] > 1 else ''
-                res.append(f'{by_pair[p].upper()}:{s}.{p[1]}={ab_slot[s]}{array}@{i}')
+                if kind == 'c': red(f'{path}: combined image sampler {p} in an argument buffer not implemented')
+                array = f'*{k}' if k > 1 else ''
+                res.append(f'{kind.upper()}:{s}.{p[1]}={ab_slot[s]}{array}@{i}')
         if param(r'spvDynamicOffsets', dyn_slot):
             res.append(f'q:0.0={dyn_slot}')
             for s, name, i in sorted(set(re.findall(r'spvDescriptorSet(\d+)\.(\w+)\s*\+\s*spvDynamicOffsets\[(\d+)\]', src))):
@@ -682,6 +780,12 @@ def one(source, tmp, *, words=None, isolate=False, tess_points=()):
         if scratch.intersection(range(int(slot), int(slot) + n_slots)):
             scratch = None
             break
+    if stage == 'geom':
+        if not scratch or not isinstance(geom_info, vk_geom.GeomInfo):
+            return 'geom'
+        # SPIRV-Cross emits spvSetMeshOutputsEXT with external linkage; mark it static inline so multiple mesh shaders link into one metallib.
+        src = src.replace('\nvoid spvSetMeshOutputsEXT(', '\nstatic inline void spvSetMeshOutputsEXT(', 1)
+        field = f'geom:{geom_info.in_verts},{GEOM_OUT_KINDS[geom_info.out_kind]},{geom_info.max_verts},{geom_info.max_prims},{geom_info.invocations}'
     if stage == 'tesc':
         points, domain, partition, winding = tess_control_mode(words, shader_entries(words)[0][1])
         out = refl.get('outputs', [])
@@ -718,7 +822,7 @@ def one(source, tmp, *, words=None, isolate=False, tess_points=()):
             msl_d = os.path.join(tmp, key + '_d.metal'); msls.append(msl_d)
             with open(msl_d, 'w') as f: f.write(src.replace(f'vk_{key}', f'vk_{key}_d').replace('[[color(1)]]', '[[color(0), index(1)]]'))
     elif stage == 'vert':
-        if tess_points and scratch:
+        if (tess_points or has_geom) and scratch:
             capture_file = os.path.join(tmp, key + '_tv.metal')
             capture_cmd = cmd.copy()
             capture_cmd.remove('--flip-vert-y')
@@ -728,12 +832,40 @@ def one(source, tmp, *, words=None, isolate=False, tess_points=()):
             capture = subprocess.run(capture_cmd, capture_output=True, text=True)
             if not capture.returncode:
                 with open(capture_file) as f: kernel = f.read()
-                layout = tess_layout(kernel, f'vk_{key}_tv_out', refl.get('outputs', []))
-                params = re.findall(r'\[\[(buffer|texture|sampler)\((\d+)\)\]\]', entry_args(kernel, key + '_tv', path)[1])
-                if layout and layout[0] and set(params) == {(c, str(n)) for c, n in used} | {('buffer', '28')}:
-                    field = f'vert:{layout[0]},{layout[1]}'
-                    with open(capture_file, 'w') as f: f.write(PRECISE.sub(r'precise::\1(', kernel))
-                    msls.append(capture_file)
+                km = entry_args(kernel, key + '_tv', path)
+                if pcs:
+                    tname = re.sub(r'[^A-Za-z0-9_]', '_', refl['types'][pcs[0]['type']]['name'])
+                    ka = re.search(r'constant\s+' + re.escape(tname) + r'&\s+\w+\s+\[\[buffer\((\d+)\)\]\]', km.group(1))
+                    if ka:
+                        s0, s1 = km.start(1) + ka.start(1), km.start(1) + ka.end(1)
+                        kernel = kernel[:s0] + str(pc_slot) + kernel[s1:]
+                        km = entry_args(kernel, key + '_tv', path)
+                if argsets:
+                    for s in argsets:
+                        ka = re.search(rf'spvDescriptorSet{s}\s+\[\[buffer\((\d+)\)\]\]', km.group(1))
+                        if ka:
+                            s0, s1 = km.start(1) + ka.start(1), km.start(1) + ka.end(1)
+                            kernel = kernel[:s0] + str(ab_slot[s]) + kernel[s1:]
+                            km = entry_args(kernel, key + '_tv', path)
+                    if dyn_slot is not None:
+                        ka = re.search(r'spvDynamicOffsets\s+\[\[buffer\((\d+)\)\]\]', km.group(1))
+                        if ka:
+                            s0, s1 = km.start(1) + ka.start(1), km.start(1) + ka.end(1)
+                            kernel = kernel[:s0] + str(dyn_slot) + kernel[s1:]
+                            km = entry_args(kernel, key + '_tv', path)
+                t_layout = tess_layout(kernel, f'vk_{key}_tv_out', refl.get('outputs', [])) if tess_points else None
+                g_layout = geom_capture_layout(kernel, f'vk_{key}_tv_out', refl.get('outputs', [])) if has_geom else None
+                params = re.findall(r'\[\[(buffer|texture|sampler)\((\d+)\)\]\]', km.group(1))
+                if (t_layout or g_layout) and set(params) == {(c, str(n)) for c, n in used} | {('buffer', '28')}:
+                    if t_layout and t_layout[0] and g_layout:
+                        field = f'vert:{t_layout[0]},{t_layout[1]};g:{g_layout}'
+                    elif t_layout and t_layout[0]:
+                        field = f'vert:{t_layout[0]},{t_layout[1]}'
+                    elif g_layout:
+                        field = f'vert:g:{g_layout}'
+                    if field != 'vert':
+                        with open(capture_file, 'w') as f: f.write(PRECISE.sub(r'precise::\1(', kernel))
+                        msls.append(capture_file)
         for location in instance_locations(words):
             variant = viewport_variant(src, key, location)
             if variant is None: continue
@@ -741,18 +873,18 @@ def one(source, tmp, *, words=None, isolate=False, tess_points=()):
             with open(msl_vp, 'w') as f: f.write(variant)
     return key, field, res, msls, path
 
-def module_entries(source, tmp, tess_points=()):
+def module_entries(source, tmp, tess_points=(), has_geom=False):
     key, path, data = source
     words = shader_words(source)
     entries = shader_entries(words)
     if len(entries) <= 1:
-        return [(key, '', one(source, tmp, words=words, tess_points=tess_points))]
+        return [(key, '', one(source, tmp, words=words, tess_points=tess_points, has_geom=has_geom))]
     rows = []
     for entry in entries:
         model, _, name = entry
         name_key = hashlib.sha256(name).hexdigest()[:16]
         metal_key = f'{key}_{model}_{name_key}'
-        rows.append((key, name_key, one((metal_key, path, data), tmp, words=only_entry(words, entry), isolate=True, tess_points=tess_points)))
+        rows.append((key, name_key, one((metal_key, path, data), tmp, words=only_entry(words, entry), isolate=True, tess_points=tess_points, has_geom=has_geom)))
     return rows
 
 def metallib(msls, out, sdk, extra):
@@ -780,14 +912,17 @@ def main():
     files = list(spirv_sources(roots))
     if not files: red(f'no SPIR-V files in {" ".join(roots)}')
     tess_points = set()
+    has_geom = False
     for source in files:
         words = shader_words(source)
         for model, entry, _ in shader_entries(words):
             if model == 1:
                 points = tess_control_mode(words, entry)[0]
                 if 0 < points <= 32: tess_points.add(points)
+            elif model == 3 and geometry_viewport(words) is None:
+                has_geom = True
     with tempfile.TemporaryDirectory() as tmp:
-        with cf.ThreadPoolExecutor(os.cpu_count()) as ex: modules = list(ex.map(lambda src: module_entries(src, tmp, sorted(tess_points)), files))
+        with cf.ThreadPoolExecutor(os.cpu_count()) as ex: modules = list(ex.map(lambda src: module_entries(src, tmp, sorted(tess_points), has_geom), files))
         seen, skipped = {}, {}
         for rows in modules:
             for key, entry, row in rows:
@@ -801,9 +936,9 @@ def main():
                '# spirv-cross ' + ' '.join((lambda r: r.stdout + r.stderr)(subprocess.run([SPIRV_CROSS, '--revision'], capture_output=True, text=True)).split())]
         tsv += [f'{key}\t{stage}\t{" ".join(res)}\t{src}' + (f'\t{entry}\t{metal_key}' if entry else '')
                 for (key, _, entry), (stage, res, _, src, metal_key) in sorted(seen.items())]
-        dirs = [(os.path.join(out, 'vk'), 'macosx', [MAC_MIN_FLAG])]   # the Mac host's minimum macOS, as the NVN chain's libraries (dmsh_chain.py MAC_MIN)
-        # The iPhone library is compiled with -fmetal-math-mode=relaxed, as the NVN chain's (dm/ios/tools/ios_metal.py): the default fast mode lets the GPU compiler assume there is
-        # no NaN / Inf, which would let it drop the NaN handling of the precise:: functions above
+        # Compile both macOS and iOS libraries with -fmetal-math-mode=relaxed (matching dmsh_chain.py mac_metal(), dm/ios/tools/ios_metal.py, and hle_vk.m runtime MTLMathModeRelaxed):
+        # the default fast mode lets the GPU compiler assume no NaN / Inf, which would let it drop the NaN handling of the precise:: functions above.
+        dirs = [(os.path.join(out, 'vk'), 'macosx', [MAC_MIN_FLAG, '-fmetal-math-mode=relaxed'])]
         if ios: dirs.append((os.path.join(ios, 'vk'), 'iphoneos', list(IOS_FLAGS)))
         for d, sdk, extra in dirs:
             lib = metallib(msls, d, sdk, extra)

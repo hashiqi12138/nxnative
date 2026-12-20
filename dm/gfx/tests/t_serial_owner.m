@@ -331,14 +331,17 @@ int main(void) { @autoreleasepool {
                 CHECK(own_view_drop_stale(t.serial, v) == 1 && !tex_get(t.serial) && !holds(b), "that resolution takes it");
                 CHECK(own_view_put(t.serial, &kb, view_of(b)) == 0 && !tex_get(t.serial), "the parent gone before the publish: nothing is published");
                 step("orders");
-                // parent replacement (an upgrade): every name of the parent moves to the upgraded texture, which takes its place in the sharing table; a view of the old one is stale
+                // parent replacement (an upgrade): every name of the parent moves to the upgraded texture, child views are rebuilt onto it, and replaced views go to deferred unref
                 share(b, 1); tex_t u = texture(93066); tex_live(&u); id<MTLTexture> uv = view_of(b); uint64_t pn = (1ull << 62) + 93067;
                 tex_put(pn, b); CHECK(own_view_put(u.serial, &kb, uv) == 1, "a view and its parent's own name");
                 pthread_mutex_lock(&g_smu); own_rename_locked(b, b2, pn); id under = own_alias_get_locked(&kb); pthread_mutex_unlock(&g_smu);
-                CHECK(tex_get(pn) == b2 && serial_get(u.serial) == uv && live_holds(b), "after the upgrade the parent's name is the new texture; the view still holds the old one");
+                id<MTLTexture> uv2 = serial_get(u.serial);
+                CHECK(tex_get(pn) == b2 && uv2 != uv && uv2.parentTexture == b2 && !holds(b) && live_holds(b2) && dropped(uv, 1),
+                      "after the upgrade the parent's name moves and child views rebuild onto the new texture while the old view is deferred");
                 CHECK(under == b2 && shared(b2) && !shared(b), "the rename moves the parent's place in the sharing table: its key names the new texture");
                 step("parent upgraded");
-                CHECK(own_view_drop_stale(u.serial, uv) == 1 && !serial_get(u.serial) && !holds(b), "the view of the old parent is stale: it goes, and the old parent with it");
+                CHECK(own_view_drop_stale(u.serial, uv) == 1 && serial_get(u.serial) == uv2 && own_view_drop_stale(u.serial, uv2) == 0,
+                      "the old view reports stale without dropping the rebuilt view on the new parent");
                 CHECK(own_view_put(u.serial, &kb, view_of(b)) == 0, "a view of the old parent made after the rename is refused (its key names the new texture)");
                 CHECK(own_view_put(u.serial, &kb, view_of(b2)) == 1 && [(id<MTLTexture>)serial_get(u.serial) parentTexture] == b2, "made again on the upgraded parent");
                 tex_end(&u); serial_del(pn); share(b, 0);   // b's key, which names b2 now
@@ -487,7 +490,9 @@ int main(void) { @autoreleasepool {
             CHECK(own_view_drop_stale(twin.serial, nv) == 0, "and the new view is valid");
             id<MTLTexture> up2 = [dev newTextureWithDescriptor:d];
             CHECK(own_upgrade(up, up2, base.serial, up2) == 1 && serial_get(base.serial) == up2 && shared(up2), "an upgrade through the parent's own serial: renamed, nothing more to publish");
-            CHECK(own_view_drop_stale(twin.serial, nv) == 1 && !serial_get(twin.serial), "the twin's view of the replaced parent is stale");
+            id<MTLTexture> nv2 = serial_get(twin.serial);
+            CHECK(nv2 != nv && nv2.parentTexture == up2 && dropped(nv, 1) && own_view_drop_stale(twin.serial, nv2) == 0 && own_view_drop_stale(twin.serial, nv) == 1 && serial_get(twin.serial) == nv2,
+                  "an upgrade through the parent rebuilds the twin's view onto the new parent and defers the old view");
             step("upgrade");
             // a finalized sRGB twin view in g_ghost whose parent is taken over leaves g_ghost too, so the parent retires without waiting in g_retire_wait
             tex_end(&base); tex_end(&twin);
@@ -622,10 +627,20 @@ int main(void) { @autoreleasepool {
                 step("buffer-backed texture held");
                 int before = ndropped(buf1, 0);
                 own_upgrade(t1, t2, s1, t2);
-                CHECK(tex_get(s1) == t2 && live_holds(buf2) && holds(buf1) && waiting() == 1, "upgrading s1 moves it to buf2 while ghost view s2 still keeps buf1 waiting");
-                CHECK(ndropped(buf1, 0) == before, "buf1 is not handed back while s2 still holds v1");
-                step("buffer-backed upgrade with remaining view");
-                CHECK(own_view_drop_stale(s2, v1) == 1 && !holds(buf1) && !waiting() && ndropped(buf1, 0) == before + 1, "dropping the last view releases buf1 from g_retire_wait");
+                id<MTLTexture> v1_rebuilt = tex_get(s2);
+                CHECK(tex_get(s1) == t2 && v1_rebuilt != v1 && v1_rebuilt.parentTexture == t2 && live_holds(buf2) && !holds(buf1) && !waiting(),
+                      "upgrading s1 moves it and ghost view s2 to t2/buf2 and releases buf1 from g_retire_wait");
+                CHECK(ndropped(buf1, 0) == before + 1 && dropped(v1, 1), "buf1 is handed back once s2 migrates to t2, and old view v1 is deferred");
+                step("buffer-backed upgrade migrates ghost view");
+                CHECK(own_view_drop_stale(s2, v1) == 1 && tex_get(s2) == v1_rebuilt, "stale v1 check leaves migrated ghost view s2 intact");
+                // A non-renamed parent leaving the sharing table still leaves a stale ghost view holding buf1 in g_retire_wait until own_view_drop_stale drops it
+                uint64_t s1b = (1ull << 62) + 98004, s2b = 98005;
+                share(t1, 1); tex_put(s1b, t1); tex_put(s2b, v1);
+                CHECK(retire(buf1) == 0 && waiting() == 1, "retiring buf1 while live t1 and ghost v1 hold it defers buf1 in g_retire_wait");
+                before = ndropped(buf1, 0);
+                serial_del(s1b); share(t1, 0);
+                CHECK(holds(buf1) && waiting() == 1 && ndropped(buf1, 0) == before, "buf1 stays waiting while stale ghost view s2b still holds v1");
+                CHECK(own_view_drop_stale(s2b, v1) == 1 && !holds(buf1) && !waiting() && ndropped(buf1, 0) == before + 1, "dropping the last stale view releases buf1 from g_retire_wait");
                 step("buffer-backed view dropped");
                 // own_drop_object drops live, ghost, and sharing-table entries naming t2 (or views of it) and releases buf2
                 id<MTLTexture> v2 = [t2 newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
@@ -663,6 +678,113 @@ int main(void) { @autoreleasepool {
         tex_end(&sa);
         CHECK(!own_alias_has_any(&ka, srgb_twins) && !own_alias_overlaps(&kother), "pool finalize clears both presence and overlap");
         step("own_alias_has_any and own_alias_overlaps");
+    }
+
+    {   // Program serial puts/deletes advance g_prog_ser_gen without disturbing texture caches (g_ser_gen)
+        id po1 = [NSObject new], po2 = [NSObject new];
+        uint64_t ps = 98601, sg0 = atomic_load(&g_ser_gen), pg0 = atomic_load(&g_prog_ser_gen);
+        prog_serial_put(ps, po1);
+        CHECK(serial_get(ps) == po1 && atomic_load(&g_ser_gen) == sg0 && atomic_load(&g_prog_ser_gen) == pg0 + 1,
+              "prog_serial_put publishes the program and advances g_prog_ser_gen without moving g_ser_gen");
+        prog_serial_put(ps, po2);
+        CHECK(serial_get(ps) == po2 && atomic_load(&g_ser_gen) == sg0 && atomic_load(&g_prog_ser_gen) == pg0 + 2,
+              "prog_serial_put replacement advances g_prog_ser_gen without moving g_ser_gen");
+        prog_t pt = {.serial = ps};
+        mtl_prog_release(&pt);
+        CHECK(!serial_get(ps) && atomic_load(&g_ser_gen) == sg0 && atomic_load(&g_prog_ser_gen) == pg0 + 3,
+              "mtl_prog_release drops the program and advances g_prog_ser_gen without moving g_ser_gen");
+        // Generic serial_put still advances both generations (legacy/test callers)
+        serial_put(ps, po1);
+        CHECK(atomic_load(&g_ser_gen) == sg0 + 1 && atomic_load(&g_prog_ser_gen) == pg0 + 4,
+              "serial_put advances both g_ser_gen and g_prog_ser_gen");
+        serial_del(ps);
+        CHECK(atomic_load(&g_ser_gen) == sg0 + 2 && atomic_load(&g_prog_ser_gen) == pg0 + 5,
+              "serial_del advances both g_ser_gen and g_prog_ser_gen");
+        step("prog_serial_put and prog_serial_del");
+    }
+
+    {   // Ghost eviction note flag (OWN_NOTE_GHOST_EVICT), lock-free ghost size hints, and own_ghost_touch_batch
+        enum { BASE = 987000 };
+        idle(); trim_all();
+        uint64_t s0 = BASE, s1 = BASE + 1;
+        for (int i = 0; i <= NGHOST; i++) tex_put(BASE + (uint64_t)i, [NSObject new]);
+        CHECK(own_ghost_any() && own_ghost_over_cap(), "ghost hints report entries past NGHOST");
+        idle();
+        uint64_t touch_list[1] = {s0};
+        own_ghost_touch_batch(touch_list, 1);
+        uint64_t g_before = atomic_load(&g_ser_gen);
+        own_ghost_trim();
+        uint64_t g_after = atomic_load(&g_ser_gen);
+        CHECK(ghost(s0) && !ghost(s1), "own_ghost_touch_batch refreshes LRU so s0 stays while idle s1 is evicted");
+        int saw_evict_s1 = 0;
+        for (uint64_t g = g_before + 1; g <= g_after; g++) {
+            uint64_t ser = 0; uint8_t fl = 0;
+            if (own_note_info_at(g, &ser, &fl) && ser == s1 && (fl & OWN_NOTE_GHOST_EVICT)) saw_evict_s1 = 1;
+        }
+        CHECK(saw_evict_s1, "ghost_trim emits OWN_NOTE_GHOST_EVICT for evicted serials");
+        step("ghost touch batch and evict note");
+    }
+
+    {   // alias_take_over evicts > 16 overlapping idle entries, own_alias_take_over_range evicts idle unheld entries while sparing recent/held ones,
+        // and own_alias_unheld_locked deduplicates shared MTLHeaps and counts buffer-backed textures as 0 bytes
+        enum { P = 0xb000 };
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        CHECK(dev != nil, "Metal device available for heap/buffer unheld accounting");
+        if (dev) {
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:NO];
+            td.storageMode = MTLStorageModePrivate;
+            td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+            MTLSizeAndAlign sa = [dev heapTextureSizeAndAlignWithDescriptor:td];
+            MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+            hd.size = sa.size; hd.storageMode = MTLStorageModePrivate; hd.type = MTLHeapTypePlacement;
+            id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
+            id<MTLTexture> ht1 = [heap newTextureWithDescriptor:td offset:0];
+            id<MTLTexture> ht2 = [heap newTextureWithDescriptor:td offset:0];
+            id<MTLBuffer> buf = [dev newBufferWithLength:256u << 10 options:MTLResourceStorageModeShared];
+            MTLTextureDescriptor *bd = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 resourceOptions:MTLResourceStorageModeShared usage:MTLTextureUsageShaderRead];
+            id<MTLTexture> bt = [buf newTextureWithDescriptor:bd offset:0 bytesPerRow:256];
+            CHECK(heap && ht1 && ht2 && bt && bt.buffer == buf, "heap-placed siblings and buffer-backed texture created");
+            if (heap && ht1 && ht2 && bt) {
+                alias_key k1 = akey(P, 0, NVN_FORMAT_RGBA8), k2 = akey(P, 0, NVN_FORMAT_R32F), kb = akey(P, 0x100000, NVN_FORMAT_RGBA8);
+                kb.d.target = NVN_TEXTURE_TARGET_BUFFER; kb.d.width = 64; kb.d.height = 1;
+                pthread_mutex_lock(&g_smu);
+                own_alias_put_locked(&k1, ht1, g_sub);
+                own_alias_put_locked(&k2, ht2, g_sub);
+                own_alias_put_locked(&kb, bt, g_sub);
+                own_alias_unheld au = own_alias_unheld_locked();
+                uint64_t hbytes = heap.allocatedSize ? heap.allocatedSize : heap.size;
+                own_pool_finalize_locked((const void *)(uintptr_t)P, NULL);
+                pthread_mutex_unlock(&g_smu);
+                CHECK(au.heaps >= 1 && au.heap_entries >= 2 && au.buf_entries >= 1, "unheld accounting classifies heap siblings and buffer-backed textures");
+                CHECK(au.heap_bytes == hbytes && au.bytes == au.heap_bytes + au.sparse_bytes + au.plain_bytes,
+                      "unheld accounting counts a shared MTLHeap once and excludes buffer-backed allocatedSize");
+            }
+        }
+        // > 16 overlapping idle entries in one takeover + range takeover
+        enum { NOVER = 24 };
+        for (int i = 0; i < NOVER; i++) {
+            alias_key k = akey(P + 0x100, (int64_t)i * 64, NVN_FORMAT_RGBA8);
+            pthread_mutex_lock(&g_smu); own_alias_put_locked(&k, [NSObject new], g_sub); pthread_mutex_unlock(&g_smu);
+        }
+        g_frame += ALIAS_IDLE;
+        alias_key big = akey(P + 0x100, 0, NVN_FORMAT_R32F); big.d.width = 64; big.d.height = 64;
+        id big_obj = [NSObject new];
+        tex_t sbig = texture(98801); tex_live(&sbig);
+        own_alias_publish(sbig.serial, &big, big_obj);
+        int left = 0;
+        for (int i = 0; i < NOVER; i++) {
+            alias_key k = akey(P + 0x100, (int64_t)i * 64, NVN_FORMAT_RGBA8);
+            if (has(&k)) left++;
+        }
+        CHECK(left == 0, "alias_take_over evicts more than 16 overlapping idle entries in one pass");
+        tex_end(&sbig);
+        // own_alias_take_over_range spares recent, then evicts once idle
+        CHECK(own_alias_take_over_range((const void *)(uintptr_t)(P + 0x100), 0, 16384) == 0 && has(&big),
+              "own_alias_take_over_range spares recently used shared textures");
+        g_frame += ALIAS_IDLE;
+        CHECK(own_alias_take_over_range((const void *)(uintptr_t)(P + 0x100), 0, 16384) == 1 && !has(&big),
+              "own_alias_take_over_range evicts idle unheld shared textures in the overwritten range");
+        step("alias takeover > 16 and range takeover");
     }
 
     printf("serial owner: %d checks, %d failed\n", checks, failed);

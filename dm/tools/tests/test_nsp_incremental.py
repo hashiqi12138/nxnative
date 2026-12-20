@@ -576,7 +576,7 @@ class DeriveProfile(Base):
         args = nsp.parse_args([str(self.tmp), '-k', str(keys), '--platform', 'mac', '--provisional', '--profile-out', str(self.pdir.parent)])
         with mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'apple_silicon', return_value=True), \
              mock.patch.object(nsp, '_importable', return_value=True), mock.patch.object(nsp.shutil, 'which', return_value='/dotnet'), \
-             mock.patch.object(nsp, 'scan_nsps', return_value=(TID, fam)), mock.patch.object(nsp, 'decompress_nsz', return_value=fam), \
+             mock.patch.object(nsp, 'scan_nsps', return_value=(TID, fam)), \
              mock.patch.object(nsp, 'nsp_versions', side_effect=RuntimeError('profile selected')):
             with self.assertRaisesRegex(RuntimeError, 'profile selected'): nsp.main(args)
         self.assertFalse(key.exists())
@@ -1309,6 +1309,40 @@ class UeShaderDecodeStamp(Base):
         self._decode(d)
         self.assertIn(raw3, next(iter(self._outputs(d).values())))
 
+    def test_dlc_pak_shader_archives_decode_reuse_invalidate_and_clean(self):
+        import romfs_image
+        d = self.tmp / 'dlc_base'; (d / 'ExeFS').mkdir(parents=True); (d / 'ExeFS/main').write_bytes(b'main-v1')
+        self._make_pak(d, b'LSLG-base-0000')
+        dlc_src = self.tmp / 'dlc_src'; dlc_src.mkdir()
+        dlc_img = self.tmp / '12.img'
+        def pack_dlc(shader_bytes):
+            arch = self.v8_fix.v1_archive([(b'\x02' * 20, shader_bytes, len(shader_bytes), 3)])
+            self.v8_fix.pak(dlc_src / 'pakchunk2161-Switch.pak', [('ShaderArchive-Chunk2161-SF_GLSL_SWITCH.ushaderbytecode', arch, False)])
+            romfs_image.pack(dlc_src, dlc_img)
+        pack_dlc(b'LSLG-dlc--1111')
+        self.assertTrue(nsp._dlc_has_ue_archives([dlc_img], d / 'ExeFS/main', REPO))
+        with mock.patch.object(self.uepak, 'nso_image', return_value=(b'', 0, 0)), mock.patch.object(nsp, 'say'):
+            nsp.decode_ue_shaders(REPO, {'v0': d}, 'v0', self.patched, self.work, {}, self.logs, self.g, dlc_roms=[dlc_img])
+        aoc_file = self.work / 'aoc_ue_shaders/12/ShaderArchive-Chunk2161-SF_GLSL_SWITCH.ushaderbytecode'
+        self.assertTrue(aoc_file.is_file())
+        self.assertIn(b'LSLG-dlc--1111', aoc_file.read_bytes())
+        # Unchanged rerun reuses both base and DLC archives without calling uepak.job
+        with mock.patch.object(self.uepak, 'job', side_effect=AssertionError('should reuse unchanged base and DLC UE shaders')), \
+             mock.patch.object(nsp, 'say'):
+            nsp.decode_ue_shaders(REPO, {'v0': d}, 'v0', self.patched, self.work, {}, self.logs, self.g, dlc_roms=[dlc_img])
+        # Updating the DLC image invalidates and re-decodes only the DLC archive
+        pack_dlc(b'LSLG-dlc--2222')
+        with mock.patch.object(self.uepak, 'nso_image', return_value=(b'', 0, 0)), \
+             mock.patch.object(self.uepak, 'job', wraps=self.uepak.job) as job_spy, \
+             mock.patch.object(nsp, 'say'):
+            nsp.decode_ue_shaders(REPO, {'v0': d}, 'v0', self.patched, self.work, {}, self.logs, self.g, dlc_roms=[dlc_img])
+        self.assertEqual(job_spy.call_count, 1)
+        self.assertIn(b'LSLG-dlc--2222', aoc_file.read_bytes())
+        # Building without DLC removes stale aoc_ue_shaders
+        with mock.patch.object(nsp, 'say'):
+            nsp.decode_ue_shaders(REPO, {'v0': d}, 'v0', self.patched, self.work, {}, self.logs, self.g, dlc_roms=[])
+        self.assertFalse((self.work / 'aoc_ue_shaders').exists())
+
 
 class RewriteWorkers(Base):
     def test_explicit_workers_override_the_automatic_module_budget(self):
@@ -1416,6 +1450,16 @@ class LayerShaders(Base):
         write(root / 'pipelines.gro', member, b'ZIPO' + bytes(30))
         self.assertEqual(nsp.layer_shader_content(root, 'vk'), initial)
         write(cache, member, b'LOMS' + bytes(29) + b'\x01')
+        self.assertNotEqual(nsp.layer_shader_content(root, 'vk'), initial)
+
+    def test_loose_vulkan_fsl_digest_tracks_shader_content(self):
+        root = self.tmp / 'fsl'; root.mkdir()
+        shader = root / 'pass.frag'
+        shader.write_bytes(b'@FSL' + bytes(64))
+        initial = nsp.layer_shader_content(root, 'vk')
+        (root / 'texture.bin').write_bytes(b'TEX0' + bytes(64))
+        self.assertEqual(nsp.layer_shader_content(root, 'vk'), initial)
+        shader.write_bytes(b'@FSL' + bytes(63) + b'\x01')
         self.assertNotEqual(nsp.layer_shader_content(root, 'vk'), initial)
 
     def test_redumped_romfs_and_captures_invalidate_only_own_libraries(self):
@@ -1922,7 +1966,7 @@ class BuildSources(unittest.TestCase):   # profile_guess.py build_sources reads 
         (self.game / 'ExeFS/main').write_bytes(b'code'); (self.game / 'RomFS.img').write_bytes(b'image')
         self.reader = self.t / 'reader.py'; self.reader.write_text('# the readers\n')
         self.calls, self.src = [], {'graphics': ('nvn', 'main imports nvnBootstrapLoader'), 'glslc_capture': (False, ''), 'ue_decode': (0, 'no shader code archive'), 'modules': (['main'], '')}
-        def read(exefs, romfs, mods, *, captured_gl): self.calls.append((exefs, romfs, list(mods), captured_gl)); return dict(self.src)
+        def read(exefs, romfs, mods, *, captured_gl, graphics=''): self.calls.append((exefs, romfs, list(mods), captured_gl, graphics)); return dict(self.src)
         for patch in (mock.patch.object(nsp, 'pg', mock.Mock(build_sources=read)), mock.patch.object(nsp, 'python_tool_files', lambda *a: [self.reader])):
             patch.start(); self.addCleanup(patch.stop)
 
@@ -1930,7 +1974,7 @@ class BuildSources(unittest.TestCase):   # profile_guess.py build_sources reads 
 
     def test_kept_while_the_image_the_modules_and_the_readers_are_the_same(self):
         self.assertEqual(self.sources(), self.src)
-        self.assertEqual(self.calls, [(self.game / 'ExeFS', nsp.rfs.source(self.game), ['main'], False)])
+        self.assertEqual(self.calls, [(self.game / 'ExeFS', nsp.rfs.source(self.game), ['main'], False, '')])
         got = self.sources(); self.assertEqual(len(self.calls), 1)   # from RomFS.img.sources
         self.assertEqual(got, self.src); self.assertEqual(got['graphics'][0], 'nvn'); self.assertIs(got['glslc_capture'][0], False)
         changes = (lambda: (self.game / 'RomFS.img').write_bytes(b'another image'), lambda: (self.game / 'ExeFS/main').write_bytes(b'c0de'),
@@ -1948,7 +1992,9 @@ class BuildSources(unittest.TestCase):   # profile_guess.py build_sources reads 
         self.sources()
         for _ in range(2):
             nsp.build_sources(REPO, self.game, ['main'], captured_gl=True)
-        self.assertEqual([call[-1] for call in self.calls], [False, True])
+        for _ in range(2):
+            nsp.build_sources(REPO, self.game, ['main'], graphics='vulkan')
+        self.assertEqual([(call[3], call[4]) for call in self.calls], [(False, ''), (True, ''), (False, 'vulkan')])
 
     def test_a_romfs_folder_is_read_each_time(self):
         (self.game / 'RomFS.img').unlink(); (self.game / 'RomFS').mkdir()

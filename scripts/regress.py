@@ -85,6 +85,7 @@ def load_module(name, path):   # a module from a file (another script or tool of
 
 
 bench = load_module('bench', REPO / 'scripts/bench.py')
+gamemod = load_module('game', REPO / 'dm/games/game.py')
 shader_regressions = load_module('shader_regressions', REPO / 'dm/gfx/tools/shader_regressions.py')
 usage = load_module('usage', REPO / 'dm/tools/usage.py')   # usage manifests and change impact (regress.py usage / impact)
 run_saves = load_module('run_saves', REPO / 'dm/tools/run_saves.py')   # cloud saves off in every run (run_env)
@@ -98,7 +99,7 @@ rfs = shader_lib.romfs
 # Where they are depends on the machine (a drive with room for the trees and the games' NSP folders): set with --root / --games-dir or REGRESS_ROOT / REGRESS_GAMES, checked in main
 ROOT = Path(os.environ.get('REGRESS_ROOT', ''))
 GAMES = Path(os.environ.get('REGRESS_GAMES', ''))
-REWRITER = ('dm/tools/patch_nso.py', 'dm/tools/jump_solver.py', 'dm/tools/nso.py', 'dm/tools/mod_layout.py', 'dm/tools/nso_code.py', 'dm/tools/nso_asm.py', 'dm/tools/nso_syms.py', 'dm/tools/nso_match.py', 'dm/tools/sdk_patches.py', 'dm/tools/engine_patches.py', 'dm/tools/ue_cvar.py', 'dm/tools/ue_malloc.py', 'dm/tools/ue_region.py', 'dm/tools/ue_ring.py', 'dm/tools/fps_target.py', 'dm/tools/monolith_fps.py', 'dm/tools/monolith_region.py', 'dm/tools/loader_census.py', 'dm/tools/ue_fixed_rate.py', 'dm/tools/unity_fps.py', 'dm/tools/unity_bucket.py', 'dm/tools/snowdrop_pools.py')
+REWRITER = ('dm/tools/patch_nso.py', 'dm/tools/jump_solver.py', 'dm/tools/nso.py', 'dm/tools/mod_layout.py', 'dm/tools/nso_code.py', 'dm/tools/nso_asm.py', 'dm/tools/nso_syms.py', 'dm/tools/nso_match.py', 'dm/tools/sdk_patches.py', 'dm/tools/engine_patches.py', 'dm/tools/ue_cvar.py', 'dm/tools/ue_malloc.py', 'dm/tools/ue_region.py', 'dm/tools/ue_ring.py', 'dm/tools/fps_target.py', 'dm/tools/monolith_fps.py', 'dm/tools/monolith_region.py', 'dm/tools/re_engine_region.py', 'dm/tools/loader_census.py', 'dm/tools/ue_fixed_rate.py', 'dm/tools/unity_fps.py', 'dm/tools/unity_bucket.py', 'dm/tools/snowdrop_pools.py')
 HEAVY_EXE = {'clang', 'make', 'xcodebuild', 'ld', 'ld64', 'swift-frontend', 'dotnet', 'metal', 'metal-tt', 'air-tt', 'applegpu-nt', 'dmsh_xlate', 'spirv-cross'}   # jobs that skew a measurement
 HEAVY_PY = r'(dmsh_build|shader_split|own_compilers|patch_nso|vk_shaders)\.py'   # (the shared measuring rule)
 # Tolerances, from runs of one revision against itself (docs/development.md, The regression harness)
@@ -306,7 +307,7 @@ class Game:
     def env(self, tree):   # shader tools write profile tables: use a copy in the game's work folder, keeping the revision tree and the player's build untouched
         env = dict(os.environ, DM_GAME=self.id)
         prof = self.profile_dir(tree)
-        env.update(DM_GAMES_DIR=str(prof.parent), DM_GAMES_FIRST='1')
+        env.update(DM_GAMES_DIR=gamemod.join_games_dir([prof.parent]), DM_GAMES_FIRST='1')
         if self.kind == 'nvn' and not (prof / 'pso_pairs.tsv').is_file():
             pairs = self.build / 'shader/pso_pairs.tsv'
             if pairs.is_file(): env['DM_PSO_PAIRS'] = str(pairs)
@@ -375,7 +376,7 @@ class Game:
         if not (sdir / 'done.ok').is_file():
             part = sdir.with_name(skey + '.partial')
             shutil.rmtree(part, ignore_errors=True); (part / 'tables').mkdir(parents=True)
-            senv = dict(os.environ, DM_GAME=self.id, DM_GAMES_DIR=str(dst.parent), DM_GAMES_FIRST='1', DM_SPLIT_REGISTERED_MAP='')
+            senv = dict(os.environ, DM_GAME=self.id, DM_GAMES_DIR=gamemod.join_games_dir([dst.parent]), DM_GAMES_FIRST='1', DM_SPLIT_REGISTERED_MAP='')
             if (self.build / 'tools/dmhost').is_file() and self.patched:
                 senv.update(DM_OODLE_HOST=str(self.build / 'tools/dmhost'), DM_OODLE_MODULES=str(self.patched))
             if self.patched and (self.patched / 'nro').is_dir():
@@ -1031,9 +1032,9 @@ def modules_for(tree, g, rewrite, jobs):
         for ln in nro.read_text().splitlines():
             c = ln.split('\t')
             if ln.strip() and not ln.startswith(('#', 'refused\t')): src[c[0]] = nro.parent / (c[0] + '.nro')
-    extra_patches = [p for d in mods.get('DM_GAMES_DIR', '').split(os.pathsep) if d for p in sorted(Path(d).glob('*/patches.py'))]
+    extra_patches = [p for d in gamemod.extra_dirs(mods) for p in sorted(d.glob('*/patches.py'))]
     profile_name = Path(mods.get('DM_GAME') or '-').name
-    profile_tsvs = [tree.path / 'dm/games' / profile_name / 'game.tsv'] + [Path(d) / profile_name / 'game.tsv' for d in mods.get('DM_GAMES_DIR', '').split(os.pathsep) if d]
+    profile_tsvs = [tree.path / 'dm/games' / profile_name / 'game.tsv'] + [d / profile_name / 'game.tsv' for d in gamemod.extra_dirs(mods)]
     own = []
     for tsv in profile_tsvs:
         try: own.append([l for l in tsv.read_text(encoding='utf-8').splitlines() if l.startswith('build\t')])
@@ -1310,7 +1311,7 @@ def run_env(g, art, route, outdir, a):
     else: save.mkdir()
     temp.mkdir()
     env = dict(os.environ, DM_ROOT=str(g.build), DM_ROMFS=str(g.romfs()), DM_SAVE=str(save), DM_TEMP=str(temp), DM_MSL_DIR=str(lib), DM_FONT_DIR=str(g.build / 'font'),
-               DM_WINDOW='1', DM_WINDOW_TOP='1', DM_FOCUS_KEEP='1', DM_AUDIO='0', DM_METAL_HUD='0' if a.no_hud else '1', DM_CTL=str(outdir / 'ctl'), TMPDIR=str(game_root(g) / 'tmp') + '/')
+               DM_WINDOW='1', DM_WINDOW_TOP='spaces', DM_FOCUS_KEEP='1', DM_AUDIO='0', DM_METAL_HUD='0' if a.no_hud else '1', DM_CTL=str(outdir / 'ctl'), TMPDIR=str(game_root(g) / 'tmp') + '/')
     if g.kind == 'nvn':
         env.update(DM_NVN_SHMAP=str(prof / 'shader_map.tsv'), DM_NVN_TSV=str(outdir / 'frames.tsv'), DM_NVN_TSV_CALLS='0')
         if not (prof / 'pso_pairs.tsv').is_file() and (g.build / 'shader/pso_pairs.tsv').is_file(): env['DM_PSO_PAIRS'] = str(g.build / 'shader/pso_pairs.tsv')
@@ -1996,6 +1997,12 @@ def report_md(rep):
          f"Baseline {rev(b)}" + (f", candidate {rev(c)}" if c else '') + f"; {rep['machine']['chip']}, macOS {rep['machine']['macos']}, {rep['machine']['xcode']}; {rep['secs']:g} s", '',
          '| game | status | shaders (base → cand) | newly failing | newly building | changed MSL | interface (new / known) | boot | fps p50 | frame p99 ms | peak MB | prepare s | new RED |',
          '|---|---|---|---|---|---|---|---|---|---|---|---|---|']
+    def chain_unexercised(ch):
+        bb, cb = ch.get('baseline') or {}, ch.get('candidate') or {}
+        bch, cch = bb.get('chain'), cb.get('chain')
+        ch_d = ch.get('changed') or {}
+        return bool(cb and bch and cch and bch != cch and ch_d.get('msl') == 0 and ch_d.get('shaders') == 0
+                    and not ch.get('newly_failing') and not ch.get('added_failing') and not ch.get('newly_passing'))
     for gid, g in rep['games'].items():
         ch = g.get('chain', {}); sm = g.get('smoke', {})
         bb, cb = ch.get('baseline') or {}, ch.get('candidate') or {}
@@ -2009,12 +2016,16 @@ def report_md(rep):
             if 'candidate' in sm: return f'{bv} → {cv}'
             return str(bv) if bv is not None else '–'
         nr = len((sm.get('diff') or {}).get('new_red', [])) if 'diff' in sm else '–'
+        ch_d = ch.get('changed') or {}
+        msl_col = '0 (unexercised)' if chain_unexercised(ch) else (ch_d.get('msl', '–') if cb else '–')
         L.append(f"| {g['name']} `{gid}` | **{g['status']}** | {shaders} | {len(ch.get('newly_failing', [])) if cb else '–'} | {len(ch.get('newly_passing', [])) if cb else '–'} | "
-                 f"{(ch.get('changed') or {}).get('msl', '–') if cb else '–'} | {itf_s} | {boot} | {mv('fps')} | {mv('frame_p99')} | {mv('peak_footprint_mb')} | {mv('prepare_s')} | {nr} |")
+                 f"{msl_col} | {itf_s} | {boot} | {mv('fps')} | {mv('frame_p99')} | {mv('peak_footprint_mb')} | {mv('prepare_s')} | {nr} |")
     for gid, g in rep['games'].items():
         L += ['', f"### {g['name']} `{gid}`: {g['status']}"]
         L += [f'- {x}' for x in g['reasons']] + [f'- known (baseline too): {x}' for x in g['known']]
         ch = g.get('chain', {})
+        if chain_unexercised(ch):
+            L.append(f"- note: chain changed (`{ch['baseline']['chain']}` → `{ch['candidate']['chain']}`) with 0 changed shaders (0 changed MSL) — this game did not exercise the chain change")
         for x in ch.get('newly_failing', [])[:30]: L.append(f"  - newly failing `{x['key']}` {x['status']}: {x['error'][:120]}")
         for x in ch.get('added_failing', [])[:30]: L.append(f"  - new shader failing `{x['key']}` {x['status']}: {x['error'][:120]}")
         for kind, text in LOSS_TEXT.items():

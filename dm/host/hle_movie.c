@@ -100,7 +100,9 @@ typedef struct {
     int16_t *hold; size_t hold_n, hold_cap; int vb_prev;   // decoded samples (interleaved values) not handed out yet, and the last packet's blocksize, 0 at a stream's start (md_vorbis)
     // AAC (Monster Hunter Rise's movies): AudioToolbox's converter, opened at the first packet from the AudioSpecificConfig (Configure's csd-0, kept in vhdr[0]); the packet being fed
     AudioConverterRef aac; const uint8_t *aac_pkt; UInt32 aac_pkt_n; AudioStreamPacketDescription aac_desc;
+    int aac_out_rate;                            // the decoded rate: the SBR output rate for HE-AAC, else the core rate (aac_asc_sbr)
     uint64_t dec_n, dec_ns, dec_max;            // decode timing (on the host thread, per packet)
+    _Atomic uint64_t dec_last;                  // last packet's decode time, for dm_movie_picture when no picture waits in outq
     unsigned long ncall[24];
 } mdec_t;
 
@@ -126,21 +128,37 @@ static struct {
     int native_color_keys;
 } G;
 
-// The movie signal of the frame step (hle_nvn.c fps_step_cap and high_cap_tick). The players of the games it steps take one picture per game frame rather than by the picture's time,
-// so the step must follow the movie's picture rate, whatever the cap: Breath of the Wild's movies (VP9 1080p, 30 pictures a second, nn::movie) went at twice their speed at 60 and left
-// their sound behind (GitHub issue #636: 3,507 pictures in about 3,300 presents); Ocarina of Time's title and opening movies (AV1, 60 a second, nn::codec in hle_codec_video.c) went at
-// half speed at a 30 fps cap (PR #2622: 2 s of movie in 4 s). Each video decoder handing out pictures has a slot with its rate, from its pictures' times; the movie's rate is the fastest
-// of the decoders that handed out a picture in the last MD_PLAYING_NS (a 30 fps movie gives one every 33 ms). Stopping or destroying a decoder ends its part at once. A decoder whose
-// times give no rate counts as its library's unknown_hz once it has handed out MD_RATE_AFTER pictures: 30 for nn::movie (the rule before rates were read), none for nn::codec.
-// Every MD_PACE_PICS pictures a decoder's line says how much of its stream it handed out in how much time: a movie at the wrong speed shows there
+// The movie signal of the frame step (hle_nvn.c fps_step_cap and high_cap_tick). Some games' movie players take one picture per game frame rather than by the picture's time,
+// so the step follows the movie's picture rate: Breath of the Wild's movies (VP9 1080p, 30 pictures a second, nn::movie) went at twice their speed at 60 and left their sound
+// behind (GitHub issue #636: 3,507 pictures in about 3,300 presents); Ocarina of Time's title and opening movies (AV1, 60 a second, nn::codec in hle_codec_video.c) went at half
+// speed at a 30 fps cap before its player cut (PR #2622: 2 s of movie in 4 s). Each video decoder handing out pictures has a slot with its rate, from its pictures' times; the
+// movie's rate is the fastest of the decoders that handed out a picture in the last MD_PLAYING_NS (a 30 fps movie gives one every 33 ms). Stopping or destroying a decoder ends
+// its part at once. A decoder whose times give no rate counts as its library's unknown_hz once it has handed out MD_RATE_AFTER pictures: 30 for nn::movie (the rule before rates
+// were read), none for nn::codec.
+// A 50+ fps video lifts a lower configured target (DM_FPS_TARGET=30 or 40, reported by dm_movie_present) only once the decoder is actually starved by the frame cap: over the
+// MD_RATE_PICS window (dropping the single longest wall gap so one hitch does not count), playback falls below 0.75× real time with at most ~1 picture per present while decode
+// wait time stays under half the wall span. Time-paced videos (such as Mario Kart World's 640x360 looping in-race screen, issue #4073, which pulls 60 pictures/s at 2 per present
+// under a 30 fps cap) never lift the cap. Every MD_PACE_PICS pictures a decoder's line says how much of its stream it handed out in how much time
 #define MD_PLAYING_NS 500000000ull
 #define MD_SLOTS 8
 #define MD_RATE_AFTER 3
 #define MD_PACE_PICS 600
 #define MD_RATE_PICS 8   // the rate is taken over the last 8 pictures: Ocarina of Time's times are whole milliseconds, 16 and 17 apart, 63 and 59 a picture alone
-typedef struct { const void *dec; const char *lib; uint64_t ns, base_ns; int64_t ts, base_ts, win[MD_RATE_PICS]; int hz, unknown_hz, logged_hz, nwin; uint32_t n, pace_n; } md_slot;
+typedef struct {
+    const void *dec; const char *lib;
+    uint64_t ns, base_ns, pres, win_ns[MD_RATE_PICS], win_pres[MD_RATE_PICS], win_dec[MD_RATE_PICS];
+    int64_t ts, base_ts, win[MD_RATE_PICS];
+    int hz, unknown_hz, logged_hz, nwin, starved;
+    uint32_t n, pace_n;
+} md_slot;
 static md_slot g_md_slots[MD_SLOTS];
 static pthread_mutex_t g_md_slots_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic uint64_t g_md_presents;
+static _Atomic int g_md_target;
+void dm_movie_present(uint64_t presents, int target) {
+    atomic_store_explicit(&g_md_presents, presents, memory_order_relaxed);
+    atomic_store_explicit(&g_md_target, target, memory_order_relaxed);
+}
 // iOS can refuse hardware decoders while inactive. Keep the current packet on
 // its worker until activation; never consume the stream waiting for hardware.
 static pthread_mutex_t g_vt_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -166,9 +184,15 @@ int movie_vt_wait_unavailable(movie_vt_control *control) {
     while (!g_vt_active && !(control && control->cancelled)) pthread_cond_wait(&g_vt_cv, &g_vt_mu);
     int result = control && control->cancelled ? -1 : waited; pthread_mutex_unlock(&g_vt_mu); return result;
 }
-static int md_slot_hz(const md_slot *s, uint64_t now) { return !s->dec || now - s->ns >= MD_PLAYING_NS ? 0 : s->hz ? s->hz : s->n >= MD_RATE_AFTER ? s->unknown_hz : 0; }
-void dm_movie_picture(const void *dec, const char *lib, int64_t ts_ns, int unknown_hz) {
-    uint64_t now = now_ns();
+static int md_slot_hz(const md_slot *s, uint64_t now, int target) {
+    if (!s->dec || now - s->ns >= MD_PLAYING_NS) return 0;
+    int hz = s->hz ? s->hz : s->n >= MD_RATE_AFTER ? s->unknown_hz : 0;
+    if (target > 0 && target < 50 && hz >= 50 && !s->starved) return 0;
+    return hz;
+}
+void dm_movie_picture(const void *dec, const char *lib, int64_t ts_ns, int unknown_hz, uint64_t dec_ns) {
+    uint64_t now = now_ns(), pres = atomic_load_explicit(&g_md_presents, memory_order_relaxed);
+    int target = atomic_load_explicit(&g_md_target, memory_order_relaxed);
     pthread_mutex_lock(&g_md_slots_mu);
     md_slot *s = NULL, *spare = &g_md_slots[0];   // spare: a free slot, else one whose decoder handed out nothing for MD_PLAYING_NS, else the one idle longest
     for (int i = 0; i < MD_SLOTS && !s; i++) {
@@ -178,11 +202,38 @@ void dm_movie_picture(const void *dec, const char *lib, int64_t ts_ns, int unkno
     }
     if (!s) { s = spare; *s = (md_slot){ .dec = dec, .lib = lib, .unknown_hz = unknown_hz }; }
     int64_t dt = s->n ? ts_ns - s->ts : 0;
-    if (dt > 4000000 && dt < 200000000) {   // 250 to 5 pictures a second; a seek, a loop or a pause starts the window again and leaves the rate as it was
-        if (!s->nwin) s->win[s->nwin++] = s->ts;
-        if (s->nwin == MD_RATE_PICS) memmove(s->win, s->win + 1, sizeof s->win[0] * --s->nwin);
-        s->win[s->nwin++] = ts_ns;
+    if (dt > 4000000 && dt < 200000000 && now >= s->ns && now - s->ns < MD_PLAYING_NS) {   // 250 to 5 pictures a second; a seek, a loop or a pause starts the window again and leaves the rate as it was
+        if (!s->nwin) { s->win[0] = s->ts; s->win_ns[0] = s->ns; s->win_pres[0] = s->pres; s->win_dec[0] = 0; s->nwin = 1; }
+        if (s->nwin == MD_RATE_PICS) {
+            int keep = --s->nwin;
+            memmove(s->win, s->win + 1, sizeof s->win[0] * keep);
+            memmove(s->win_ns, s->win_ns + 1, sizeof s->win_ns[0] * keep);
+            memmove(s->win_pres, s->win_pres + 1, sizeof s->win_pres[0] * keep);
+            memmove(s->win_dec, s->win_dec + 1, sizeof s->win_dec[0] * keep);
+        }
+        s->win[s->nwin] = ts_ns; s->win_ns[s->nwin] = now; s->win_pres[s->nwin] = pres; s->win_dec[s->nwin] = dec_ns; s->nwin++;
         int64_t span = ts_ns - s->win[0], gaps = s->nwin - 1; s->hz = (int)((gaps * 1000000000 + span / 2) / span);
+        if (s->nwin == MD_RATE_PICS && target > 0 && target < 50 && s->hz >= 50 && !s->starved) {
+            int max_k = 1; uint64_t max_dt = s->win_ns[1] >= s->win_ns[0] ? s->win_ns[1] - s->win_ns[0] : 0;
+            for (int k = 2; k < s->nwin; k++) {
+                uint64_t wdt = s->win_ns[k] >= s->win_ns[k - 1] ? s->win_ns[k] - s->win_ns[k - 1] : 0;
+                if (wdt > max_dt) { max_dt = wdt; max_k = k; }
+            }
+            int64_t rem_ts = 0; uint64_t rem_ns = 0, rem_pres = 0, rem_dec = 0;
+            for (int k = 1; k < s->nwin; k++) {
+                if (k == max_k) continue;
+                rem_ts += s->win[k] - s->win[k - 1];
+                if (s->win_ns[k] >= s->win_ns[k - 1]) rem_ns += s->win_ns[k] - s->win_ns[k - 1];
+                if (s->win_pres[k] >= s->win_pres[k - 1]) rem_pres += s->win_pres[k] - s->win_pres[k - 1];
+                rem_dec += s->win_dec[k];
+            }
+            int rem_gaps = s->nwin - 2;
+            if (rem_ns > 0 && rem_pres > 0 && rem_gaps <= (int)rem_pres + 1 && rem_ts * 4 < (int64_t)rem_ns * 3 && rem_dec * 2 < rem_ns) {
+                s->starved = 1;
+                LOG("[movie] %s decoder %p: %d pictures a second playing at %.2f× (%d pictures in %llu presents): lifting the %d fps cap",
+                    lib, dec, s->hz, (double)rem_ts / (double)rem_ns, rem_gaps, (unsigned long long)rem_pres, target);
+            }
+        }
     } else s->nwin = 0;
     if (!s->n || dt < 0 || dt > 1000000000) { s->base_ts = ts_ns; s->base_ns = now; s->pace_n = 0; }   // the pace line counts from here
     else if (++s->pace_n >= MD_PACE_PICS) {
@@ -190,7 +241,7 @@ void dm_movie_picture(const void *dec, const char *lib, int64_t ts_ns, int unkno
         s->base_ts = ts_ns; s->base_ns = now; s->pace_n = 0;
     }
     if (s->nwin == MD_RATE_PICS && abs(s->hz - s->logged_hz) > 1) { LOG("[movie] %s decoder %p: %d pictures a second", lib, dec, s->hz); s->logged_hz = s->hz; }
-    s->ts = ts_ns; s->ns = now; s->n++;
+    s->ts = ts_ns; s->ns = now; s->pres = pres; s->n++;
     pthread_mutex_unlock(&g_md_slots_mu);
 }
 void dm_movie_stopped(const void *dec) {
@@ -199,9 +250,9 @@ void dm_movie_stopped(const void *dec) {
     pthread_mutex_unlock(&g_md_slots_mu);
 }
 int dm_movie_hz(void) {
-    uint64_t now = now_ns(); int hz = 0;
+    uint64_t now = now_ns(); int target = atomic_load_explicit(&g_md_target, memory_order_relaxed), hz = 0;
     pthread_mutex_lock(&g_md_slots_mu);
-    for (int i = 0; i < MD_SLOTS; i++) { int h = md_slot_hz(&g_md_slots[i], now); if (h > hz) hz = h; }
+    for (int i = 0; i < MD_SLOTS; i++) { int h = md_slot_hz(&g_md_slots[i], now, target); if (h > hz) hz = h; }
     pthread_mutex_unlock(&g_md_slots_mu);
     return hz;
 }
@@ -635,8 +686,43 @@ static OSStatus aac_feed(AudioConverterRef c, UInt32 *np, AudioBufferList *bl, A
     d->aac_desc = (AudioStreamPacketDescription){0, 0, d->aac_pkt_n}; if (pd) *pd = &d->aac_desc;
     *np = 1; d->aac_pkt = NULL; return 0;
 }
+static const int aac_rates[] = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350};
+// What an AudioSpecificConfig says about SBR, as FDK-AAC (the SDK's decoder) reads it: HE-AAC stated as object type 5 or 29 (explicit, hierarchical), or as AAC-LC with the
+// backward-compatible extension after its GASpecificConfig (sync 0x2b7, extension object type 5, sbrPresentFlag; Pikmin 3 Deluxe's openingMovie.mp4: 13 10 56 e5 98 =
+// LC 24 kHz stereo + SBR to 48 kHz). Returns 1 with SBR, its output rate in *out_rate; 0 without (core rate in *out_rate when the config names one, else 0)
+static int aac_asc_sbr(const uint8_t *a, int n, int *out_rate) {
+    uint64_t v = 0; for (int i = 0; i < 8; i++) v = v << 8 | (i < n ? a[i] : 0);
+#define ASC_BITS(at, w) ((int)(v >> (64 - (at) - (w)) & ((1u << (w)) - 1)))
+    *out_rate = 0;
+    if (n < 1) return 0;
+    int aot = ASC_BITS(0, 5), fi = ASC_BITS(5, 4);
+    if ((aot == 5 || aot == 29) && n < 3) return 1;   // SBR, its rate not given (the extension index ends in the third byte)
+    if (n < 2 || aot == 31 || fi == 15) return 0;   // escaped object types and explicit frequencies: not in a movie so far
+    if (fi < 13) *out_rate = aac_rates[fi];
+    if (aot == 5 || aot == 29) { int xi = ASC_BITS(13, 4); if (xi < 13) *out_rate = aac_rates[xi]; return 1; }
+    if (aot == 2 && n >= 5 && ASC_BITS(9, 4) != 0 && !ASC_BITS(14, 1) && ASC_BITS(16, 11) == 0x2b7 && ASC_BITS(27, 5) == 5 && ASC_BITS(32, 1)) { int xi = ASC_BITS(33, 4); if (xi < 13) *out_rate = aac_rates[xi]; return 1; }
+#undef ASC_BITS
+    return 0;
+}
+// The AudioSpecificConfig inside an MPEG-4 ES descriptor (an MP4's esds box: optional version and flags, ES_Descriptor 0x03 › DecoderConfigDescriptor 0x04 ›
+// DecoderSpecificInfo 0x05). This SDK's demuxer hands AAC's configuration to the decoder as "esds" (as it hands H.264's as "avcc"), not as csd-0
+static int esds_asc(const uint8_t *e, size_t n, const uint8_t **asc) {
+    for (size_t start = 0; start <= 4 && start < n; start += 4) {
+        size_t i = start, end = n; int want = 3;
+        while (i < end) {
+            int tag = e[i++]; size_t len = 0; int got = 0;
+            for (int k = 0; k < 4 && i < end; k++) { uint8_t b = e[i++]; len = len << 7 | (b & 0x7f); got = 1; if (!(b & 0x80)) break; }
+            if (!got || tag != want || len > end - i) break;
+            end = i + len;
+            if (tag == 5) { *asc = e + i; return (int)len; }
+            if (tag == 3) { if (end - i < 3) break; int fl = e[i + 2]; i += 3; if (fl & 0x80) i += 2; if (fl & 0x40) { if (i >= end) break; i += 1 + e[i]; } if (fl & 0x20) i += 2; want = 4; }
+            else { if (end - i < 13) break; i += 13; want = 5; }   // DecoderConfigDescriptor: object type, stream type, buffer size, bit rates
+        }
+    }
+    return 0;
+}
 static int md_aac_open(mdec_t *d) {
-    static const int rates[] = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350};
+    const int *rates = aac_rates;
     uint8_t asc[64]; int an = d->vhdr_n[0] > 0 && d->vhdr_n[0] <= (int)sizeof asc ? d->vhdr_n[0] : 0;
     if (an) memcpy(asc, d->vhdr[0], (size_t)an);
     if (an >= 2) {   // sampling frequency index and channel configuration from the configuration itself
@@ -645,8 +731,12 @@ static int md_aac_open(mdec_t *d) {
     }
     if (d->rate <= 0) d->rate = 48000; if (d->ch <= 0) d->ch = 2;
     if (!an) { int fi = 3; for (int i = 0; i < 13; i++) if (rates[i] == d->rate) fi = i; asc[0] = (uint8_t)(2 << 3 | fi >> 1); asc[1] = (uint8_t)((fi & 1) << 7 | (d->ch & 15) << 3); an = 2; }
-    AudioStreamBasicDescription in = {.mSampleRate = d->rate, .mFormatID = kAudioFormatMPEG4AAC, .mFramesPerPacket = 1024, .mChannelsPerFrame = (UInt32)d->ch};
-    AudioStreamBasicDescription out = {.mSampleRate = d->rate, .mFormatID = kAudioFormatLinearPCM, .mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
+    // HE-AAC goes through AudioToolbox's HE decoder, which applies SBR: 2048 samples per packet at the SBR rate, as FDK-AAC gives them; its plain AAC decoder ignores SBR
+    // (1024 samples at the core rate, the top octave missing). No resampling: the output is the decoded native rate, as the SDK's movie::Decoder gives it
+    int xr = 0, sbr = aac_asc_sbr(asc, an, &xr);
+    d->aac_out_rate = sbr && xr > 0 ? xr : d->rate;
+    AudioStreamBasicDescription in = {.mSampleRate = d->aac_out_rate, .mFormatID = sbr ? kAudioFormatMPEG4AAC_HE : kAudioFormatMPEG4AAC, .mFramesPerPacket = sbr ? 2048 : 1024, .mChannelsPerFrame = (UInt32)d->ch};
+    AudioStreamBasicDescription out = {.mSampleRate = d->aac_out_rate, .mFormatID = kAudioFormatLinearPCM, .mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
                                        .mBytesPerPacket = 2u * d->ch, .mFramesPerPacket = 1, .mBytesPerFrame = 2u * d->ch, .mChannelsPerFrame = (UInt32)d->ch, .mBitsPerChannel = 16};
     OSStatus st = AudioConverterNew(&in, &out, &d->aac);
     if (st) { if (!d->red_vb++) LOG("[RED] movie: AudioToolbox cannot create an AAC decoder (%d; %d channels %d Hz), outputting silence", (int)st, d->ch, d->rate); d->aac = NULL; return 0; }
@@ -656,7 +746,9 @@ static int md_aac_open(mdec_t *d) {
     p = esds_descr(p, 5, (unsigned)an); memcpy(p, asc, (size_t)an); p += an;
     st = AudioConverterSetProperty(d->aac, kAudioConverterDecompressionMagicCookie, (UInt32)(p - ck), ck);
     if (st && !d->red_vb++) LOG("[RED] movie: AAC configuration not accepted by AudioToolbox (%d)", (int)st);
-    LOG("[movie] AAC: %d channels %d Hz, AudioSpecificConfig %d bytes (object type %d)", d->ch, d->rate, an, asc[0] >> 3);
+    char sbr_log[32] = "";
+    if (sbr) snprintf(sbr_log, sizeof sbr_log, d->aac_out_rate > 0 && d->aac_out_rate != d->rate ? ", SBR to %d Hz" : ", SBR", d->aac_out_rate);
+    LOG("[movie] AAC: %d channels %d Hz%s, AudioSpecificConfig %d bytes (object type %d)", d->ch, d->rate, sbr_log, an, asc[0] >> 3);
     return 1;
 }
 // one packet → PCM16 interleaved in the slot; 1 when there are samples (the decoder's start-up delay may give none for the first packet)
@@ -685,7 +777,7 @@ static int md_avc(mdec_t *d, const uint8_t *p, int n, int slot, int take_only) {
     if (d->out[slot].cap < need) { free(d->out[slot].frm); d->out[slot].frm = malloc(need); d->out[slot].cap = need; }
     return mavc_take(d->avc, d->jflush, d->out[slot].frm, d->w, d->h, &d->jpts_out);
 }
-static void md_close(mdec_t *d) { if (d->vpx_on) { vpx_codec_destroy(&d->vpx); d->vpx_on = 0; } if (d->vb) { stb_vorbis_close(d->vb); d->vb = NULL; } if (d->aac) { AudioConverterDispose(d->aac); d->aac = NULL; } if (d->avc) { mavc_free(d->avc); d->avc = NULL; } }
+static void md_close(mdec_t *d) { if (d->vpx_on) { vpx_codec_destroy(&d->vpx); d->vpx_on = 0; } if (d->vb) { stb_vorbis_close(d->vb); d->vb = NULL; } if (d->aac) { AudioConverterDispose(d->aac); d->aac = NULL; } d->aac_out_rate = 0; if (d->avc) { mavc_free(d->avc); d->avc = NULL; } }
 void dm_host_helper_qos(qos_class_t q);   // hle_thread.c
 static void *md_worker(void *arg) {
     mdec_t *d = arg;
@@ -701,6 +793,7 @@ static void *md_worker(void *arg) {
             d->jgot = d->type == MD_TYPE_AVC ? md_avc(d, d->jp, d->jn, d->jslot, job == MDJ_TAKE) : d->type == MD_TYPE_VORBIS ? md_vorbis(d, d->jp, d->jn, d->jslot) :
                       d->type == MD_TYPE_AAC ? md_aac(d, d->jp, d->jn, d->jslot) : md_vpx(d, d->jp, d->jn, d->jslot);
             uint64_t dt = now_ns() - t0; d->dec_n++; d->dec_ns += dt; if (dt > d->dec_max) d->dec_max = dt;
+            atomic_store_explicit(&d->dec_last, dt, memory_order_relaxed);
         }
         else md_close(d);
         dm_host_mutex_lock(&d->wmu);
@@ -907,11 +1000,15 @@ HLE_FORCE("_ZN5movie7DecoderD0Ev", "movie decoder deleting destructor: frees the
 HLE_FORCE("_ZN5movie7Decoder9ConfigureEPNS_9MediaDataE", "movie decoder configure", int, h_movie_Configure, void *self, void *md) {
     mdec_t *d = md_of(self); if (!d) return 0x1000;
     if (MD_AUDIO(d)) {   // codec-specific data as Android's MediaCodec takes it: Vorbis csd-0 = identification header, csd-1 = setup header; AAC csd-0 = AudioSpecificConfig
+        if (md) { for (int k = 0; k < 2; k++) { free(d->vhdr[k]); d->vhdr[k] = NULL; d->vhdr_n[k] = 0; } d->aac_out_rate = 0; }
         for (int k = 0; k < 2 && md; k++) { void *b = NULL; char key[8]; snprintf(key, sizeof key, "csd-%d", k);
-            if (md_g_find_buf(md, key, &b) && b && md_g_data(b) && md_g_size(b)) { size_t n = md_g_size(b); free(d->vhdr[k]); d->vhdr[k] = malloc(n); memcpy(d->vhdr[k], md_g_data(b), n); d->vhdr_n[k] = (int)n; } }
+            if (md_g_find_buf(md, key, &b) && b && md_g_data(b) && md_g_size(b)) { size_t n = md_g_size(b); d->vhdr[k] = malloc(n); memcpy(d->vhdr[k], md_g_data(b), n); d->vhdr_n[k] = (int)n; } }
+        void *eb = NULL; const uint8_t *asc = NULL; int an = 0;   // AAC without csd-0: the configuration from "esds" (Pikmin 3 Deluxe passes its demuxer's format, which has only that)
+        if (d->type == MD_TYPE_AAC && md && !d->vhdr_n[0] && md_g_find_buf(md, "esds", &eb) && eb && md_g_data(eb) && md_g_size(eb)
+            && (an = esds_asc(md_g_data(eb), md_g_size(eb), &asc)) > 0) { d->vhdr[0] = malloc((size_t)an); memcpy(d->vhdr[0], asc, (size_t)an); d->vhdr_n[0] = an; }
         int ch = 0, rate = 0; if (md) { md_g_find_i32(md, "channel-count", &ch); md_g_find_i32(md, "sample-rate", &rate); }
         if (ch > 0) d->ch = ch; if (rate > 0) d->rate = rate;
-        MD_TRACE(d, 0, "Configure (%s): %d channels %d Hz, headers %d + %d bytes", d->type == MD_TYPE_AAC ? "AAC" : "Vorbis", ch, rate, d->vhdr_n[0], d->vhdr_n[1]);
+        MD_TRACE(d, 0, "Configure (%s): %d channels %d Hz, headers %d + %d bytes%s", d->type == MD_TYPE_AAC ? "AAC" : "Vorbis", ch, rate, d->vhdr_n[0], d->vhdr_n[1], an > 0 ? " (from esds)" : "");
         return 0;
     }
     if (d->type == MD_TYPE_AVC && md) {   // SPS / PPS: csd-0 / csd-1 (Annex B, as Android's MediaCodec takes them) or, from this SDK's MP4 demuxer (Super Mario Odyssey), "avcc" = the avcC box
@@ -1089,18 +1186,26 @@ HLE_FORCE("_ZN5movie7Decoder24AcquireOutputBufferIndexEPiPlPjS1_", "movie decode
     }
     pthread_mutex_unlock(&d->mu);
     if (!r && !MD_AUDIO(d)) {
-        dm_movie_picture(d, "nn::movie", *pts * 1000, 30);   // its times are in µs
+        dm_movie_picture(d, "nn::movie", *pts * 1000, 30, *left ? 0 : atomic_load_explicit(&d->dec_last, memory_order_relaxed));   // its times are in µs
         // Deferred notifications coalesce. A client taking one output per event still needs a wake for the rest of the batch.
         if (*left) md_pump_ev(d, 1);
     }
     if (!r) MD_TRACE(d, 8, "AcquireOutputBufferIndex → index %d time %lld flags %#x left %d", *idx, (long long)*pts, *flags, *left);
     return r;
 }
+// The rate of the PCM handed out: AAC's decoded rate (the SBR rate for HE-AAC, which may be known from the configuration before the decoder opens), else the stream's
+static int md_out_rate(const mdec_t *d) {
+    if (d->type == MD_TYPE_AAC) {
+        if (d->aac_out_rate > 0) return d->aac_out_rate;
+        int xr = 0; if (d->vhdr_n[0] && aac_asc_sbr(d->vhdr[0], d->vhdr_n[0], &xr) && xr > 0) return xr;
+    }
+    return d->rate > 0 ? d->rate : 48000;
+}
 static void md_format(mdec_t *d, void *md) {
     // MediaCodec's decoded output identifies its media type. Halley uses
     // this key to select the fields that give the dimensions of its texture.
     if (G.set_str) md_g_set_str(md, "mime", MD_AUDIO(d) ? "audio/raw" : "video/raw");
-    if (MD_AUDIO(d)) { md_g_set_i32(md, "channel-count", d->ch > 0 ? d->ch : 2); md_g_set_i32(md, "sample-rate", d->rate > 0 ? d->rate : 48000); return; }
+    if (MD_AUDIO(d)) { md_g_set_i32(md, "channel-count", d->ch > 0 ? d->ch : 2); md_g_set_i32(md, "sample-rate", md_out_rate(d)); return; }
     int w, h, stride, slice; md_dims(d, &w, &h, &stride, &slice);
     md_g_set_i32(md, "width", w); md_g_set_i32(md, "height", h);
     md_g_set_rect(md, "crop", 0, 0, w - 1, h - 1);
@@ -1138,12 +1243,12 @@ HLE_FORCE("_ZN5movie7Decoder21GetOutputBufferFormatEiPNS_9MediaDataE", "movie de
 HLE_FORCE("_ZN5movie7Decoder19GetOutputBufferSizeEPiS1_", "movie decoder: output buffer size (one NV12 frame)", int, h_movie_OutSize, void *self, int *size, int *mode) {
     mdec_t *d = md_of(self); if (!d) return 0x1000;
     if (!size || !mode) return 0x100b;
-    // AAC: one frame, 1024 samples per channel (2048 with SBR, object type 5 or 29 in the AudioSpecificConfig), which is what each output holds. Mario vs. Donkey Kong's player
+    // AAC: one frame, 1024 samples per channel (2048 with SBR: object type 5 or 29, or the backward-compatible extension, in the AudioSpecificConfig), which is what each output holds. Mario vs. Donkey Kong's player
     // (1.0.1) makes its AudioOut buffers this size, decodes into them and appends each whole, advancing its audio clock by size / 4 samples (main+0xe92a74): with the 128 KB
     // of a Vorbis bound every 4 KB AAC frame was played as 0.68 s, the clock crawled, the player stopped taking audio and the opening movie froze on its first second.
     // Vorbis packets vary in length (a long block gives far more than a short one), so its outputs stay at the bound
     if (MD_AUDIO(d)) {
-        int sbr = d->vhdr_n[0] > 0 && ((d->vhdr[0][0] >> 3) == 5 || (d->vhdr[0][0] >> 3) == 29);
+        int xr = 0, sbr = d->vhdr_n[0] > 0 && aac_asc_sbr(d->vhdr[0], d->vhdr_n[0], &xr);   // explicit or backward-compatible signalling
         // The SDK's PCM16 capacity is 4096 bytes per channel (DecoderImpl::GetOutputBufferSize).
         // Halley's movie player allocates half that capacity for one LC frame. Keep the
         // frame-sized answer for clients such as Mario vs. Donkey Kong that append the

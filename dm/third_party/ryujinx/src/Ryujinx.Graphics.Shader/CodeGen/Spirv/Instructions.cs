@@ -55,6 +55,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             Add(Instruction.BitwiseOr,                GenerateBitwiseOr);
             Add(Instruction.Call,                     GenerateCall);
             Add(Instruction.RayQueryTrace,            GenerateRayQueryTrace);
+            Add(Instruction.TtuStep,                  GenerateTtuStep);
             Add(Instruction.Ceiling,                  GenerateCeiling);
             Add(Instruction.Clamp,                    GenerateClamp);
             Add(Instruction.ClampU32,                 GenerateClampU32);
@@ -134,6 +135,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             Add(Instruction.ShuffleXor,               GenerateShuffleXor);
             Add(Instruction.Sine,                     GenerateSine);
             Add(Instruction.HyperbolicTangent,        GenerateHyperbolicTangent);
+            Add(Instruction.QuadBroadcast,            GenerateQuadBroadcast);
+            Add(Instruction.QuadSwap,                 GenerateQuadSwap);
             Add(Instruction.SquareRoot,               GenerateSquareRoot);
             Add(Instruction.Store,                    GenerateStore);
             Add(Instruction.Subtract,                 GenerateSubtract);
@@ -728,7 +731,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             // first; dmsh_atomic.wide_atomics turns that pair into one texture2d<ulong>::atomic_max / atomic_min on the RG32Uint texture and fails the shader on any other
             // access of the image. The pair is only ever a marker: it never runs as two 32-bit atomics. After uncraftablexd's PR #1801
             bool wide = bounded && texOp.Format == TextureFormat.R32G32Uint;
-            if (wide && (declaration.IsIndexed || !texOp.Flags.HasFlag(TextureFlags.AtomicDiscardResult) ||
+            if (wide && (!texOp.Flags.HasFlag(TextureFlags.AtomicDiscardResult) ||
                 ((texOp.Flags & TextureFlags.AtomicMask) != TextureFlags.Minimum && (texOp.Flags & TextureFlags.AtomicMask) != TextureFlags.Maximum) ||
                 texOp.Type == SamplerType.TextureBuffer))
             {
@@ -1297,6 +1300,32 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             return new OperationResult(AggregateType.FP32, result);
         }
 
+        // nxnative: quad ops. The lane / direction source is a constant (SPIR-V requires it); the capability is declared only by a
+        // shader that uses one, like Float16 in GenerateHalfFusedMultiplyAdd, so every other shader's SPIR-V is unchanged.
+        private static OperationResult GenerateQuadBroadcast(CodeGenContext context, AstOperation operation)
+        {
+            context.AddCapability(Capability.GroupNonUniformQuad);
+
+            SpvInstruction value = context.GetFP32(operation.GetSource(0));
+            SpvInstruction index = context.GetU32(operation.GetSource(1));
+
+            SpvInstruction result = context.GroupNonUniformQuadBroadcast(context.TypeFP32(), context.Constant(context.TypeU32(), (int)Scope.Subgroup), value, index);
+
+            return new OperationResult(AggregateType.FP32, result);
+        }
+
+        private static OperationResult GenerateQuadSwap(CodeGenContext context, AstOperation operation)
+        {
+            context.AddCapability(Capability.GroupNonUniformQuad);
+
+            SpvInstruction value = context.GetFP32(operation.GetSource(0));
+            SpvInstruction direction = context.GetU32(operation.GetSource(1));
+
+            SpvInstruction result = context.GroupNonUniformQuadSwap(context.TypeFP32(), context.Constant(context.TypeU32(), (int)Scope.Subgroup), value, direction);
+
+            return new OperationResult(AggregateType.FP32, result);
+        }
+
         private static OperationResult GenerateSine(CodeGenContext context, AstOperation operation)
         {
             return GenerateUnary(context, operation, context.Delegates.GlslSin, null);
@@ -1436,9 +1465,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             {
                 SpvInstruction u32 = context.TypeU32();
                 SpvInstruction x = context.CompositeExtract(context.TypeS32(), pCoords, 0);
-                SpvInstruction y = context.CompositeExtract(context.TypeS32(), pCoords, 1);
-                SpvInstruction linear = context.BitwiseOr(u32, context.Bitcast(u32, x), context.ShiftLeftLogical(u32, context.Bitcast(u32, y), context.Constant(u32, 14)));
-                SpvInstruction moved = context.Bitcast(u32, BiasBufferImageCoordinate(context, texOp, context.Bitcast(context.TypeS32(), linear)));
+                SpvInstruction linear = context.Bitcast(u32, x);
+                SpvInstruction moved = context.Bitcast(u32, BiasBufferImageCoordinate(context, texOp, x));
                 if (BufferBias(context, texOp, true) is SpvInstruction width)
                 {
                     SpvInstruction valid = context.LogicalOr(context.TypeBool(), context.IEqual(context.TypeBool(), width, context.Constant(u32, 0)), context.ULessThan(context.TypeBool(), linear, width));
@@ -1720,6 +1748,41 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             return new OperationResult(swizzledResultType, result);
         }
 
+        private static SpvInstruction GenerateQueryImageLoad(CodeGenContext context, AstTextureOperation texOp, SamplerDeclaration declaration, ref int srcIndex)
+        {
+            if (texOp.IsSeparate)
+            {
+                SpvInstruction image = declaration.Image;
+                bool imageIndexed = declaration.IsIndexed;
+
+                if (imageIndexed)
+                {
+                    SpvInstruction textureIndex = context.Get(AggregateType.S32, texOp.GetSource(srcIndex++));
+
+                    image = context.AccessChain(declaration.SampledImagePointerType, image, textureIndex);
+                    MarkNonUniform(context, image);
+                }
+
+                image = context.Load(declaration.ImageType, image);
+                if (imageIndexed)
+                {
+                    MarkNonUniform(context, image);
+                }
+
+                SamplerDeclaration samplerDeclaration = context.Samplers[texOp.GetSamplerSetAndBinding()];
+                if (samplerDeclaration.IsIndexed)
+                {
+                    srcIndex++;
+                }
+
+                return image;
+            }
+
+            SpvInstruction sampled = GenerateSampledImageLoad(context, texOp, declaration, ref srcIndex);
+
+            return context.Image(declaration.ImageType, sampled);
+        }
+
         private static OperationResult GenerateTextureQuerySamples(CodeGenContext context, AstOperation operation)
         {
             AstTextureOperation texOp = (AstTextureOperation)operation;
@@ -1727,9 +1790,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             int srcIndex = 0;
 
             SamplerDeclaration declaration = context.Samplers[texOp.GetTextureSetAndBinding()];
-            SpvInstruction image = GenerateSampledImageLoad(context, texOp, declaration, ref srcIndex);
-
-            image = context.Image(declaration.ImageType, image);
+            SpvInstruction image = GenerateQueryImageLoad(context, texOp, declaration, ref srcIndex);
 
             SpvInstruction result = context.ImageQuerySamples(context.TypeS32(), image);
 
@@ -1743,9 +1804,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             int srcIndex = 0;
 
             SamplerDeclaration declaration = context.Samplers[texOp.GetTextureSetAndBinding()];
-            SpvInstruction image = GenerateSampledImageLoad(context, texOp, declaration, ref srcIndex);
-
-            image = context.Image(declaration.ImageType, image);
+            SpvInstruction image = GenerateQueryImageLoad(context, texOp, declaration, ref srcIndex);
 
             if (texOp.Index == 3)
             {

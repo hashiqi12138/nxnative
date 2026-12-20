@@ -23,7 +23,7 @@ from unittest.mock import patch
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
 from nso_asm import ADRP, ADDI, B, NOP
-from nso_match import Image, MatchError, resolve, validate
+from nso_match import Image, MatchError, locator_searches, resolve, validate
 
 MOV = 0xaa1703e0  # mov x0, x23
 ADD = 0x914012e0  # add x0, x23, #0x4000
@@ -100,6 +100,14 @@ class Matching(unittest.TestCase):
     def setUp(self):
         self.original = image({0x100: caller(0x100, 0x500), 0x500: [0xd2800020, RET]})
         self.rule = Image(self.original, 0x2000).recipe(0x108, 'e00317aa', 'e0124091', 'heap')
+
+    def test_locator_searches(self):
+        module = SimpleNamespace(image=b'\xff' + bytes(23), text_end=20, functions={12: 20, 4: 8})
+        fn_of, scan_words = locator_searches(module)
+        # The first byte match is unaligned. Aligned matches overlap, including one in the unwind gap.
+        self.assertEqual(scan_words((0, 0)), [4, 8, 12])
+        self.assertEqual([fn_of(pc) for pc in (0, 4, 8, 12, 16, 20)],
+                         [None, (4, 8), None, (12, 20), (12, 20), None])
 
     def test_relocated_function_callee_and_data_addresses(self):
         new = image({0x800: caller(0x800, 0x1200, 0x2980), 0x1200: [0xd2800020, RET]})
@@ -552,6 +560,125 @@ class Matching(unittest.TestCase):
             self.assertIsNone(locate_stub(bad_img, 0x2000, [rule], messages.append))
             self.assertIn(why, messages[0])
 
+    def test_totk_screen_pick_finalization(self):
+        # Tears of the Kingdom's structural screen-pick finalization stub matches both default and reallocated registers and fails closed on broken assumptions.
+        from nso_asm import ADRP, ADDI, LDRX, STRX
+        from nso_match import locate_stubs
+        spec = importlib.util.spec_from_file_location('totk_patches', TOOLS.parent / 'games/0100F2C0115B6000/patches.py'); assert spec and spec.loader
+        totk = importlib.util.module_from_spec(spec); spec.loader.exec_module(totk)
+        rule, = totk.MATCH_STUBS['main']
+
+        def build(*, mc_m=9, mc_f=8, mu_m=8, mu_f=9, gmc_s=0, gmc_d=8, mu_global=0x3020, mc_branch_bhs=False, drop_mu=False, bad_gmc_skip=False, dup_mc=False):
+            mc_at, mu_at, gmc_at = 0x100, 0x300, 0x500
+            mc_global = 0x3020
+
+            def make_mc(at):
+                a, b_reg, c_reg = 11, 10, 12
+                # loop at +0..+24 (6 insns + b.ne -24), adrp+add+ldr+ldr+cmp+b.hs+mov w0,#1+ret, wait_bb at +60
+                loop = [
+                    0xf8408400 | (b_reg << 5) | a,                       # ldr xA, [xB], #8
+                    0xf9400000 | (a << 5) | a,                           # ldr xA, [xA]
+                    0xb9401800 | (a << 5) | a,                           # ldr wA, [xA, #0x18]
+                    0x6b00001f | (a << 16) | (mc_m << 5),                # cmp wM, wA
+                    0x1a808000 | (a << 16) | (mc_m << 5) | mc_m,         # csel wM, wM, wA, hi
+                    0xf1002000 | (c_reg << 5) | c_reg,                   # subs xC, xC, #8
+                    0x54ffff41,                                          # b.ne -24
+                ]
+                adrp_pc = at + len(loop) * 4
+                tail = [
+                    ADRP(mc_f, adrp_pc, mc_global),
+                    ADDI(mc_f, mc_f, mc_global & 0xfff),
+                    LDRX(mc_f, mc_f, 0),                                 # ldr xF, [xF]
+                    0xb9400c00 | (mc_f << 5) | mc_f,                     # ldr wF, [xF, #0xc]
+                    0x6b00001f | (mc_f << 16) | (mc_m << 5),             # cmp wM, wF  (+44)
+                    0x54000062,                                          # b.hs +12 -> wait_bb (+48 -> +60)
+                    0x52800020,                                          # mov w0, #1 (+52)
+                    RET,                                                 # ret (+56)
+                    0x2a1f03e0,                                          # wait_bb: mov w0, wzr (+60)
+                    B(at + 64, at + 48) if mc_branch_bhs else RET,       # optional bad branch onto b.hs
+                ]
+                return loop + tail
+
+            def make_mu(at):
+                if drop_mu: return [NOP, RET]
+                a, b_reg, c_reg = 11, 10, 12
+                loop = [
+                    0xf8408400 | (b_reg << 5) | a,
+                    0xf9400000 | (a << 5) | a,
+                    0xb9401800 | (a << 5) | a,
+                    0x6b00001f | (a << 16) | (mu_m << 5),
+                    0x1a808000 | (a << 16) | (mu_m << 5) | mu_m,
+                    0xf1002000 | (c_reg << 5) | c_reg,
+                    0x54ffff41,
+                    B(at + 28, at + 36),                                 # internal b over zero-case
+                    0x2a1f03e0 | mu_m,                                   # mov wM, wzr
+                ]
+                adrp_pc = at + len(loop) * 4
+                return loop + [
+                    ADRP(mu_f, adrp_pc, mu_global),
+                    ADDI(mu_f, mu_f, mu_global & 0xfff),
+                    LDRX(mu_f, mu_f, 0),
+                    0xb9400c00 | (mu_f << 5) | mu_f,
+                    0x6b00001f | (mu_f << 16) | (mu_m << 5),             # cmp wM, wF
+                    0x1a9f27e0,                                          # cset w0, lo
+                    RET,
+                ]
+
+            def make_gmc(at):
+                g_reg, a_reg, b_reg = 7, 9, 10
+                # skip target at +0: ldr xD, [xS, #0x18]; ret; guard at +8..+48
+                cbz_imm = -3                                             # +12 -> +0
+                bne_imm = (-8 if bad_gmc_skip else -9)                   # +36 -> +0 (or +4 when bad)
+                return [
+                    LDRX(gmc_d, gmc_s, 3),                               # +0 skip: ldr xD, [xS, #0x18]
+                    RET,                                                 # +4
+                    0xf9400400 | (g_reg << 5) | a_reg,                   # +8  ldr xA, [xG, #8]
+                    0xb4000000 | ((cbz_imm & 0x7ffff) << 5) | a_reg,     # +12 cbz xA, skip (+0)
+                    0xf9400000 | (a_reg << 5) | a_reg,                   # +16 ldr xA, [xA]
+                    0xf240001f | (a_reg << 5),                           # +20 tst xA, #1
+                    0xf9400c00 | (gmc_s << 5) | b_reg,                   # +24 ldr xB, [xS, #0x18]
+                    0x9a9f0000 | (a_reg << 5) | a_reg,                   # +28 csel xA, xA, xzr, eq
+                    0xeb00001f | (a_reg << 16) | (b_reg << 5),           # +32 cmp xB, xA
+                    0x54000001 | ((bne_imm & 0x7ffff) << 5),             # +36 b.ne skip (+0)
+                    0x2a1f03e0,                                          # +40 mov w0, wzr
+                    0x3900001f | (g_reg << 5),                           # +44 strb wzr, [xG]
+                    RET,                                                 # +48
+                ]
+
+            fns = {mc_at: make_mc(mc_at), mu_at: make_mu(mu_at), gmc_at: make_gmc(gmc_at)}
+            if dup_mc: fns[0x700] = make_mc(0x700)
+            return image(fns)
+
+        for img, want_words in (
+            (build(), (0x34000069, 0x31000929, 0x340000a8, 0x31000908, LDRX(8, 0, 4), STRX(31, 8, 0))),
+            (build(mc_m=13, mc_f=14, mu_m=15, mu_f=16, gmc_s=19, gmc_d=20),
+             (0x3400006d, 0x310009ad, 0x340000af, 0x310009ef, LDRX(20, 19, 4), STRX(31, 20, 0))),
+        ):
+            matches = locate_stubs(img, 0x2000, [rule], lambda _: None)
+            self.assertEqual(len(matches), 1)
+            _, start, others, found = matches[0]
+            self.assertEqual((start, others['model unit render finished'], others['game model controller try finalize']), (0x100, 0x300, 0x500))
+            emitted, puts, pos = [], [], [0x10000]
+            def _emit(w, emitted=emitted, pos=pos): emitted.append(w); pos[0] += 4
+            def _site(off, orig, img=img): self.assertEqual(img[off:off + len(bytes.fromhex(orig))].hex(), orig)
+            def _put(off, words, why, puts=puts): puts.append((off, words))
+            def _here(pos=pos): return pos[0]
+            ctx = SimpleNamespace(here=_here, emit=_emit, site=_site, put=_put, base=start, others=others, found=found)
+            totk.stub_screen_pick_finalization(ctx)
+            self.assertEqual(len(puts), 3)
+            for w in want_words: self.assertIn(w, emitted)
+
+        for bad_img, why in (
+            (build(mu_global=0x3040), 'gsys frame counter global mismatch'),
+            (build(mc_branch_bhs=True), 'ModelComponent::tryFinalize'),
+            (build(drop_mu=True), 'ModelUnit::isRenderFinished'),
+            (build(bad_gmc_skip=True), 'GameModelController::tryFinalize'),
+            (build(dup_mc=True), 'ModelComponent::tryFinalize'),
+        ):
+            messages = []
+            self.assertEqual(locate_stubs(bad_img, 0x2000, [rule], messages.append), [])
+            self.assertIn(why, messages[0])
+
     def test_zero_site_frame_step_clears_state_page(self):
         # When an all-or-nothing MATCH_FRAME_STEP stub returns without installing any site (missing companion function), patch_nso.py must not emit FPS_STATE_OFF.
         import subprocess
@@ -581,7 +708,7 @@ class Matching(unittest.TestCase):
                 'def renderer(ctx):\n'
                 '    if ctx.state:\n'
                 '        ctx.render_scale = 1\n'
-                '        ctx.capabilities.add("SCREEN_ASPECT")\n'
+                '        ctx.capabilities.add("DYNAMIC_RESOLUTION")\n'
                 f'STUBS = {{{build_id!r}: renderer}}\n'
             )
             out = root / 'out'; out.mkdir()
@@ -591,7 +718,7 @@ class Matching(unittest.TestCase):
             fixups = (out / 'main.fixups.tsv').read_text()
             self.assertNotIn('FPS_STATE_OFF', fixups)
             self.assertNotIn('RENDER_SCALE', fixups)
-            self.assertNotIn('SCREEN_ASPECT', fixups)
+            self.assertNotIn('DYNAMIC_RESOLUTION', fixups)
             self.assertIn('[RED] frame step', r.stdout + r.stderr)
 
     def test_profile_match_stubs_runs_multiple_named_groups(self):
@@ -1125,6 +1252,49 @@ class Patches(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 validate(bad_rule)
+
+    def test_image_shares_lazy_text_view(self):
+        from nso_match import Function, locate_stub, locate_stubs
+        img = image({0x200: [MOV, RET], 0x300: [MOV, RET]})
+        mod = Image(img, 0x2000)
+        self.assertIsNone(mod._text)
+        fn1 = Function(mod, 0x200, [])
+        fn2 = Function(mod, 0x300, [])
+        # Constructing Function does not force a full .text copy until accessed.
+        self.assertIsNone(mod._text)
+        self.assertIs(fn1.text, mod.text)
+        self.assertIs(fn2.text, mod.text)
+        self.assertIs(fn1.text.obj, fn2.text.obj)
+        # Reusing an Image across resolve / locate_stub / locate_stubs shares mod._text.
+        got = resolve(mod, 0x2000, [{'name': 'located cut', 'locate': lambda m: (0x200, [(0, 'e00317aa', 'e0031faa', 'clear')])}], lambda _: None)
+        self.assertEqual([c[:3] for c in got], [(0x200, 'e00317aa', 'e0031faa')])
+        fs = locate_stub(mod, 0x2000, [{'name': 'step', 'locate': lambda m: (0x200, 'ok'), 'stub': lambda ctx: None, 'reviewed': ['ok']}], lambda _: None)
+        assert fs is not None
+        self.assertEqual(fs[1:], (0x200, {}, 'ok'))
+        st = locate_stubs(mod, 0x2000, [{'name': 'stub', 'locate': lambda m: (0x300, 'ok'), 'stub': lambda ctx: None, 'reviewed': ['ok']}], lambda _: None)
+        self.assertEqual(st[0][1:], (0x300, {}, 'ok'))
+        # Test helpers built via Image.__new__(Image) or duck-typed mocks lazily expose .text.
+        bare = Image.__new__(Image)
+        bare.image, bare.text_end, bare.functions = img, 0x2000, {0x200: 0x208}
+        self.assertEqual(Function(bare, 0x200, []).text[0x200 // 4], MOV)
+        mock = SimpleNamespace(image=img, text_end=0x2000, functions={0x200: 0x208})
+        self.assertEqual(Function(mock, 0x200, []).text[0x200 // 4], MOV)
+
+    def test_dynamic_multiword_cuts_refuse_interior_branch(self):
+        # Structural locate and calls multi-word cuts reject an interior branch target even when fps_60 is False.
+        b_to_mid = ((0x208 - 0x200) // 4) & 0x3ffffff | 0x14000000   # b 0x208 (interior of 0x204..0x20c cut)
+        img = image({0x200: [b_to_mid, MOV, NOP, RET]})
+        loc_rule = {'name': 'located 2w', 'locate': lambda m: (0x200, [(4, 'e00317aa1f2003d5', '1f2003d51f2003d5', 'two words')])}
+        with self.assertRaisesRegex(MatchError, 'branch targets interior of cut'):
+            Image(img, 0x2000).match_patch(loc_rule)
+        # Fingerprint-matched multi-word rules without fps_60 hash internal branches and may still span adjacent blocks.
+        fp_rule = Image(img, 0x2000).patch_recipe([(0x204, 'e00317aa1f2003d5', '1f2003d51f2003d5', 'two words')], 'fp 2w')
+        self.assertEqual([c[0] for c in Image(img, 0x2000).match_patch(fp_rule)], [0x204])
+        # Direct calls + find multi-word cut refuses interior branches as well.
+        calls_img = image_with(imported('_ZN1a1fEv'), 0x200, [B(0x200, 0x1800) | 0x80000000, B(0x204, 0x20c), MOV, NOP, RET])
+        calls_rule = {'name': 'calls 2w', 'calls': '_ZN1a1fEv', 'find': lambda fn: [(8, 'e00317aa1f2003d5', '1f2003d51f2003d5', 'two words')]}
+        with self.assertRaisesRegex(MatchError, 'branch targets interior of cut'):
+            Image(calls_img, 0x2000).match_patch(calls_rule)
 
 
 if __name__ == '__main__': unittest.main()

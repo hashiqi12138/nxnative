@@ -67,7 +67,7 @@ def write_nup(path, packages, *, update_flags=0, raw_romfs=False, program_exefs=
         return t
     recs = []
     for kind, tid, ver, tree, meta in packages:
-        t = {k: v if k == 'exefs' or raw_romfs else nest(v) for k, v in tree.items()}
+        t = {k: nest(v) if k == 'romfs' and not raw_romfs else v for k, v in tree.items()}
         root = walk('', t)
         sub = {n: s[1] for n, s in zip(sorted(t), slots[dirs[root][1]:dirs[root][1] + dirs[root][2]])}
         if program_exefs is not None and 'program' in sub:
@@ -445,6 +445,55 @@ class Lz4b(Base):
                     n.read(idx)
 
 
+def trailing_toc(path):
+    """A NUP from write_nup rewritten with its TOC after the data, as The Witcher 3's LZ4B NUP has it: the data stays where it was, the TOC moves to the end
+    (16-aligned), and 0x38 / 0x40 hold the file's length and the sum of its files' sizes instead of blob_offset and file_size. Returns the TOC's new offset."""
+    b = bytearray(Path(path).read_bytes())
+    toc_off, toc_size = struct.unpack_from('<QQ', b, 0x08)
+    toc = bytes(b[toc_off:toc_off + toc_size])
+    b[toc_off:toc_off + toc_size] = bytes(toc_size)
+    new_off = (len(b) + 15) // 16 * 16
+    b += bytes(new_off - len(b)) + toc
+    _, npkg, ndirs, nfiles, _, _, _ = pack_nup.TOC.unpack_from(toc)
+    files_at = pack_nup.TOC.size + npkg * pack_nup.PKG.size + ndirs * pack_nup.DIR.size
+    sizes = sum(struct.unpack_from('<Q', toc, files_at + i * pack_nup.FILE.size + 8)[0] for i in range(nfiles))
+    struct.pack_into('<Q', b, 0x08, new_off)
+    struct.pack_into('<QQ', b, 0x38, len(b), sizes)
+    Path(path).write_bytes(b)
+    return new_off
+
+
+class TrailingToc(Base):   # a TOC written after the data: SPEC v1 puts it at the header's end, the producer of The Witcher 3 (Switch 2) NUP put it last
+    def test_reads_as_the_spec_layout(self):
+        n = self.open(); want = ([(f[0], f[1], f[2]) for f in n.files], [n.read(i) for i, f in enumerate(n.files)]); n.close()
+        trailing_toc(self.path)
+        n = self.open()
+        self.assertEqual(([(f[0], f[1], f[2]) for f in n.files], [n.read(i) for i, f in enumerate(n.files)]), want)
+        app, base, vers, dlc = pack_nup.scan(n)
+        self.assertEqual((app, base.kind, sorted(vers), sorted(dlc)), (TID, 0, [VER], [TID + 0x1001]))
+        self.assertEqual(pack_nup.verify(n, say=lambda _: None), 0)
+
+    def test_cut_or_extended_copy_refused(self):
+        trailing_toc(self.path); b = self.path.read_bytes()
+        for damaged in (b[:-1], b + b'\0' * 16):
+            self.path.write_bytes(damaged)
+            with self.subTest(size=len(damaged)), self.assertRaisesRegex(pack_nup.Error, 'table of contents ends at'): pack_nup.Nup(self.path)
+
+    def test_extent_into_the_toc_refused(self):
+        toc_off = trailing_toc(self.path)
+        n = self.open(); i = next(i for i, f in enumerate(n.files) if f[1])
+        at = toc_off + pack_nup.TOC.size + len(n.packages) * pack_nup.PKG.size + n.ndirs * pack_nup.DIR.size + i * pack_nup.FILE.size; n.close()
+        b = bytearray(self.path.read_bytes())
+        toc_size = struct.unpack_from('<Q', b, 0x10)[0]
+        struct.pack_into('<Q', b, at + 0x10, toc_off)   # the extent now starts at the TOC
+        b[0x18:0x38] = hashlib.sha256(bytes(b[toc_off:toc_off + toc_size])).digest(); self.path.write_bytes(b)
+        with self.assertRaisesRegex(pack_nup.Error, 'out of bounds'): pack_nup.Nup(self.path)
+
+    def test_toc_inside_the_header_refused(self):
+        b = bytearray(self.path.read_bytes()); struct.pack_into('<Q', b, 0x08, 0x40); self.path.write_bytes(b)
+        with self.assertRaisesRegex(pack_nup.Error, 'unsupported NUP header'): pack_nup.Nup(self.path)
+
+
 NEW = 0x0400000000123000   # a title no profile has
 
 
@@ -585,6 +634,28 @@ class ImageReuse(Base):
 
 
 class Pack(Base):
+    def test_package_root_control_supplies_scan_ids_and_extracted_version(self):
+        control = bytearray(control_nacp('Test Game', '', '3.0.0'))
+        struct.pack_into('<I', control, 0x302C, 5)
+        struct.pack_into('<QQ', control, nacp.NACP_AOC_BASE, TID + 0x3000, TID)
+        tree = {**version(), 'control.nacp': bytes(control)}
+        write_nup(self.path, [(1, TID, VER, tree, shifted([(1, npdm(TID))])),
+                              (2, TID + 0x3001, 0, {'romfs': {'data': b'dlc'}}, b'')], update_flags=pack_nup.STANDALONE)
+        n = self.open(); app, base, updates, dlc = pack_nup.scan(n)
+        self.assertEqual(list(dlc), [n.aoc_base + 1])
+        pack_nup.pack_version(n, updates[VER], base, app, self.out(), say=lambda s: None)
+        path = self.out() / 'control.nacp'
+        self.assertEqual(nacp.display_version(path), '3.0.0')
+        self.assertEqual(nacp.languages(path), ['en-US', 'ja'])
+
+    def test_package_root_control_is_only_a_fallback(self):
+        root = control_nacp('Other', '', '2.0.0')
+        write_nup(self.path, [(0, TID, 0, {**version(), 'control.nacp': root}, META),
+                              (1, TID, VER, {**version(), 'control.nacp': b'short'}, b'')])
+        _, base, updates, _ = pack_nup.scan(self.open())
+        self.assertEqual(nacp.version_data(base.meta()[pack_nup.T_NACP]), '1.2.3')
+        self.assertNotIn(pack_nup.T_NACP, updates[VER].meta())
+
     def test_display_label_is_numeric_and_belongs_to_the_package(self):
         labels = [(b'1.1.1', '1.1.1'), (b'v1.8.0', '1.8.0'), (b'2.1', '2.1'), (b'4', '4'),
                   (b'', ''), (b'1.8.0 beta', ''), (b'1.2.3.4', ''), ('١.٢.٣'.encode(), ''),
@@ -1217,6 +1288,72 @@ class Programs(Base):
         app6, base6, _, _ = pack_nup.scan(self.open(), 6)
         self.assertEqual(app6, c6)
         self.assertEqual(base6.title_id, c6)
+
+    def test_program_of_starts_the_build_in_that_program(self):   # Super Mario Party Jamboree's cartridge: Jamboree TV (the Switch 2 program) names program 0, which starts first
+        write_nup(self.path, edition())
+        def load(tid):
+            if tid == f'{S2:016X}': return mock.Mock(get=lambda k, d='': f'{S1:016X}' if k == 'program_of' else d)
+            raise SystemExit(f'no profile {tid}')
+        with mock.patch.object(nsp.gamemod, 'load', side_effect=load):
+            got, fam = nsp.scan_nup(self.path); self.addCleanup(fam['nup'].close)
+            self.assertEqual((got, sorted(fam['nup'].siblings)), (S1, [1]))
+            got, fam = nsp.scan_nup(self.path, None, 1); self.addCleanup(fam['nup'].close)
+            self.assertEqual(got, S2)   # --program still picks either
+            got, fam = nsp.scan_nup(self.path, S2); self.addCleanup(fam['nup'].close)
+            self.assertEqual(got, S2)   # explicit --title-id for the Switch 2 program stays on S2 instead of flipping to S1 and failing
+            got, fam = nsp.scan_nup(self.path, S1); self.addCleanup(fam['nup'].close)
+            self.assertEqual(got, S1)
+        with mock.patch.object(nsp.gamemod, 'load', side_effect=SystemExit('no profile')):
+            got, fam = nsp.scan_nup(self.path); self.addCleanup(fam['nup'].close)
+            self.assertEqual(got, S2)   # without the key (Super Mario Bros. Wonder) the Switch 2 program, as before
+
+    @staticmethod
+    def jamboree_profiles(tid):   # the profiles of a game that starts in its Switch 1 program and packs the Switch 2 one beside it (Super Mario Party Jamboree)
+        keys = {f'{S1:016X}': {'programs': f'1={S2:016X}'}, f'{S2:016X}': {'program_of': f'{S1:016X}'}}
+        if tid not in keys: raise SystemExit(f'no profile {tid}')
+        return mock.Mock(get=lambda k, d='': keys[tid].get(k, d))
+
+    def test_program_packed_into_the_app_gets_no_copy_beside_the_other(self):   # each program of the app has its own RomFS; DM_PROGRAMS resolves sibling MountRom
+        write_nup(self.path, edition())
+        with mock.patch.object(nsp.gamemod, 'load', side_effect=self.jamboree_profiles), mock.patch.object(nsp, 'PROG', mock.Mock()):
+            for program, packed_with, app, apart, own in ((None, None, S1, {1}, 400 + 2), (1, S1, S2, {0}, 3)):
+                with self.subTest(program=program):
+                    got, fam = nsp.scan_nup(self.path, None, program, packed_with); n = fam['nup']; self.addCleanup(n.close)
+                    self.assertEqual((got, n.apart, pack_nup.romfs_bytes(n, fam['base'], fam['base'])), (app, apart, own))
+                    d = nsp.extract_nup(self.dir / f'ex{program}', 'v0', fam['base'], fam['base'], got, n)
+                    self.assertFalse((d / pack_nup.PROGRAMS).exists())
+            got, fam = nsp.scan_nup(self.path, None, 1); n = fam['nup']; self.addCleanup(n.close)   # the Switch 2 program packed alone, for bring-up: the copy stays
+            self.assertEqual(n.apart, set())
+            self.assertTrue((nsp.extract_nup(self.dir / 'alone', 'v0', fam['base'], fam['base'], got, n) / 'romfs_programs/0.img').is_file())
+
+    def test_app_takes_the_switch_2_programs_name_and_icon(self):   # the Switch 2 home menu shows the Switch 2 program's; the bundle ID stays program 0's
+        write_nup(self.path, edition(nacp=program_nacp() + tlv([(pack_nup.T_ICON, b'\xff\xd8 s2 icon')])))
+        with mock.patch.object(nsp.gamemod, 'load', side_effect=self.jamboree_profiles), mock.patch.object(nsp, 'nacp', nacp, create=True):   # main imports nacp
+            got, fam = nsp.scan_nup(self.path); self.addCleanup(fam['nup'].close)
+            d = nsp.edition_control(self.dir / 'w1', got, fam)
+            self.assertEqual((nacp.name(d / 'control.nacp'), (d / 'icon.jpg').read_bytes()), ('Test Game S2', b'\xff\xd8 s2 icon'))
+            self.assertEqual(nsp.extracted_app_name('', '', self.dir, self.dir, '', d), 'Test Game S2')
+            self.assertEqual(nsp.extracted_app_name('Mine', '', self.dir, self.dir, '', d), 'Mine')   # --app-name still wins
+        write_nup(self.path, edition())   # no icon of its own: the application's
+        with mock.patch.object(nsp.gamemod, 'load', side_effect=self.jamboree_profiles):
+            got, fam = nsp.scan_nup(self.path); self.addCleanup(fam['nup'].close)
+            d = nsp.edition_control(self.dir / 'w2', got, fam)
+            self.assertEqual((nacp.name(d / 'control.nacp'), (d / 'icon.jpg').read_bytes()), ('Test Game S2', b'\xff\xd8 icon'))
+        # An S2 update with no metadata of its own falls back to S2's base NACP (not S1's), and still gets the application icon fallback.
+        write_nup(self.path, edition(s2_updates=[(VER, 's2upd')]))
+        with mock.patch.object(nsp.gamemod, 'load', side_effect=self.jamboree_profiles):
+            got, fam = nsp.scan_nup(self.path); self.addCleanup(fam['nup'].close)
+            d = nsp.edition_control(self.dir / 'w2u', got, fam)
+            self.assertEqual((nacp.name(d / 'control.nacp'), (d / 'icon.jpg').read_bytes()), ('Test Game S2', b'\xff\xd8 icon'))
+        # If S2 has no NACP anywhere (e.g. a standalone S2 package without NACP), never fall back to program 0's Switch 1 NACP.
+        with mock.patch.object(nsp.gamemod, 'load', side_effect=self.jamboree_profiles):
+            got, fam = nsp.scan_nup(self.path); n = fam['nup']; self.addCleanup(n.close)
+            empty_s2 = mock.Mock(meta=lambda **kw: {})
+            n.siblings[1] = (S2, None, {VER: empty_s2})
+            self.assertIsNone(nsp.edition_control(self.dir / 'w_nonacp', got, fam))
+        with mock.patch.object(nsp.gamemod, 'load', side_effect=SystemExit('no profile')):   # without the profile's programs (Super Mario Bros. Wonder): nothing
+            got, fam = nsp.scan_nup(self.path, None, 0); self.addCleanup(fam['nup'].close)
+            self.assertIsNone(nsp.edition_control(self.dir / 'w3', got, fam))
 
     def test_script_reads_the_program_and_its_siblings(self):   # --program, --title-id (the program's or the application's), the survey's manifest, the disk estimate, the format check
         write_nup(self.path, edition(s1_updates=[(VER, 's1new')]))

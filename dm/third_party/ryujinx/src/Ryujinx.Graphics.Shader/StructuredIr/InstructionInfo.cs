@@ -121,6 +121,8 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             Add(Instruction.ShuffleXor,               AggregateType.FP32,   AggregateType.FP32,    AggregateType.U32);
             Add(Instruction.Sine,                     AggregateType.Scalar, AggregateType.Scalar);
             Add(Instruction.HyperbolicTangent,        AggregateType.Scalar, AggregateType.Scalar);
+            Add(Instruction.QuadBroadcast,            AggregateType.FP32,   AggregateType.FP32,    AggregateType.U32);
+            Add(Instruction.QuadSwap,                 AggregateType.FP32,   AggregateType.FP32,    AggregateType.U32);
             Add(Instruction.SquareRoot,               AggregateType.Scalar, AggregateType.Scalar);
             Add(Instruction.Store,                    AggregateType.Void);
             Add(Instruction.Subtract,                 AggregateType.Scalar, AggregateType.Scalar,  AggregateType.Scalar);
@@ -160,7 +162,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             {
                 return AggregateType.FP32;
             }
-            else if (inst is Instruction.Call or Instruction.Load or Instruction.Store or Instruction.RayQueryTrace || inst.IsAtomic())
+            else if (inst is Instruction.Call or Instruction.Load or Instruction.Store or Instruction.RayQueryTrace or Instruction.TtuStep || inst.IsAtomic())
             {
                 return AggregateType.S32;
             }
