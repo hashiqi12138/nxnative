@@ -1,6 +1,43 @@
 {
   "releases": [
     {
+      "version": "v0.8.0",
+      "date": "2026-12-20",
+      "sections": [
+        {
+          "key": "feat",
+          "title": "新特性",
+          "items": [
+            "[ohos] add UDP LAN auto-discovery and 3-step onboarding wizard"
+          ]
+        },
+        {
+          "key": "other",
+          "title": "工程与维护",
+          "items": [
+            "game: port Tomb Raider IV-VI Remastered 1.0.4",
+            "game: Richman 4 Fun profile, Unity 2021.3 v2 Shader layout, and Mac verification",
+            "game: register Boomerang Fu 1.4.0 and depth_mode zero",
+            "gfx/tests: update t_lazy_clear_order for deferred ORDER_PRIMITIVES and legacy mode",
+            "host/tests: wait for asynchronous OutputStream release notifications",
+            "gfx/nvn: skip single-tenant alias flushes, fold bindless clears, defer gmem_map, and extend dm_sb_fits",
+            "docs/rendering: note unmirrored built-in M5 fullscreen flicker (#4262)",
+            "nvn/alias: copy into 2D array and tail levels of compressed aliases",
+            "host/mac: open applet alerts above a floating game window (PR #4254)",
+            "packing/d3cpk: decode sub-block table, cut streams and XOR records",
+            "gfx/nvn: fix mdx OP_UPDATE_UB lookahead, indirect index hazards, and RO_R_MESH instancing",
+            "game: Back to the Dawn Switch 2 profile and opening Mac verification",
+            "gfx/nvn: enable lazy ShaderWrite for NVN2 lossless compression",
+            "host/nvn/chain: cut timed yield spin, defer ORDER_PRIMITIVES, trim proven shader guards",
+            "games/010023201421E000: port Atelier Firis DX 1.0.4 at 60 fps",
+            "game: Atelier Sophie: The Alchemist of the Mysterious Book DX (1.0.3)",
+            "ios/host: omit cross-process file locks on iOS (0xdead10cc)",
+            "fpslock/katana: support native MaxFPSType enum for 60 fps"
+          ]
+        }
+      ]
+    },
+    {
       "version": "v0.7.0",
       "date": "2026-12-20",
       "sections": [
@@ -16,8 +53,10 @@
           "key": "other",
           "title": "工程与维护",
           "items": [
+            "[release] prepare v0.7.0",
             "ohos: fix Ocarina of Time AV1 video rendering and 3D transition SPIR-V crash",
             "ohos: bring Ocarina of Time (0400486024DEC000) to rendered Title Screen and add route",
+            "[hap] update embedded changelog.json for v0.7.0",
             "games/04005550254B8000,gfx/nvn: port FATAL FRAME II: Crimson Butterfly REMAKE and add NVN2 DLSS builder getters",
             "games/0100C4C00E73E000: port Moving Out 1.0.6 at 60 fps",
             "gfx/nvn,tools/fps: radix gmem_map, structural Anvil 60 fps, and submission-scoped pool floor",
