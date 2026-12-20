@@ -92,16 +92,19 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Assassin's Creed The Ezio Collection](0100670014482000/README.md) | `0100670014482000` | 1.3 (partial Mac validation) | 11.4.3 | Ubisoft Scimitar / Anvil, Havok, Wwise, Bink | NVN | [60 fps target](0100670014482000/README.md#frame-rate), <!-- frame-rate-note --> [Revelations and The Lost Archive 60 fps target](0100670014482000/README.md#frame-rate) |
 | [Assassin's Creed The Rebel Collection](010044700DEB0000/README.md) | `010044700DEB0000` | 1.0.0 | 8.2.0 | Ubisoft Scimitar / Anvil, Havok, Wwise, Bink | NVN | [60 fps target](010044700DEB0000/README.md#frame-rate), <!-- frame-rate-note --> [Rogue 60 fps target](010044700DEB0001/README.md#frame-rate) |
 | [Atari 50: The Anniversary Celebration](010099801870E000/README.md) | `010099801870E000` | 1.0.11 (Mac, arcade Asteroids) | 20.5.14 | Digital Eclipse's Bakesale Engine | NVN | — |
+| [Atelier Firis: The Alchemist and the Mysterious Journey DX](010023201421E000/README.md) | `010023201421E000` | 1.0.4 (Mac opening verified) | 10.6.0 | Gust's engine on Koei Tecmo's KTGL | NVN | [60 fps target](010023201421E000/README.md#frame-rate) |
 | [Atelier Lydie & Suelle: The Alchemists and the Mysterious Paintings DX](01001A5014220000/README.md) | `01001A5014220000` | 1.0.3 (Mac opening verified) | 10.6.0 | Gust's engine on Koei Tecmo's KTGL | NVN | [60 fps target](01001A5014220000/README.md#frame-rate) |
 | [Atelier Ryza 2: Lost Legends & the Secret Fairy](01009A9012022000/README.md) | `01009A9012022000` | 1.0.7 | 9.6.0 | Gust's engine on Koei Tecmo's KTGL | NVN | — |
 | [Atelier Ryza 2: Lost Legends & the Secret Fairy DX](01004D5023B32000/README.md) | `01004D5023B32000` | 1.1.0 | 18.3.2 | Gust's engine on Koei Tecmo's KTGL | NVN | [60 fps target](01004D5023B32000/README.md#frame-rate) |
 | [Atelier Ryza 3: Alchemist of the End & the Secret Key](010095E018944000/README.md) | `010095E018944000` | 1.6.0 | 14.3.0 | Gust's engine on Koei Tecmo's KTGL | NVN | [60 fps target](010095E018944000/README.md#frame-rate-and-memory) |
 | [Atelier Ryza 3: Alchemist of the End & the Secret Key DX](0100A4C023B34000/README.md) | `0100A4C023B34000` | 1.1.0 (Mac opening verified) | 18.3.2 | Gust's engine on Koei Tecmo's KTGL | NVN | [60 fps target](0100A4C023B34000/README.md#frame-rate) |
 | [Atelier Ryza: Ever Darkness & the Secret Hideout DX](0100199023B2E000/README.md) | `0100199023B2E000` | 1.2.0 | 18.3.2 | Gust's engine on Koei Tecmo's KTGL | NVN | [60 fps target](0100199023B2E000/README.md#frame-rate-and-memory) |
+| [Atelier Sophie: The Alchemist of the Mysterious Book DX](0100D8701421C000/README.md) | `0100D8701421C000` | 1.0.3 (Mac opening verified) | 10.6.0 | Gust's engine on Koei Tecmo's KTGL | NVN | [60 fps target](0100D8701421C000/README.md#frame-rate) |
 | [Atelier Yumia: The Alchemist of Memories & the Envisioned Land](0100544020572000/README.md) | `0100544020572000` | 1.2.1 | 18.3.2 | Gust's engine on Koei Tecmo's KTGL | NVN | [60 fps target](0100544020572000/README.md#frame-rate) |
 | [Avatar Legends: The Fighting Game](0100CBB027BA4000/README.md) | `0100CBB027BA4000` | 1.0.5 | 21.4.1 | Abare Engine, bgfx, FMOD | NVN | — |
 | [Axiom Verge](0100052004384000/README.md) | `0100052004384000` | 1.0.3 | 4.4.0 | MonoGame (C# → C++ by BRUTE) | NVN | — |
 | [Baba Is You](01002CD00A51C000/README.md) | `01002CD00A51C000` | 1.0.12 | 19.3.3 | Multimedia Fusion 2 game on MP2 Games' runtime (Lua) | NVN | — |
+| [Back to the Dawn](040055202608A000/README.md) | `040055202608A000` | V2.0.0.33-RC (Switch 2, Mac opening verified) | 20.5.21 (Ounce) | Unity 6000.0.61f1 IL2CPP, FMOD | NVN2 | — |
 | [BALL x PIT](010086A022444000/README.md) | `010086A022444000` | 1.293 | 20.5.19 | Unity 6000.0.62f1 IL2CPP | NVN | — |
 | [Balatro](0100CD801CE5E000/README.md) | `0100CD801CE5E000` | 1.1.3 | 18.3.2 | LÖVE 11.4 (love-nx, LuaJIT, SDL) | OpenGL | — |
 | [Barony](0100A4E00F670000/README.md) | `0100A4E00F670000` | 4.3.2 (Mac Floor 1 verified) | 18.3.1 | Turning Wheel's engine, FMOD, EOS | OpenGL | — |
@@ -132,7 +135,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Bluey's Happy Snaps](01005970258FE000/README.md) | `01005970258FE000` | 1.0.6 | 20.5.17 | Unreal Engine 5.7.3, Wwise | NVN | [60 fps target](01005970258FE000/README.md#frame-rate) |
 | [Bluey's Quest For The Gold Pen](0100EF802631A000/README.md) | `0100EF802631A000` | 1.0.4 | 20.5.29 | Unity 6000.0.62f1 IL2CPP, FMOD | NVN | — |
 | [Bluey: The Videogame](01008C2019598000/README.md) | `01008C2019598000` | 1.0.13 | 19.3.14 | Unity 2022.3.62f2 IL2CPP, FMOD | NVN | — |
-| [Boomerang Fu](010081A00EE62000/README.md) | `010081A00EE62000` | 1.3.7 | 18.3.5 | Unity 2022.3.54f1 IL2CPP, FMOD | NVN | — |
+| [Boomerang Fu](010081A00EE62000/README.md) | `010081A00EE62000` | 1.4.0 | 18.3.5 | Unity 2022.3.54f1 IL2CPP, FMOD | NVN | — |
 | [Borderlands: Game of the Year Edition](010064800F66A000/README.md) | `010064800F66A000` | 1.0.2 | 9.3.0 | Unreal Engine 3 (package version 595), FMOD | NVN | [60 fps target](010064800F66A000/README.md#frame-rate) |
 | [Borderlands 2: Game of the Year Edition](010096F00FF22000/README.md) | `010096F00FF22000` | 1.0.2 (provisional Mac profile) | 9.3.0 | Unreal Engine 3 (package version 884), Wwise | NVN | — |
 | [Borderlands 3](01009970122E4000/README.md) | `01009970122E4000` | 1.0.3 (Mac opening verified) | 16.2.3 | Unreal Engine 4.24, Wwise, Havok | NVN | — |
@@ -243,7 +246,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Factorio](01004200189F4000/README.md) | `01004200189F4000` | 2.0.76 | 21.4.2 | Wube Software's engine, SDL | OpenGL | — |
 | [FANTASY LIFE i: The Girl Who Steals Time](0100755017EE0000/README.md) | `0100755017EE0000` | 2.1.2 (Mac opening verified) | 18.3.7 | Unreal Engine 5, CRIWARE, EOS | NVN | [60 fps target](0100755017EE0000/README.md#frame-rate) |
 | [Farming Simulator 26: Nintendo Switch Edition](0100D440269E8000/README.md) | `0100D440269E8000` | 1.0.1.0 | 20.5.4 | GIANTS Engine | NVN | — |
-| [FATAL FRAME II: Crimson Butterfly REMAKE](04005550254B8000/README.md) | `04005550254B8000` | 1.04.00 (Switch 2, Mac opening verified) | 20.5.14 (Ounce) | Koei Tecmo's Katana Engine / KTGL, DLSS, NintendoSDK_movie | NVN2 | — |
+| [FATAL FRAME II: Crimson Butterfly REMAKE](04005550254B8000/README.md) | `04005550254B8000` | 1.04.00 (Switch 2, Mac opening verified) | 20.5.14 (Ounce) | Koei Tecmo's Katana Engine / KTGL, DLSS, NintendoSDK_movie | NVN2 | [60 fps target](04005550254B8000/README.md#frame-rate) |
 | [Fate/hollow ataraxia REMASTERED](010070E022546000/README.md) | `010070E022546000` | 1.0.2 | 16.2.6 | TYPE-MOON's Fuzz engine (`smash::fw`) | OpenGL | — |
 | [Fate/stay night REMASTERED](010023301E41C000/README.md) | `010023301E41C000` | 1.4.1 | 16.2.6 | TYPE-MOON's Fuzz engine (`smash::fw`) | OpenGL | — |
 | [Fe](0100D2600736A000/README.md) | `0100D2600736A000` | 1.0.0 (Mac opening verified) | 3.6.0 | Unity 2017.1.2p4 IL2CPP, FMOD | NVN | [60 fps target](0100D2600736A000/README.md#frame-rate) |
@@ -519,6 +522,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Return of the Obra Dinn](010032E00E6E2000/README.md) | `010032E00E6E2000` | 1.0.1 | 8.2.0 | Unity 2017.4.28f1 IL2CPP | NVN | — |
 | [Return to Monkey Island](010021101831E000/README.md) | `010021101831E000` | 1.1.1a (Mac opening verified) | 14.3.0 | Terrible Toybox's engine (Zipline), FMOD | Vulkan | — |
 | [Rhythm Heaven Groove](0100D9F01D474000/README.md) | `0100D9F01D474000` | 1.0.0 (base) | 21.4.0 | Nintendo's own 2D engine | NVN | — |
+| [Richman 4 Fun](010068B0185E8000/README.md) | `010068B0185E8000` | 1.8 (Mac opening verified) | 14.3.0 | Unity 2021.3.11f1 IL2CPP, FMOD | NVN | — |
 | [Ring Fit Adventure](01002FF008C24000/README.md) | `01002FF008C24000` | 1.2.0 (Mac boot only) | 9.3.0 | Nintendo's sead / agl / gsys | NVN | — |
 | [Risk of Rain](0100AAA00ACBE000/README.md) | `0100AAA00ACBE000` | 1.0.3 | 4.5.0 | — | NVN | — |
 | [Risk of Rain 2](010076D00E4BA000/README.md) | `010076D00E4BA000` | 1.4.1 (provisional Mac profile) | 16.2.6 | Unity 2021.3.33f1 IL2CPP, Wwise | NVN | — |
@@ -676,6 +680,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Ticket to Ride](010081D01E246000/README.md) | `010081D01E246000` | 1.10.0 (Mac tested) | 20.5.19 | Unity 6000.0.60f1 IL2CPP, FMOD | NVN | — |
 | [Timespinner](0100DD300CF3A000/README.md) | `0100DD300CF3A000` | 1.0.2 (Mac opening verified) | 19.3.3 | FNA / .NET NativeAOT, SDL GPU | Vulkan | — |
 | [Tomb Raider I-III Remastered Starring Lara Croft](010024601BB16000/README.md) | `010024601BB16000` | 1.1.4 (Mac opening verified) | 20.5.17 | Custom engine | OpenGL | — |
+| [Tomb Raider IV-VI Remastered](0100BC101C896000/README.md) | `0100BC101C896000` | 1.0.4 (Mac opening verified) | 20.5.15 | Custom engine | OpenGL | — |
 | [Tomb Raider: Definitive Edition](0100092021C80000/README.md) | `0100092021C80000` | 1.0.4 (Mac opening verified) | 19.3.11 | Foundation Engine, FMOD, Bink | NVN | [60 fps target](0100092021C80000/README.md#frame-rate-and-audio) |
 | [Tomodachi Life: Living the Dream](010051F0207B2000/README.md) | `010051F0207B2000` | 1.0.2, 1.0.4 | 20.5.3 | Nintendo EPD (sead / agl / gsys, NintendoWare) | NVN | [60 fps target](010051F0207B2000/README.md#frame-rate) |
 | [Tony Hawk's Pro Skater 1 + 2](0100CC00102B4000/README.md) | `0100CC00102B4000` | 1.0.3 (Mac tutorial verified) | 11.4.0 | Unreal Engine 4.24, Wwise, Bink | NVN | [60 fps target](0100CC00102B4000/README.md#frame-rate) |
