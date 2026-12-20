@@ -8,6 +8,7 @@ import http.client
 import json
 import socket
 import struct
+import sys
 import threading
 import time
 import urllib.error
@@ -561,3 +562,112 @@ def test_post_report_rejects_bad_path_or_empty_body(server):
     st2, _h2, body2 = post(port, '/report', b'')
     assert st2 == 400
     assert json.loads(body2)['ok'] is False
+
+
+def test_lan_discovery_beacon_and_detect_ip(pack_server, monkeypatch):
+    ip = pack_server.detect_lan_ip()
+    assert isinstance(ip, str) and len(ip) >= 7
+
+    # Fallback path when every UDP connect raises OSError
+    class _BrokenSock:
+        def connect(self, _addr): raise OSError('no route')
+        def close(self): pass
+
+    monkeypatch.setattr(pack_server.socket, 'socket', lambda *a, **kw: _BrokenSock())
+    assert pack_server.detect_lan_ip() == '127.0.0.1'
+
+    pkt = pack_server.build_discovery_beacon(28899, packs_count=4, ip='192.168.2.2', host_name='STUDIO-PC')
+    obj = json.loads(pkt.decode('utf-8'))
+    assert obj['magic'] == pack_server.DISCOVER_BEACON_MAGIC
+    assert obj['url'] == 'http://192.168.2.2:28899'
+    assert obj['name'] == 'STUDIO-PC'
+    assert obj['packs'] == 4
+
+
+def test_lan_discovery_udp_probe_and_bind_error(pack_server, monkeypatch):
+    # Pick an unused UDP port
+    probe_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    probe_sock.bind(('127.0.0.1', 0))
+    udp_port = probe_sock.getsockname()[1]
+    probe_sock.close()
+
+    stop = threading.Event()
+    t = pack_server.start_lan_discovery(28899, lambda: 2, stop, discover_port=udp_port)
+    time.sleep(0.15)
+    cli = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    cli.settimeout(2.0)
+    try:
+        cli.sendto(b'unrelated-packet', ('127.0.0.1', udp_port))
+        cli.sendto(b'{"magic":"NX2OHOS_DISCOVER_V1"}', ('127.0.0.1', udp_port))
+        data, _addr = cli.recvfrom(1024)
+        reply = json.loads(data.decode('utf-8'))
+        assert reply['magic'] == 'NX2OHOS_PACK_V1'
+        assert reply['port'] == 28899
+        assert reply['packs'] == 2
+    finally:
+        stop.set()
+        cli.close()
+        t.join(timeout=2.0)
+
+    # Bind error path & send/recv error paths via fake socket
+    class _BindFailSock:
+        def setsockopt(self, *a): pass
+        def bind(self, _addr): raise OSError('port busy')
+        def close(self): pass
+
+    monkeypatch.setattr(pack_server.socket, 'socket', lambda *a, **kw: _BindFailSock())
+    stop2 = threading.Event()
+    t2 = pack_server.start_lan_discovery(28899, lambda: 1, stop2, discover_port=udp_port)
+    t2.join(timeout=2.0)
+    assert not t2.is_alive()
+
+    class _ErrorLoopSock:
+        def __init__(self):
+            self.calls = 0
+        def setsockopt(self, *a): pass
+        def bind(self, _addr): pass
+        def settimeout(self, _t): pass
+        def connect(self, _addr): pass
+        def getsockname(self): return ('192.168.2.2', 0)
+        def sendto(self, *a): raise OSError('send failed')
+        def recvfrom(self, _n):
+            self.calls += 1
+            if self.calls == 1:
+                raise socket.timeout()
+            if self.calls == 2:
+                return (b'{"magic":"NX2OHOS_DISCOVER_V1"}', ('192.168.2.50', 12345))
+            raise OSError('recv failed')
+        def close(self): pass
+
+    monkeypatch.setattr(pack_server.socket, 'socket', lambda *a, **kw: _ErrorLoopSock())
+    stop3 = threading.Event()
+    t3 = pack_server.start_lan_discovery(28899, lambda: 1, stop3, discover_port=udp_port)
+    t3.join(timeout=2.0)
+    assert not t3.is_alive()
+
+
+def test_main_lan_discovery_and_keyboard_interrupt(pack_server, monkeypatch, tmp_path):
+    started = []
+
+    def _fake_discover(port, count_fn, stop_ev, discover_port=pack_server.DISCOVER_PORT):
+        started.append((port, count_fn(), stop_ev))
+        return None
+
+    class _FakeServer:
+        daemon_threads = False
+        def __init__(self, _addr, _handler): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def serve_forever(self): raise KeyboardInterrupt()
+
+    monkeypatch.setattr(pack_server, 'start_lan_discovery', _fake_discover)
+    monkeypatch.setattr(pack_server.socketserver, 'ThreadingTCPServer', _FakeServer)
+    monkeypatch.setattr(
+        sys, 'argv',
+        ['pack_server.py', '--games-dir', str(tmp_path), '--bind', '0.0.0.0', '--port', '28899'],
+    )
+    pack_server.main()
+    assert len(started) == 1
+    assert started[0][0] == 28899
+    assert started[0][1] == 0
+    assert started[0][2].is_set()
