@@ -11,7 +11,20 @@
  */
 import fs from '@ohos.file.fs';
 import http from '@ohos.net.http';
+import socket from '@ohos.net.socket';
 import util from '@ohos.util';
+
+export const DISCOVER_PORT: number = 28898;
+const DISCOVER_PROBE: string = '{"magic":"NX2OHOS_DISCOVER_V1"}';
+
+/** One PC pack_server discovered over the same LAN via UDP broadcast/probe. */
+export interface DiscoveredServer {
+  name: string;
+  ip: string;
+  port: number;
+  url: string;
+  packs: number;
+}
 
 /** One container the server offers. */
 export interface RemotePack {
@@ -51,6 +64,86 @@ export function normalizeSource(text: string): string {
   const m: RegExpMatchArray | null = s.match(/^https?:\/\/([^/:]+)(?::(\d+))?$/i);
   if (m !== null && m[2] === undefined) s = s + ':28899';
   return s;
+}
+
+/**
+ * Discover nx2ohos Studio / pack_server.py instances on the same LAN via UDP :28898.
+ * Sends an active broadcast probe and also listens for periodic beacons for `timeoutMs`.
+ */
+export async function discoverLanServers(timeoutMs: number = 2200): Promise<DiscoveredServer[]> {
+  const found: Map<string, DiscoveredServer> = new Map();
+  let udp: socket.UDPSocket | null = null;
+  try {
+    udp = socket.constructUDPSocketInstance();
+    const decoder = util.TextDecoder.create('utf-8');
+    udp.on('message', (value: socket.SocketMessageInfo) => {
+      try {
+        const text: string = decoder.decodeToString(new Uint8Array(value.message));
+        const parsed = JSON.parse(text) as Record<string, Object>;
+        if (parsed['magic'] !== 'NX2OHOS_PACK_V1') return;
+        const ipVal = parsed['ip'];
+        const portVal = parsed['port'];
+        const nameVal = parsed['name'];
+        const packsVal = parsed['packs'];
+        // Always prefer the actual UDP source address (remoteInfo.address): on Windows hosts with WSL/VPN
+        // virtual adapters, the PC's self-reported IP can be unreachable (e.g. 172.19.0.1) while remoteInfo.address
+        // is guaranteed to be the real Wi-Fi LAN interface that reached this phone.
+        const remoteAddr: string = value.remoteInfo && value.remoteInfo.address ? value.remoteInfo.address : '';
+        const ip: string = remoteAddr.length > 0 && remoteAddr !== '0.0.0.0'
+          ? remoteAddr
+          : (typeof ipVal === 'string' && ipVal.length > 0 ? ipVal : '');
+        if (!ip.length) return;
+        const port: number = typeof portVal === 'number' && portVal > 0 ? portVal : 28899;
+        const url: string = `http://${ip}:${port}`;
+        const srv: DiscoveredServer = {
+          name: typeof nameVal === 'string' && nameVal.length > 0 ? nameVal : ip,
+          ip: ip,
+          port: port,
+          url: url,
+          packs: typeof packsVal === 'number' ? packsVal : 0
+        };
+        found.set(srv.url, srv);
+      } catch (_e) {
+        // ignore unrelated UDP traffic
+      }
+    });
+
+    await udp.bind({ address: '0.0.0.0', port: 0, family: 1 });
+    try {
+      await udp.setExtraOptions({ broadcast: true });
+    } catch (_e) {
+      // continue even if extra options are restricted
+    }
+
+    const sendProbe = async (): Promise<void> => {
+      if (!udp) return;
+      try {
+        await udp.send({
+          data: DISCOVER_PROBE,
+          address: { address: '255.255.255.255', port: DISCOVER_PORT, family: 1 }
+        });
+      } catch (_e) {
+        // ignore transient broadcast error
+      }
+    };
+
+    await sendProbe();
+    const secondProbe: number = setTimeout(() => { sendProbe(); }, 700);
+    await new Promise<void>((resolve: () => void) => {
+      setTimeout(() => {
+        clearTimeout(secondProbe);
+        resolve();
+      }, timeoutMs);
+    });
+  } catch (_e) {
+    // return whatever was collected before failure
+  } finally {
+    if (udp) {
+      try { udp.off('message'); } catch (_e) { }
+      try { await udp.close(); } catch (_e) { }
+    }
+  }
+  return Array.from(found.values());
 }
 
 /** The packs the server holds, by name. Throws with the server's reason when it cannot be read. */

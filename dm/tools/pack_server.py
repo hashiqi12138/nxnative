@@ -21,9 +21,93 @@ Endpoints:
     python tools/pack_server.py --pack <porter pack dir> [--manifest <dm.files.tsv>] [--nxpk <file.nxpk>]
                                [--games-dir <folder of .nxpk>] [--port 28899] [--bind 0.0.0.0]
 """
-import argparse, hashlib, http.server, json, os, socketserver, sys, time, urllib.parse
+import argparse, hashlib, http.server, json, os, socket, socketserver, sys, threading, time, urllib.parse
 
 HEADER = 80   # the .nxpk container header: "NXPK" + version + title ID + stamp + tar size
+DISCOVER_PORT = 28898
+DISCOVER_PROBE_MAGIC = 'NX2OHOS_DISCOVER_V1'
+DISCOVER_BEACON_MAGIC = 'NX2OHOS_PACK_V1'
+
+
+def detect_lan_ip(target_ip='223.5.5.5'):
+    """Best-effort IPv4 address on the interface that routes to `target_ip` (avoids WSL/VPN virtual NICs)."""
+    for dst in (target_ip, '223.5.5.5', '8.8.8.8', '192.168.1.1'):
+        if not dst:
+            continue
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect((dst, 80))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith('127.'):
+                return ip
+        except OSError:
+            pass
+        finally:
+            s.close()
+    return '127.0.0.1'
+
+
+def build_discovery_beacon(http_port, packs_count=0, ip=None, host_name=None):
+    """Build the compact JSON UDP discovery payload advertised to HarmonyOS clients."""
+    lan_ip = ip or detect_lan_ip()
+    name = host_name or socket.gethostname() or 'nx2ohos-pc'
+    payload = {
+        'magic': DISCOVER_BEACON_MAGIC,
+        'name': name,
+        'ip': lan_ip,
+        'port': int(http_port),
+        'url': f'http://{lan_ip}:{int(http_port)}',
+        'packs': int(packs_count),
+    }
+    return json.dumps(payload, ensure_ascii=False).encode('utf-8')
+
+
+def start_lan_discovery(http_port, get_pack_count, stop_event, discover_port=DISCOVER_PORT):
+    """Run a background UDP responder & beacon broadcaster for zero-config HarmonyOS App pairing."""
+    def _loop():
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.bind(('', int(discover_port)))
+            sock.settimeout(0.4)
+        except OSError as e:
+            print(f'[discover] UDP {discover_port} unavailable: {e}', flush=True)
+            sock.close()
+            return
+
+        last_beacon = 0.0
+        print(f'[discover] LAN auto-discovery active on UDP :{discover_port}', flush=True)
+        try:
+            while not stop_event.is_set():
+                now = time.monotonic()
+                if now - last_beacon >= 2.0:
+                    last_beacon = now
+                    try:
+                        pkt = build_discovery_beacon(http_port, get_pack_count())
+                        sock.sendto(pkt, ('255.255.255.255', int(discover_port)))
+                    except OSError:
+                        pass
+                try:
+                    data, addr = sock.recvfrom(1024)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                if DISCOVER_PROBE_MAGIC.encode('ascii') in data:
+                    try:
+                        peer_lan_ip = detect_lan_ip(addr[0])
+                        pkt = build_discovery_beacon(http_port, get_pack_count(), ip=peer_lan_ip)
+                        sock.sendto(pkt, addr)
+                        print(f'[discover] client {addr[0]} discovered http://{peer_lan_ip}:{http_port}', flush=True)
+                    except OSError:
+                        pass
+        finally:
+            sock.close()
+
+    t = threading.Thread(target=_loop, daemon=True)
+    t.start()
+    return t
 
 
 def pack_info(path):
@@ -120,6 +204,7 @@ def main():
     ap.add_argument('--games-dir', help='a folder of .nxpk containers the library lists at /list and serves at /packs/')
     ap.add_argument('--port', type=int, default=28899)
     ap.add_argument('--bind', default='127.0.0.1', help="0.0.0.0 makes it reachable over the LAN (the library's source)")
+    ap.add_argument('--no-discover', action='store_true', help='disable UDP LAN auto-discovery beacon/responder')
     ap.add_argument('--reports-dir', default='', help='directory where POST /report stores uploaded .nxreport.zip bundles')
     a = ap.parse_args()
     # --games-dir alone is the library source (a folder of .nxpk containers, what the app's "可下载" page lists and
@@ -272,6 +357,7 @@ def main():
 
         def do_GET(self):
             if self.path == '/ping':
+                print(f'[client] {self.client_address[0]} GET /ping', flush=True)
                 body = b'PONG'
                 self.send_response(200)
                 self.send_header('Content-Length', str(len(body)))
@@ -279,6 +365,7 @@ def main():
                 self.wfile.write(body)
                 return
             if self.path == '/list':
+                print(f'[client] {self.client_address[0]} GET /list', flush=True)
                 # What the library shows: every container the server holds, by name. The app asks this when its
                 # source is set to this server, then downloads one with /packs/<file>.
                 info = pack_info(nxpk) if nxpk else None
@@ -328,6 +415,14 @@ def main():
         def log_message(self, fmt, *args):
             pass   # 41k requests would drown the console; progress is the app's own log
 
+    stop_discover = threading.Event()
+    if not a.no_discover and a.bind != '127.0.0.1':
+        def _count_packs():
+            if games:
+                return len(scan_games(games))
+            return 1 if nxpk else 0
+        start_lan_discovery(a.port, _count_packs, stop_discover)
+
     socketserver.ThreadingTCPServer.allow_reuse_address = True
     with socketserver.ThreadingTCPServer((a.bind, a.port), Handler) as srv:
         srv.daemon_threads = True
@@ -345,6 +440,8 @@ def main():
             srv.serve_forever()
         except KeyboardInterrupt:
             print('pack_server: stopped')
+        finally:
+            stop_discover.set()
 
 
 if __name__ == '__main__':

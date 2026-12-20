@@ -6,7 +6,7 @@
 import dmhost from 'libdmhost.so';
 import { preferences } from '@kit.ArkData';
 import { Bg, Text as TextToken, Semantic, Space, Font, Radius, Size } from '../theme/Tokens';
-import { RemotePack, PREF_SOURCE, listRemote, remoteDisplayName } from '../pages/RemoteLibrary';
+import { RemotePack, DiscoveredServer, PREF_SOURCE, listRemote, discoverLanServers, remoteDisplayName } from '../pages/RemoteLibrary';
 import { RemoteDownloads, PackProgress, PackState, speedLabel, etaLabel, sizeLabel } from './RemoteDownloads';
 
 @Component
@@ -16,7 +16,10 @@ export struct RemotePacksSection {
 
   @State rows: PackProgress[] = [];
   @State source: string = '';
+  @State hostName: string = '';
   @State listing: boolean = false;
+  @State scanning: boolean = false;
+  @State discovered: DiscoveredServer[] = [];
   @State status: string = '';
   @State failed: boolean = false;
   private tick: number = -1;
@@ -39,24 +42,50 @@ export struct RemotePacksSection {
   }
 
   private async load(): Promise<void> {
+    this.source = '';
+    this.hostName = '';
+    this.rows = [];
+    this.failed = false;
+    await this.scanLan(true);
+  }
+
+  private async connectDiscovered(srv: DiscoveredServer): Promise<void> {
     try {
       const ctx = this.getUIContext().getHostContext();
       if (!ctx) return;
-      const lib = await preferences.getPreferences(ctx, 'library');
-      const src = lib.getSync(PREF_SOURCE, '') as string;
-      this.source = typeof src === 'string' ? src : '';
-      if (!this.source.length) {
-        dmhost.log('remote: no source set');
-        this.rows = [];
-        this.status = '';
-        return;
-      }
-      dmhost.log('remote: source ' + this.source);
+      this.source = srv.url;
+      this.hostName = srv.name;
+      this.discovered = [];
+      dmhost.log(`remote: auto-paired ${srv.name} (${srv.url})`);
       RemoteDownloads.attach(this.source, ctx.filesDir, ctx.cacheDir);
       await this.refresh();
-    } catch (e) {
-      this.status = '读取下载源设置失败';
+    } catch (_e) {
+      this.status = '连接自动发现的电脑端失败';
       this.failed = true;
+    }
+  }
+
+  async scanLan(autoConnectSingle: boolean = false): Promise<void> {
+    if (this.scanning) return;
+    this.scanning = true;
+    this.failed = false;
+    this.status = '正在自动发现同局域网电脑端 nx2ohos Studio…';
+    try {
+      const servers: DiscoveredServer[] = await discoverLanServers(2200);
+      this.discovered = servers;
+      dmhost.log(`remote: LAN discovery found ${servers.length} server(s)`);
+      if (autoConnectSingle && servers.length === 1) {
+        await this.connectDiscovered(servers[0]);
+      } else if (servers.length === 0) {
+        this.source = '';
+        this.hostName = '';
+        this.rows = [];
+        this.status = '未找到电脑端 nx2ohos Studio，请确认手机与电脑在同一 Wi-Fi 并已在电脑端开启「局域网分发」。';
+      } else {
+        this.status = `发现 ${servers.length} 台电脑端服务，点击即可直连`;
+      }
+    } finally {
+      this.scanning = false;
     }
   }
 
@@ -106,24 +135,90 @@ export struct RemotePacksSection {
     Column({ space: Space.s3 }) {
       if (!this.source.length) {
         Column({ space: Space.s4 }) {
-          Text('尚未配置局域网下载服务器')
+          Text(this.scanning ? '正在自动发现电脑端…' : (this.discovered.length > 0 ? '已发现电脑端 nx2ohos Studio' : '未找到电脑端 nx2ohos Studio'))
             .fontSize(Font.title)
             .fontWeight(FontWeight.Bold)
             .fontColor(TextToken.primary)
-          Text('在设置中填入电脑端 pack_server 地址（例如 192.168.2.2:28899），即可在此直接流式下载并增量更新游戏。')
+          Text(this.status.length > 0 ? this.status : '确保手机与电脑在同一 Wi-Fi 下，并在电脑端开启「局域网分发」即可自动发现。')
             .fontSize(Font.body)
             .fontColor(TextToken.secondary)
             .textAlign(TextAlign.Center)
-            .constraintSize({ maxWidth: 460 })
-          Button('前往设置配置下载源')
-            .height(Size.buttonMd)
-            .padding({ left: Space.s5, right: Space.s5 })
-            .fontSize(Font.label)
-            .fontWeight(FontWeight.Medium)
-            .fontColor(TextToken.inverse)
-            .backgroundColor(Semantic.accent)
-            .borderRadius(Radius.full)
-            .onClick(() => this.onOpenSettings())
+            .constraintSize({ maxWidth: 480 })
+          if (this.discovered.length === 0) {
+            Column({ space: Space.s2 }) {
+              Text('三步无线导入引导')
+                .fontSize(Font.caption)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(Semantic.accent)
+                .width('100%')
+              Text('1. 在电脑打开 nx2ohos Studio（启动即自动开启无线分发）')
+                .fontSize(Font.caption)
+                .fontColor(TextToken.secondary)
+                .width('100%')
+              Text('2. 在电脑端「无线分发」添加 .nxpk 游戏包，或打包生成新游戏')
+                .fontSize(Font.caption)
+                .fontColor(TextToken.secondary)
+                .width('100%')
+              Text('3. 手机与电脑连接同一 Wi-Fi，点击下方「重新扫描」即可自动发现并下载')
+                .fontSize(Font.caption)
+                .fontColor(TextToken.secondary)
+                .width('100%')
+            }
+            .width('100%')
+            .constraintSize({ maxWidth: 480 })
+            .padding(Space.s4)
+            .backgroundColor(Bg.card)
+            .border({ width: 1, color: Semantic.borderSubtle, radius: Radius.lg })
+            .borderRadius(Radius.lg)
+          }
+          if (this.discovered.length > 0) {
+            Column({ space: Space.s2 }) {
+              ForEach(this.discovered, (srv: DiscoveredServer) => {
+                Row({ space: Space.s3 }) {
+                  Circle({ width: 8, height: 8 }).fill(Semantic.success)
+                  Column({ space: 2 }) {
+                    Text(srv.name)
+                      .fontSize(Font.body)
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor(TextToken.primary)
+                    Text(`${srv.ip}:${srv.port} · ${srv.packs} 个游戏包`)
+                      .fontSize(Font.caption)
+                      .fontColor(TextToken.secondary)
+                  }
+                  .layoutWeight(1)
+                  .alignItems(HorizontalAlign.Start)
+
+                  Button('立即直连')
+                    .height(34)
+                    .padding({ left: Space.s4, right: Space.s4 })
+                    .fontSize(Font.caption)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(TextToken.inverse)
+                    .backgroundColor(Semantic.accent)
+                    .borderRadius(Radius.full)
+                    .onClick(() => this.connectDiscovered(srv))
+                }
+                .width('100%')
+                .constraintSize({ maxWidth: 460 })
+                .padding(Space.s3)
+                .backgroundColor(Bg.card)
+                .border({ width: 1, color: Semantic.accent, radius: Radius.lg })
+                .borderRadius(Radius.lg)
+              }, (srv: DiscoveredServer) => srv.url)
+            }
+          }
+          Row({ space: Space.s3 }) {
+            Button(this.scanning ? '正在扫描…' : '重新扫描')
+              .height(Size.buttonMd)
+              .padding({ left: Space.s6, right: Space.s6 })
+              .fontSize(Font.label)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(TextToken.inverse)
+              .backgroundColor(Semantic.accent)
+              .borderRadius(Radius.full)
+              .enabled(!this.scanning)
+              .onClick(() => this.scanLan(true))
+          }
         }
         .width('100%')
         .layoutWeight(1)
@@ -134,14 +229,14 @@ export struct RemotePacksSection {
           Circle({ width: 9, height: 9 })
             .fill(this.listing ? Semantic.warning : (this.failed ? Semantic.danger : Semantic.success))
           Column({ space: 2 }) {
-            Text(this.source.replace(/^https?:\/\//, ''))
+            Text(this.hostName.length > 0 ? `${this.hostName} (${this.source.replace(/^https?:\/\//, '')})` : this.source.replace(/^https?:\/\//, ''))
               .fontSize(Font.body)
               .fontWeight(FontWeight.Medium)
               .fontColor(TextToken.primary)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
-            Text(this.listing ? '正在拉取清单…'
-              : (this.failed ? this.status : `已连接 · 共 ${this.rows.length} 个可用包 · 支持 HTTP Range 断点续传`))
+            Text(this.listing ? '正在拉取游戏清单…'
+              : (this.failed ? this.status : `自动发现已连接 · 共 ${this.rows.length} 个游戏包`))
               .fontSize(Font.caption)
               .fontColor(this.failed ? Semantic.dangerHover : TextToken.secondary)
               .maxLines(1)
@@ -150,15 +245,16 @@ export struct RemotePacksSection {
           .layoutWeight(1)
           .alignItems(HorizontalAlign.Start)
 
-          Button('更改地址')
+          Button(this.scanning ? '扫描中' : '重新扫描')
             .height(34)
             .fontSize(Font.caption)
-            .fontColor(TextToken.secondary)
+            .fontColor(Semantic.accent)
             .backgroundColor(Bg.elevated)
-            .border({ width: 1, color: Semantic.borderSubtle, radius: Radius.full })
+            .border({ width: 1, color: Semantic.accent, radius: Radius.full })
             .borderRadius(Radius.full)
             .padding({ left: Space.s3, right: Space.s3 })
-            .onClick(() => this.onOpenSettings())
+            .enabled(!this.scanning)
+            .onClick(() => this.scanLan(true))
 
           Button(this.listing ? '刷新中…' : '刷新清单')
             .height(34)
@@ -176,6 +272,44 @@ export struct RemotePacksSection {
         .backgroundColor(Bg.card)
         .borderRadius(Radius.lg)
         .border({ width: 1, color: Semantic.borderSubtle })
+
+        if (this.discovered.length > 0) {
+          Column({ space: Space.s2 }) {
+            ForEach(this.discovered, (srv: DiscoveredServer) => {
+              Row({ space: Space.s3 }) {
+                Circle({ width: 8, height: 8 }).fill(Semantic.success)
+                Column({ space: 2 }) {
+                  Text(`发现局域网主机：${srv.name}`)
+                    .fontSize(Font.caption)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(TextToken.primary)
+                  Text(`${srv.ip}:${srv.port} · ${srv.packs} 个游戏包`)
+                    .fontSize(Font.micro)
+                    .fontColor(TextToken.secondary)
+                }
+                .layoutWeight(1)
+                .alignItems(HorizontalAlign.Start)
+
+                Button(srv.url === this.source ? '当前已连' : '切换连接')
+                  .height(30)
+                  .padding({ left: Space.s3, right: Space.s3 })
+                  .fontSize(Font.micro)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(TextToken.inverse)
+                  .backgroundColor(Semantic.accent)
+                  .borderRadius(Radius.full)
+                  .enabled(srv.url !== this.source)
+                  .onClick(() => this.connectDiscovered(srv))
+              }
+              .width('100%')
+              .padding(Space.s3)
+              .backgroundColor(Bg.elevated)
+              .border({ width: 1, color: Semantic.accent, radius: Radius.md })
+              .borderRadius(Radius.md)
+            }, (srv: DiscoveredServer) => srv.url)
+          }
+          .width('100%')
+        }
 
         if (this.rows.length === 0 && !this.listing) {
           Column({ space: Space.s2 }) {

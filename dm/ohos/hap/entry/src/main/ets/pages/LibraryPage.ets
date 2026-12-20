@@ -31,6 +31,7 @@ import { RemotePacksSection } from '../components/RemotePacksSection';
 import { RemoteDownloads } from '../components/RemoteDownloads';
 import { CrashRecoveryCard } from '../components/CrashRecoveryCard';
 import { ReportSheet } from '../components/ReportSheet';
+import { OnboardingWizard } from '../components/OnboardingWizard';
 import { badgesFor } from '../components/GameBadges';
 
 interface Cell {
@@ -94,10 +95,12 @@ struct LibraryPage {
   @State reportVisible: boolean = false;
   @State reportTitleId: string = '';
   @State reportGameName: string = '';
+  @State onboardingVisible: boolean = false;
 
   aboutToAppear(): void {
     this.reload();
     this.checkPendingCrash();
+    this.checkOnboarding();
     this.remoteTimer = setInterval(() => {
       const busy: boolean = RemoteDownloads.busy();
       const pct: number = RemoteDownloads.activePercent();
@@ -118,6 +121,31 @@ struct LibraryPage {
     detectUnackedCrash(ctx).then((c: CrashInfo | null) => {
       this.lastCrash = c;
     }).catch(() => {});
+  }
+
+  private checkOnboarding(): void {
+    const ctx = this.getUIContext().getHostContext();
+    if (!ctx) return;
+    preferences.getPreferences(ctx, 'library').then((lib: preferences.Preferences) => {
+      const done = lib.getSync('onboardingDone', false) as boolean;
+      if (!done) {
+        this.onboardingVisible = true;
+      }
+    }).catch(() => {});
+  }
+
+  private completeOnboarding(goDownloads: boolean): void {
+    this.onboardingVisible = false;
+    const ctx = this.getUIContext().getHostContext();
+    if (ctx) {
+      preferences.getPreferences(ctx, 'library').then((lib: preferences.Preferences) => {
+        lib.putSync('onboardingDone', true);
+        lib.flush();
+      }).catch(() => {});
+    }
+    if (goDownloads) {
+      this.activeTab = 'downloads';
+    }
   }
 
   private reload(): void {
@@ -842,6 +870,12 @@ struct LibraryPage {
         .height('100%')
         .zIndex(Z.sheet)
       }
+
+      // First-launch 3-step interactive onboarding guide
+      OnboardingWizard({
+        visible: this.onboardingVisible,
+        onFinish: (goDownloads: boolean) => { this.completeOnboarding(goDownloads); }
+      })
 
       ConfirmDialog({
         visible: this.confirmKind.length > 0,
