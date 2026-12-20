@@ -122,7 +122,7 @@
          if (sscanf(line, "# %47s %lx", key, &v) != 2) die("%s: the output comes from an old rewriter; rewrite the modules again with dm/tools/patch_nso.py", path);
          if (!strcmp(key, "ARCH")) m->is_arm32 = (v == 0x32 || v == 32);
          else if (!strcmp(key, "TR_CODE_SIZE")) m->tr_code_size = (uint32_t)v;
-@@ -636,6 +724,9 @@
+@@ -637,6 +725,9 @@
          }
      }
      fclose(f);
@@ -132,7 +132,7 @@
      if (m->is_arm32) {
          if (!m->text_end || !m->image_size || !m->file_image_len || !m->tr_code_size)
              die("%s: incomplete 32-bit translator layout header", path);
-@@ -730,6 +821,9 @@
+@@ -731,6 +822,9 @@
      uint64_t *page = (uint64_t *)(m->base + m->key_page_off);
      memset(page, 0, m->key_page_size);
      for (unsigned i = 0; i < KEY_N; i++) page[m->key_idx[i]] = (uint64_t)key_value(i) * 8;
