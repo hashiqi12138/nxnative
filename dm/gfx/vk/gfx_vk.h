@@ -58,11 +58,12 @@
     X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdSetBlendConstants) X(vkCmdSetStencilReference) X(vkCmdSetStencilCompareMask) X(vkCmdSetStencilWriteMask) \
     X(vkCmdSetDepthBias) X(vkCmdSetLineWidth) X(vkCmdDraw) X(vkCmdPushConstants) X(vkCmdDrawIndexed) X(vkCmdDrawIndirect) X(vkCmdDrawIndexedIndirect) X(vkCmdDispatch) X(vkCmdDispatchIndirect) \
     X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreateDescriptorSetLayout) X(vkCreatePipelineLayout) X(vkCreateGraphicsPipelines) X(vkDestroyPipeline) X(vkCreateComputePipelines) X(vkCreatePipelineCache) \
-    X(vkGetPipelineCacheData) X(vkCreateDescriptorPool) X(vkResetDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) \
+    X(vkGetPipelineCacheData) X(vkCreateDescriptorPool) X(vkResetDescriptorPool) X(vkAllocateDescriptorSets) X(vkFreeDescriptorSets) X(vkUpdateDescriptorSets) \
     X(vkCreateBufferView) X(vkDestroyBufferView) DM_VK_AHB_PROPS(X) \
     X(vkCreateQueryPool) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults) \
     X(vkCreateSwapchainKHR) X(vkDestroySwapchainKHR) X(vkGetSwapchainImagesKHR) X(vkAcquireNextImageKHR) X(vkQueuePresentKHR) \
     X(vkCmdBindTransformFeedbackBuffersEXT) X(vkCmdBeginTransformFeedbackEXT) X(vkCmdEndTransformFeedbackEXT) \
+    X(vkGetBufferDeviceAddress) \
     X(vkGetRefreshCycleDurationGOOGLE) X(vkGetPastPresentationTimingGOOGLE)
 #define VK_DECL(f) extern PFN_##f f;
 VK_FNS(VK_DECL) VK_DEV_FNS(VK_DECL)
@@ -72,9 +73,11 @@ typedef struct {
     VkInstance inst; VkPhysicalDevice pd; VkDevice dev; VkQueue q; uint32_t qf;
     VkPhysicalDeviceProperties props; VkPhysicalDeviceMemoryProperties mem;
     VkPipelineCache pcache;
-    int has_bc, has_astc, has_gs, has_depth_clip_ctl, has_custom_border, has_robust2, has_xfb, has_imageless, has_dtiming, has_dynrender, has_timeline;
+    int has_bc, has_astc, has_gs, has_depth_clip_ctl, has_custom_border, has_robust2, has_xfb, has_imageless, has_dtiming, has_dynrender, has_timeline, has_bda;
 #if defined(DM_OHOS)
     int dev_ext_ohos_memory;   // VK_OHOS_external_memory enabled: the pool import path (ohos_vk_platform.h) may run
+    int has_desc_idx, has_desc_idx_img;   // Vulkan 1.2 NonUniform descriptor indexing for bindless pools
+    int has_frag_atomics, has_vert_atomics;   // SSBO writes/atomics in fragment / vertex-pipeline stages (pool_seen)
 #endif
     float max_aniso;
 } vkdev_t;
@@ -83,9 +86,13 @@ uint32_t vk_mem_type(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryProperty
 void vk_init(void);   // once, from mtl_init or the first use
 
 // ---- memory pools (gfx_vk_core.c): the guest's pool memory is GPU memory (AHardwareBuffer mapped over it) ----
-typedef struct { uint64_t lo, hi; VkBuffer buf; VkDeviceMemory mem; void *ahb; int zero_copy; uint8_t *shadow; uint64_t serial, base, end; int flags, synced; uint64_t stamp, stamp0; const void *span; uint8_t *hot; uint32_t sync_n; } vkpool_t;   // serial: unique per pool made (caches of views over a pool's buffer key on it); [base, end): the game's pool, of which [lo, hi) is one chunk (ZC_CHUNK); flags: the NVN pool's (vk_pool_set_flags); synced, stamp, stamp0, span, hot, sync_n: a copied pool's incremental sync
+typedef struct { uint64_t lo, hi; VkBuffer buf; VkDeviceMemory mem; void *ahb; int zero_copy; uint8_t *shadow; uint64_t serial, base, end, gpu; int flags, synced; uint64_t stamp, stamp0; const void *span; uint8_t *hot; uint64_t *cb_stamp; uint32_t sync_n; } vkpool_t;   // serial: unique per pool made (caches of views over a pool's buffer key on it); [base, end): the game's pool, of which [lo, hi) is one chunk (ZC_CHUNK); gpu: VkBuffer device address for raw gmem; flags: the NVN pool's (vk_pool_set_flags); synced, stamp, stamp0, span, hot, cb_stamp, sync_n: a copied pool's incremental sync
 vkpool_t *vk_pool_of(uint64_t addr, uint64_t len);   // the pool containing [addr, addr+len), NULL if none
 void vk_pool_ensure(vkpool_t *p);   // allocate GPU buffer + shadow memory for a lazy copied pool on first buffer use
+void vk_pool_mark_addressed(const void *mem, uint64_t size);
+void vk_gmem_admit_ptr(uint64_t ptr, uint64_t sh_key);
+VkBuffer vk_gmem_map(VkDeviceSize *sz_out);
+VkBuffer vk_gmem_log(VkDeviceSize *sz_out);
 int vk_buf_at(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off);   // GPU buffer + offset of a pool address range
 // Pools that could not be made zero-copy keep a GPU copy refreshed before each submission (vk_pools_sync, called from mtl_sub_commit)
 void vk_pools_sync(VkCommandBuffer cb);
@@ -105,6 +112,10 @@ void vk_defer_free_view(VkImageView v);
 void vk_drain_retired_slots(void);
 uint64_t vk_df_pending_mb(void);
 VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout l);    // from this submission's descriptor pools
+#if defined(DM_OHOS)
+VkDescriptorSet vk_alloc_persist_set(VkDescriptorSetLayout l, VkDescriptorPool *dp_out);
+void vk_free_persist_set(VkDescriptorPool dp, VkDescriptorSet set, VkDescriptorSetLayout l);
+#endif
 uint64_t vk_fence_done(void);   // the highest submission fence the GPU has completed
 
 // ---- formats and textures (gfx_vk_tex.c) ----
@@ -143,6 +154,9 @@ vkimg_t *vk_tex(const tex_t *t);                                 // the image of
 void vk_lrz_forget(vkimg_t *im);                                 // an image is being dropped: the pass code forgets it (gfx_vk_exec.c)
 int vk_window_bottom_up(void);                                   // the game draws in lower-left origin mode: its window image is stored bottom-up (gfx_vk_exec.c)
 VkImageView vk_tex_view(const tex_t *t, const view_t *v, int dim, int arrayed, int as_attachment, vkimg_t **img_out);   // a view for sampling / storage / rendering
+int vk_tex_is_live(const tex_t *t);
+void vk_pool_life_rlock(void);
+void vk_pool_life_runlock(void);
 void vk_watch(const vkimg_t *im, const char *what);   // DM_VK_WATCH (gfx_vk_exec.c)
 vkimg_t *vk_tex_by_id(int tid, const view_t **view_out, const tex_t **tex_out);   // registered texture ID → image (NULL if none)
 VkSampler vk_samp_by_id(int sid);
@@ -178,12 +192,27 @@ typedef struct {
     uint32_t in_locs, out_locs;         // the vec4 (or per-vertex vec4) inputs and outputs it declares, by location
     int setmemo;                        // gfx_vk_exec.c stage_set: 1 its set may be memoized per stage, 2 not (it reads handles or addresses from uniform buffer memory), 0 not known yet
     uint64_t memo_bind_gen, memo_bind_hash;   // stage_set: the stage generation and the shader's relevant handle signature
+#if defined(DM_OHOS)
+    uint16_t seen_binding; uint8_t has_seen;   // injected pool_seen SSBO binding for on-demand bindless texture upload
+    uint8_t y_mul;   // >1 when LocalSize.y was halved to fit maxComputeWorkGroupInvocations (multiply dispatch y by y_mul)
+    uint64_t sb_rw_mask;   // bit i = 1 iff SPIR-V actually writes/atomics into SSBO binding index i
+    VkDescriptorSetLayout pool_dsl;
+    uint64_t pool_sig;
+    int8_t pool_set;   // -1 if inline in s->set; else dedicated bindless pool set (3=VS, 4=FS, 1=CS)
+#endif
 } vkshader_t;
 vkshader_t *vk_shader(uint64_t key, int stage);   // NULL when the bundle has no such shader
 VkShaderModule vk_shader_module(vkshader_t *s, uint64_t um, uint64_t im, uint32_t xo, int fd);   // the module, or its variant (integer views; extra outputs; fragment depth written)
 void vk_shaders_open(const char *path);
 VkBuffer vk_support_buffer(void);
 VkBuffer vk_zero_buffer(void);
+#if defined(DM_OHOS)
+enum { VK_SEEN_CAP = 16384 };
+VkBuffer vk_seen_buffer(void);
+uint32_t vk_seen_poll(void);
+int vk_seen_is_set(uint32_t tid);
+void vk_seen_clear(uint32_t tid);
+#endif
 
 // ---- replay (gfx_vk_exec.c) ----
 void vk_exec_reset(void);   // per submission

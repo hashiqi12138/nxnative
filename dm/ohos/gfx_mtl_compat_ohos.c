@@ -22,12 +22,21 @@ uint64_t g_nvn_discards[2];
 void (*g_nvn_on_shader)(const uint8_t *, const void *, uint64_t, uint32_t);
 
 // ---- memory pool ----
-void mtl_pool_addressed(const void *mem, uint64_t size) { (void)mem; (void)size; }
+extern void vk_pool_mark_addressed(const void *mem, uint64_t size);
+extern void vk_pool_set_flags(const void *mem, int flags);
+void mtl_pool_addressed(const void *mem, uint64_t size) { vk_pool_mark_addressed(mem, size); }
 void mtl_pool_replace(const void *const *del, int ndel, const void *const *add, const uint64_t *size, int nadd) {
     for (int i = 0; i < ndel; i++) mtl_pool_del(del[i]);
-    for (int i = 0; i < nadd; i++) mtl_pool_add(add[i], size[i]);
+    for (int i = 0; i < nadd; i++) {
+        mtl_pool_add(add[i], size[i]);
+        vk_pool_set_flags(add[i], NVN_MEMORY_POOL_FLAGS_VIRTUAL | NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS);
+    }
 }
 void mtl_sp_phys_gone(const void *mem, uint64_t size) { (void)mem; (void)size; }
+void mtl_bbuf_add(const void *buf_obj, const void *pool, const void *mem, uint64_t size) { (void)buf_obj; (void)pool; (void)mem; (void)size; }
+void mtl_bbuf_del(const void *buf_obj) { (void)buf_obj; }
+void mtl_bbuf_drop_pool(const void *pool) { (void)pool; }
+void mtl_alias_drop_range(const void *pool, const void *base, uint64_t off, uint64_t size) { (void)pool; (void)base; (void)off; (void)size; }
 int mtl_addr_known(uint64_t addr, uint64_t len) { void *buf; uint64_t off; return mtl_addr(addr, len, &buf, &off); }
 
 // ---- submit / queue / fence ----
@@ -130,6 +139,7 @@ int mtl_present_queue_ms(uint64_t n, double *ms) { (void)n; if (ms) *ms = 0; ret
 // ---- display link ----
 uint64_t mtl_link_drain_take_ns(void) { return 0; }
 int mtl_link_rate(void) { return 60; }
+int mtl_link_screen_slow(int rate) { (void)rate; return 0; }
 int mtl_link_stalled(void) { return 0; }
 int mtl_link_tick(uint64_t n, double *target, double *lead_ms, int *ticks, double *gap_ms) {
     (void)n; if (target) *target = 0; if (lead_ms) *lead_ms = 0; if (ticks) *ticks = 0; if (gap_ms) *gap_ms = 0; return 0;
@@ -178,6 +188,15 @@ void mtl_prog_snapshot(prog_t *copy, const prog_t *source) { *copy = *source; }
 // is copied, so the worker replays closed nodes while the game thread still records. The Vulkan replay fills one command buffer per
 // submission serially, so streaming stays off and the job is enqueued when recording ends - the path this port already uses.
 int mtl_sub_stream_on(void) { return 0; }
+int mtl_sub_can_coalesce(int has_write) { (void)has_write; return 0; }
+void mtl_sub_coalesce_step(void) {}
+uint64_t mtl_reg_gen_now(void) { return 0; }
+void mtl_sub_set_reg_gen(uint64_t rg) { (void)rg; }
+void mtl_cs_sb_masks(uint64_t serial, uint32_t *ro, uint32_t *wr) {
+    (void)serial;
+    if (ro) *ro = 0;
+    if (wr) *wr = 0xffffu;
+}
 // Reached only for a job already open for streaming (j->open), which never happens here; the snapshot itself is the same copy.
 void mtl_prog_snapshot_pin(prog_t *copy, const prog_t *source) { *copy = *source; }
 void mtl_prog_prefetch(const prog_t *p) { (void)p; }
@@ -248,6 +267,7 @@ int mavc_bt709(const mavc *a, int h) { (void)a; (void)h; return 0; }            
 // textures written without an NVN flush (e.g. TotK's 121-layer ASTC terrain arrays) get uploaded.
 int vk_tex_cpu_rewritten(const tex_t *t);
 int mtl_tex_cpu_rewritten(const tex_t *t) { return vk_tex_cpu_rewritten(t); }
+int mtl_tex_cpu_flushed(const tex_t *t) { return vk_tex_cpu_rewritten(t); }
 // The display link's pacing mode (120 fps following the screen): a Metal-only pacer. The OHOS present is FIFO-paced instead,
 // so the mode is accepted and ignored.
 void mtl_link_mode_set(int mode) { (void)mode; }

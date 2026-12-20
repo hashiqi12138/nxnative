@@ -12,6 +12,9 @@
 #ifndef MAP_ANON
 #define MAP_ANON MAP_ANONYMOUS
 #endif
+#ifndef MAXTHREADNAMESIZE
+#define MAXTHREADNAMESIZE 64
+#endif
 // Darwin's pthread_setname_np names only the calling thread (one argument); Linux takes the thread too
 int dm_setname_self(const char *name);
 #define DM_SETNAME_PICK(_1, _2, NAME, ...) NAME

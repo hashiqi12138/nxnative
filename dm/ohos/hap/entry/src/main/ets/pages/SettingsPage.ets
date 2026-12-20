@@ -71,6 +71,7 @@ export struct SettingsPage {
   @State audioVolume: number = 100;
   @State audioMuted: boolean = false;
   @State fpsDefaultVisible: boolean = true;
+  @State aspectMode: string = 'stretch';
   /** Bytes on disk; -1 while the walk runs. */
   @State gamesBytes: number = -1;
   @State cacheBytes: number = -1;
@@ -142,9 +143,13 @@ export struct SettingsPage {
       const av = lib.getSync('audioVolume', 100) as number;
       const am = lib.getSync('audioMuted', false) as boolean;
       const fv = lib.getSync('fpsVisible', true) as boolean;
+      const ar = lib.getSync('aspectMode', 'stretch') as string;
       if (typeof av === 'number') this.audioVolume = Math.max(0, Math.min(100, av));
       if (typeof am === 'boolean') this.audioMuted = am;
       if (typeof fv === 'boolean') this.fpsDefaultVisible = fv;
+      if (typeof ar === 'string' && (ar === 'stretch' || ar === '16:9' || ar === '4:3' || ar === '21:9')) {
+        this.aspectMode = ar;
+      }
       dmhost.setAudioVolume(this.audioVolume);
       dmhost.setAudioMuted(this.audioMuted);
     } catch (e) {
@@ -270,6 +275,16 @@ export struct SettingsPage {
     if (!ctx) return;
     preferences.getPreferences(ctx, PREF_LIBRARY).then((lib: preferences.Preferences) => {
       lib.putSync('fpsVisible', on);
+      lib.flush();
+    }).catch(() => {});
+  }
+
+  private saveAspectMode(mode: string): void {
+    this.aspectMode = mode;
+    const ctx = this.getUIContext().getHostContext();
+    if (!ctx) return;
+    preferences.getPreferences(ctx, PREF_LIBRARY).then((lib: preferences.Preferences) => {
+      lib.putSync('aspectMode', mode);
       lib.flush();
     }).catch(() => {});
   }
@@ -661,6 +676,48 @@ export struct SettingsPage {
             Toggle({ type: ToggleType.Switch, isOn: this.fpsDefaultVisible })
               .selectedColor(Semantic.accent)
               .onChange((isOn: boolean) => this.saveHudDefault(isOn))
+          }
+          .width('100%')
+          .padding({ top: Space.s2, bottom: Space.s2 })
+
+          Column({ space: Space.s2 }) {
+            Row() {
+              Text('画面比例')
+                .fontSize(Font.label)
+                .fontColor(TextToken.secondary)
+                .layoutWeight(1)
+              Text(this.aspectMode === 'stretch' ? '铺满全屏' : this.aspectMode)
+                .fontSize(Font.caption)
+                .fontColor(Semantic.accent)
+            }
+            .width('100%')
+            Row({ space: Space.s2 }) {
+              Button('铺满全屏')
+                .layoutWeight(1).height(32).fontSize(Font.caption)
+                .fontColor(this.aspectMode === 'stretch' ? TextToken.inverse : TextToken.secondary)
+                .backgroundColor(this.aspectMode === 'stretch' ? Semantic.accent : Bg.card)
+                .borderRadius(Radius.sm)
+                .onClick(() => this.saveAspectMode('stretch'))
+              Button('16:9')
+                .layoutWeight(1).height(32).fontSize(Font.caption)
+                .fontColor(this.aspectMode === '16:9' ? TextToken.inverse : TextToken.secondary)
+                .backgroundColor(this.aspectMode === '16:9' ? Semantic.accent : Bg.card)
+                .borderRadius(Radius.sm)
+                .onClick(() => this.saveAspectMode('16:9'))
+              Button('4:3')
+                .layoutWeight(1).height(32).fontSize(Font.caption)
+                .fontColor(this.aspectMode === '4:3' ? TextToken.inverse : TextToken.secondary)
+                .backgroundColor(this.aspectMode === '4:3' ? Semantic.accent : Bg.card)
+                .borderRadius(Radius.sm)
+                .onClick(() => this.saveAspectMode('4:3'))
+              Button('21:9')
+                .layoutWeight(1).height(32).fontSize(Font.caption)
+                .fontColor(this.aspectMode === '21:9' ? TextToken.inverse : TextToken.secondary)
+                .backgroundColor(this.aspectMode === '21:9' ? Semantic.accent : Bg.card)
+                .borderRadius(Radius.sm)
+                .onClick(() => this.saveAspectMode('21:9'))
+            }
+            .width('100%')
           }
           .width('100%')
           .padding({ top: Space.s2, bottom: Space.s2 })

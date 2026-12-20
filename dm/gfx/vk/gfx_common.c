@@ -50,13 +50,13 @@ void mtl_sbq_take(mtl_sbq *t, uint64_t addr, uint64_t size) { (void)t; (void)add
 void mtl_sbq_seal(mtl_sbq *t) { (void)t; }
 void mtl_sbq_set(mtl_sbq *t) { (void)t; }
 void mtl_sbq_release(mtl_sbq *t, uint64_t fence) { (void)t; (void)fence; }
-void mtl_pool_unaddress(const void *mem, uint64_t size) { (void)mem; (void)size; }
-void mtl_vbuf_add(const void *buf_obj, const void *pool, const void *mem, uint64_t size) { (void)buf_obj; (void)pool; (void)mem; (void)size; }
-void mtl_vbuf_del(const void *buf_obj) { (void)buf_obj; }
-void mtl_vbuf_drop_pool(const void *pool) { (void)pool; }
-void mtl_vbuf_drop_range(const void *mem, uint64_t size) { (void)mem; (void)size; }
+__attribute__((weak)) void mtl_pool_unaddress(const void *mem, uint64_t size) { (void)mem; (void)size; }
+__attribute__((weak)) void mtl_vbuf_add(const void *buf_obj, const void *pool, const void *mem, uint64_t size) { (void)buf_obj; (void)pool; (void)mem; (void)size; }
+__attribute__((weak)) void mtl_vbuf_del(const void *buf_obj) { (void)buf_obj; }
+__attribute__((weak)) void mtl_vbuf_drop_pool(const void *pool) { (void)pool; }
+__attribute__((weak)) void mtl_vbuf_drop_range(const void *mem, uint64_t size) { (void)mem; (void)size; }
 void mtl_vtex_drop_pool(const void *pool) { (void)pool; }
-void mtl_vtouch_add(const void *mem, uint64_t size) { (void)mem; (void)size; }
+__attribute__((weak)) void mtl_vtouch_add(const void *mem, uint64_t size) { (void)mem; (void)size; }
 void dm_gfx_passdump_next(long n) { (void)n; }
 void dm_gfx_shot_at(long k, const char *path) { (void)k; (void)path; }
 void dm_gfx_texdump_next(const char *path) { (void)path; }

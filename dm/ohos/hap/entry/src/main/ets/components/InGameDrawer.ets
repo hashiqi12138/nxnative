@@ -1,4 +1,4 @@
-/*
+﻿/*
  * InGameDrawer.ets - Frosted glass slide-over quick drawer for in-game controls (Phase 2).
  *
  * Keeps steppers instead of HarmonyOS Slider to avoid stray floating value-bubble overlays,
@@ -22,6 +22,7 @@ export struct InGameDrawer {
   @Prop floatingStick: boolean = false;
   @Prop hudMode: number = 1;
   @Prop hudRightCorner: boolean = true;
+  @Prop aspectMode: string = 'stretch';
   @Prop recording: boolean = true;
 
   onClose: () => void = () => {};
@@ -36,6 +37,7 @@ export struct InGameDrawer {
   onOpenPadEditor: () => void = () => {};
   onSetHudMode: (mode: number) => void = (_m: number) => {};
   onSetHudCorner: (right: boolean) => void = (_r: boolean) => {};
+  onSetAspectMode: (mode: string) => void = (_m: string) => {};
   onToggleRecording: () => void = () => {};
   onOpenReport: () => void = () => {};
   onRequestExit: () => void = () => {};
@@ -281,6 +283,47 @@ export struct InGameDrawer {
                 .border({ width: 1, color: Surface.hairlineTop, radius: Radius.md })
                 .borderRadius(Radius.md)
                 .onClick(() => this.onOpenPadEditor())
+            }
+            .width('100%')
+            .padding(Space.s3)
+            .backgroundColor(Bg.card)
+            .borderRadius(Radius.md)
+            .border({ width: 1, color: Surface.hairlineSoft })
+
+            // Aspect Ratio Card
+            Column({ space: Space.s2 }) {
+              Text('画面比例')
+                .fontSize(Font.caption)
+                .fontWeight(FontWeight.Bold)
+                .fontColor(TextToken.primary)
+                .width('100%')
+              Row({ space: Space.s2 }) {
+                Button('全屏')
+                  .layoutWeight(1).height(30).fontSize(Font.caption)
+                  .fontColor(this.aspectMode === 'stretch' ? TextToken.inverse : TextToken.secondary)
+                  .backgroundColor(this.aspectMode === 'stretch' ? Semantic.accent : Bg.elevated)
+                  .borderRadius(Radius.sm)
+                  .onClick(() => this.onSetAspectMode('stretch'))
+                Button('16:9')
+                  .layoutWeight(1).height(30).fontSize(Font.caption)
+                  .fontColor(this.aspectMode === '16:9' ? TextToken.inverse : TextToken.secondary)
+                  .backgroundColor(this.aspectMode === '16:9' ? Semantic.accent : Bg.elevated)
+                  .borderRadius(Radius.sm)
+                  .onClick(() => this.onSetAspectMode('16:9'))
+                Button('4:3')
+                  .layoutWeight(1).height(30).fontSize(Font.caption)
+                  .fontColor(this.aspectMode === '4:3' ? TextToken.inverse : TextToken.secondary)
+                  .backgroundColor(this.aspectMode === '4:3' ? Semantic.accent : Bg.elevated)
+                  .borderRadius(Radius.sm)
+                  .onClick(() => this.onSetAspectMode('4:3'))
+                Button('21:9')
+                  .layoutWeight(1).height(30).fontSize(Font.caption)
+                  .fontColor(this.aspectMode === '21:9' ? TextToken.inverse : TextToken.secondary)
+                  .backgroundColor(this.aspectMode === '21:9' ? Semantic.accent : Bg.elevated)
+                  .borderRadius(Radius.sm)
+                  .onClick(() => this.onSetAspectMode('21:9'))
+              }
+              .width('100%')
             }
             .width('100%')
             .padding(Space.s3)

@@ -164,7 +164,7 @@
  static int crash_read_u64(uint64_t base, int64_t byte_off, uint64_t *out) {
      if (byte_off < 0) {
          uint64_t d = (uint64_t)(-byte_off);
-@@ -275,28 +403,87 @@
+@@ -275,28 +403,103 @@
          }
          if (i >= 0) seen_above = 1;
          if (v < 0x100000000ull || (v & 3)) continue;
@@ -183,6 +183,22 @@
      fputc('\n', f);
  }
 +static struct sigaction g_prev_segv;
++
++#if defined(DM_OHOS)
++typedef struct {
++    bool (*sca_sigaction)(int, siginfo_t *, void *);
++    sigset_t sca_mask;
++    uint64_t sca_flags;
++} dm_sigchain_action_t;
++static bool dm_sigchain_fault(int sig, siginfo_t *si, void *uc_) {
++    if (sig != SIGSEGV && sig != SIGBUS) return false;
++    ucontext_t *uc = (ucontext_t *)uc_;
++    int is_write = (int)((DM_UC_ESR(uc) >> 6) & 1);
++    for (int i = 0; i < g_nfault_hook; i++)
++        if (g_fault_hook[i](si->si_addr, is_write, uc)) return true;
++    return false;
++}
++#endif
 +
  static void on_crash(int sig, siginfo_t *si, void *uc_) {
      ucontext_t *uc = uc_;
@@ -257,7 +273,7 @@
          for (int k = 0; k < 2; k++) { module_t *m = module_of((void *)at[k]);
              n += m ? snprintf(b + n, sizeof b - n, " %s=%s+%#llx", k ? "lr" : "pc", m->name, at[k] - (uint64_t)m->base) : snprintf(b + n, sizeof b - n, " %s=%#llx", k ? "lr" : "pc", at[k]); }
          n += snprintf(b + n, sizeof b - n, "\n");
-@@ -304,14 +491,17 @@
+@@ -304,14 +507,17 @@
          _exit(128 + sig);
      }
      funlockfile(stderr);
@@ -280,7 +296,7 @@
          if (a < 0x100000000ull || (a & 7) || vm_read_overwrite(mach_task_self(), (vm_address_t)a, sizeof w, (vm_address_t)w, &got) != KERN_SUCCESS || got != sizeof w) continue;
          fprintf(stderr, "[dm] *x%d:", i);
          for (int k = 0; k < 6; k++) off("", w[k]);
-@@ -320,19 +510,20 @@
+@@ -320,19 +526,20 @@
      // What the graphics layer knows of the addresses in the registers (dm_gfx_addr_note: the memory pool, a texture's storage, a GPU write the host recorded on the page). A game's own
      // data overwritten with float words (PRAGMATA's render command lists) asks whether the GPU or a host copy wrote there
      for (int i = 0; i < 29; i++) {
@@ -306,7 +322,7 @@
              else continue;
              if (*p == '+' || *p == '-') { long long d = strtoll(p, &p, 0); a += (uint64_t)d; }
              if (*p == '*') { uint64_t v = 0; vm_size_t got = 0; if (vm_read_overwrite(mach_task_self(), (vm_address_t)a, 8, (vm_address_t)&v, &got) != KERN_SUCCESS || got != 8) { fprintf(stderr, "[dm] peek %s: %#llx unreadable\n", tok, (unsigned long long)a); continue; } a = v; }
-@@ -344,11 +535,17 @@
+@@ -344,11 +551,17 @@
              fputc('\n', stderr);
          }
      }
@@ -326,7 +342,7 @@
      _exit(128 + sig);
  }
  // The signal alternate stack is per thread: every guest thread must call this when it starts running (only then can the crash state be printed on the alternate stack on a stack overflow)
-@@ -365,6 +562,37 @@
+@@ -365,6 +578,37 @@
  }
  void crash_install(void) {
      crash_thread_init();
@@ -364,12 +380,33 @@
      struct sigaction sa = {.sa_sigaction = on_crash, .sa_flags = SA_SIGINFO | SA_ONSTACK};
      sigaction(SIGALRM, &sa, 0);
      // Killing watchdogs are turned on only when a test explicitly sets DM_WATCH / DM_WATCH_STALL: the product (the player launches from the desktop, no environment variables) turns on neither.
-@@ -378,8 +606,23 @@
+@@ -378,8 +622,44 @@
          atomic_store(&g_watch_last_ns, watch_now_ns());
          watchdog_start();
      }
 -    sigaction(SIGSEGV, &sa, 0); sigaction(SIGBUS, &sa, 0); sigaction(SIGILL, &sa, 0); sigaction(SIGTRAP, &sa, 0);
 +    sigaction(SIGSEGV, &sa, &g_prev_segv); sigaction(SIGBUS, &sa, 0); sigaction(SIGILL, &sa, 0); sigaction(SIGTRAP, &sa, 0);
++#if defined(DM_OHOS)
++    {
++        static int sigchain_added;
++        if (!sigchain_added) {
++            typedef void (*add_special_fn)(int, dm_sigchain_action_t *);
++            add_special_fn add_sp = (add_special_fn)dlsym(RTLD_DEFAULT, "add_special_signal_handler");
++            if (add_sp) {
++                dm_sigchain_action_t act;
++                memset(&act, 0, sizeof act);
++                act.sca_sigaction = dm_sigchain_fault;
++                sigemptyset(&act.sca_mask);
++                add_sp(SIGSEGV, &act);
++                add_sp(SIGBUS, &act);
++                sigchain_added = 1;
++                LOG("[dm] sigchain: registered fault hook ahead of DFX_SignalHandler");
++            } else {
++                LOG("[dm] sigchain: add_special_signal_handler unavailable (using sigaction)");
++            }
++        }
++    }
++#endif
      // abort() too (an assertion or an uncaught exception in the host or a framework): Big Brain Academy: Brain vs. Brain died once with SIGABRT 11 minutes into a run with nothing
      // in the log and no crash report, so where it came from was lost
      sigaction(SIGABRT, &sa, 0);

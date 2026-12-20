@@ -1,36 +1,6 @@
 --- a/games/game.py
 +++ b/games/game.py
-@@ -5,10 +5,10 @@
- #   game.py pso-gpus <id> (resolve iOS offline pipeline archive GPU architectures from DM_PSO_GPUS, DM_PSO_DEFAULT_GPU and the profile's pso_mtl4 / pso_gpu keys);
- #   game.py dir <id> (print the profile folder); game.py link <id> <link> (point a symlink at the profile folder: make cannot take paths with spaces)
- #   From Python: import game; g = game.load() (takes DM_GAME; there is no default game: unset is an error that lists the profiles); game.by_title(title ID); g.get / g.words / g.int / g.builds() / g.table(file name)
--# DM_GAMES_DIR (folders separated by os.pathsep: ':', ';' on Windows, where ':' is part of a drive letter) adds profile folders outside the repository, searched after dm/games: the NSP script writes a provisional profile for a game without one into
-+# DM_GAMES_DIR (folders separated by ':') adds profile folders outside the repository, searched after dm/games: the NSP script writes a provisional profile for a game without one into
- #   <NSP folder>/<id>_build/profile/<id>/ and points DM_GAMES_DIR at <id>_build/profile, so the shader tools, the host build and build_ipa.sh all find it.
- #   DM_GAMES_FIRST=1 searches DM_GAMES_DIR before dm/games (the NSP script's --provisional: a provisional profile for a game that has one in dm/games, to test the guesses)
--import gzip, os, re, sys
-+import gzip, json, os, re, sys
- from pathlib import Path
- 
- HERE = Path(__file__).resolve().parent
-@@ -116,7 +116,15 @@
- 
- 
- def extra_dirs():   # profile folders outside the repository (DM_GAMES_DIR), searched after dm/games
--    return [Path(p) for p in os.environ.get('DM_GAMES_DIR', '').split(os.pathsep) if p]   # as the NSP script joins them (E:\... would split at its drive colon)
-+    # os.pathsep, not ':': a Windows drive letter is itself a colon, so splitting a ';'-joined list on ':' cut
-+    # 'G:\\nxpk_out\\...\\profile-shaders' into 'G' and '\\nxpk_out\\...', and no folder was found. On POSIX
-+    # os.pathsep is ':' so the documented ':'-separated form still works there.
-+    raw = os.environ.get('DM_GAMES_DIR', '')
-+    sep = os.pathsep
-+    parts = raw.split(sep)
-+    if sep != ':' and len(parts) == 1 and ':' in raw:   # a ':'-joined list on a platform whose pathsep is ';'
-+        parts = raw.split(':')
-+    return [Path(p) for p in parts if p and (sep != ':' or not re.fullmatch(r'[A-Za-z]', p))]
- 
- 
- def search_dirs():   # dm/games, then DM_GAMES_DIR; DM_GAMES_FIRST=1 the other way round
-@@ -181,6 +189,137 @@
+@@ -194,6 +194,140 @@
      return header_multi([(0, g)] + [(int(n), load(i)) for n, i in g.pairs('programs')]) if g.get('programs', '') else header_one(g)
  
  
@@ -50,6 +20,8 @@
 +    ('args', 'DM_GAME_ARGS', 'str'), ('env', 'DM_GAME_ENV', 'str'), ('launch_param', 'DM_GAME_LAUNCH_PARAM', 'str'),
 +    ('mem_map_limit', 'DM_GAME_MEM_MAP_LIMIT', 'int'), ('mem_39bit', 'DM_GAME_MEM_39BIT', 'int'),
 +    ('stdalloc_cap', 'DM_GAME_STDALLOC_CAP', 'u64'),
++    ('snowdrop_large', 'DM_GAME_SNOWDROP_LARGE', 'u64'), ('snowdrop_512k', 'DM_GAME_SNOWDROP_512K', 'u64'),
++    ('snowdrop_64k', 'DM_GAME_SNOWDROP_64K', 'u64'),
 +    ('screen_aspect', 'DM_GAME_SCREEN_ASPECT', 'int'), ('present_display', 'DM_GAME_PRESENT_DISPLAY', 'int'),
 +    ('core_preempt', 'DM_GAME_CORE_PREEMPT', 'int'), ('alloc_big_align', 'DM_GAME_ALLOC_BIG_ALIGN', 'int'),
 +    ('fps_target', 'DM_GAME_FPS_TARGET', 'int'), ('fps_max', 'DM_GAME_FPS_MAX', 'int'),
@@ -60,6 +32,7 @@
 +    ('pad_layout', 'DM_GAME_PAD_LAYOUT', 'int'), ('opmode', 'DM_GAME_OPMODE', 'int'),
 +    ('perf_boost', 'DM_GAME_PERF_BOOST', 'int'), ('tex_flush_upload', 'DM_GAME_TEX_FLUSH_UPLOAD', 'int'),
 +    ('shader_key_skip_off', 'DM_GAME_SHADER_KEY_SKIP_OFF', 'u64'), ('shader_key_skip_len', 'DM_GAME_SHADER_KEY_SKIP_LEN', 'u64'),
++    ('invalidate_wait', 'DM_GAME_INVALIDATE_WAIT', 'int'),
 +    ('tex_dirty_upload', 'DM_GAME_TEX_DIRTY_UPLOAD', 'int'), ('tex_dyn_slots', 'DM_GAME_TEX_DYN_SLOTS', 'int'),
 +    ('tex_copy_staging_build', 'DM_GAME_TEX_COPY_STAGING_BUILD', 'str'), ('tex_copy_staging_pc', 'DM_GAME_TEX_COPY_STAGING_PC', 'u64'),
 +    ('draw_barriers_game', 'DM_GAME_DRAW_BARRIERS_GAME', 'int'), ('upscaler_keys', 'DM_GAME_UPSCALER_KEYS', 'str'),
@@ -168,7 +141,7 @@
  def header_multi(progs):
      """One host over the programs of a multi-program application: every program's constants in one table, dm_games, and DM_GAME_* macros that read the entry of the running program
      (dm_game_cur, main.c: DM_PROGRAM, program 0 without it). progs: [(program index, profile)], program 0 first. A host switches programs by starting again (hle_oe.c), so the entry never changes in a run"""
-@@ -189,8 +328,8 @@
+@@ -202,8 +336,8 @@
          d = {m[1]: m[2] for m in (re.match(r'#define (DM_GAME_\w+) (.*)$', ln) for ln in header_one(g).splitlines()) if m}
          rows.append((n, g, d)); keys += [k for k in d if k not in keys]
      ARR = {'DM_GAME_MODULES': 0, 'DM_GAME_BUILD_MODULES': 2, 'DM_GAME_DISPLAY_VERSIONS': 2}   # brace lists, of strings (their entries in rows of 2 for the two), each padded with NULLs in the table
@@ -179,7 +152,7 @@
      typ = lambda v: 'const char *' if v.startswith('"') else 'uint64_t ' if v.endswith('ull') else 'int '
      fld = lambda k: k[len('DM_GAME_'):].lower()
      # A macro's size in the table: the longest list among the programs
-@@ -201,6 +340,7 @@
+@@ -214,6 +348,7 @@
          vs = {typ(d[k]) for _, _, d in rows if k in d}
          if len(vs) > 1: sys.exit(f'{k}: different types among the programs')
      L = [f'// Generated by dm/games/game.py from the profiles of programs {", ".join(f"{n} ({g.id})" for n, g, _ in rows)}; do not edit', '#pragma once', '#include <stdint.h>', '#include <stddef.h>', '#define DM_GAME_MULTI 1',
@@ -187,25 +160,10 @@
           'typedef struct { int program; ' + ' '.join(f'{typ(next(d[k] for _, _, d in rows if k in d))}{fld(k)};' for k in scalars) + ' ' + ' '.join(f'const char *{fld(k)}[{sz[k] or 1}];' for k in ARR) + ' } dm_game_t;']
      ents = []
      for n, g, d in rows:
-@@ -264,8 +404,6 @@
-     if vcr not in ('on', 'off'): sys.exit(f'{g.id}: vconv_range must be on or off: {vcr}')
-     mml = g.get('mem_map_limit', '')   # MapPhysicalMemory refused beyond the application pool, as on Horizon (hle_svc.c): on / off (unset: on for Switch 2, off for Switch 1)
-     if mml not in ('', 'on', 'off'): sys.exit(f'{g.id}: mem_map_limit must be on or off: {mml}')
--    m39 = g.get('mem_39bit', 'off')   # the game keeps tags at bit 39 and above of its pointers: the Mac keeps the guest block below 2^39 (hle_svc.c)
--    if m39 not in ('on', 'off'): sys.exit(f'{g.id}: mem_39bit must be on or off: {m39}')
-     sp = g.words('snowdrop_pools', '')   # Snowdrop's large, 512 KB and 64 KB page ranges in MB when the alias region cannot hold 12 GB (hle_svc.c snowdrop_pools; under 4 GB in all)
-     if sp:
-         try:
-@@ -314,13 +452,17 @@
-          f'#define DM_GAME_ENV {q(g.get("game_env", ""))}',   # KEY=VALUE pairs getenv answers (hle_os.c; Absolum: .NET's DOTNET_GCRegionRange)
-          f'#define DM_GAME_LAUNCH_PARAM {q(g.get("launch_param", ""))}',   # what oe::TryPopLaunchParameter hands over once (hle_oe.c; a program another program of the application launches: Super Mario 3D All-Stars)
-          f'#define DM_GAME_MEM_MAP_LIMIT {-1 if not mml else int(mml == "on")}',
--         f'#define DM_GAME_MEM_39BIT {int(m39 == "on")}',
-          f'#define DM_GAME_STDALLOC_CAP {int(g.get("stdalloc_cap", "0"), 0):#x}ull',   # StandardAllocator's address space with virtual address memory (hle_svc.c); 0 = what the alias region has room for
+@@ -321,7 +456,12 @@
           f'#define DM_GAME_SNOWDROP_LARGE {sp_mb[0] << 20:#x}ull',   # Snowdrop three-pool compact layout in bytes when alias_room() < 12 GB (hle_svc.c snowdrop_pools)
           f'#define DM_GAME_SNOWDROP_512K {sp_mb[1] << 20:#x}ull',
           f'#define DM_GAME_SNOWDROP_64K {sp_mb[2] << 20:#x}ull',
-          f'#define DM_GAME_SCREEN_ASPECT {("off", "on").index(g.get("screen_aspect", "off"))}',   # stubs that follow a screen taller than 16:9 (DM_SCREEN_ASPECT): off / on
 -         f'#define DM_GAME_DISPLAY_VERSIONS {vers}',
 +         # One empty row when the profile has no build rows: the brace list must stay non-empty (a host's table is a fixed
 +         # bound and reads NULL rows past DM_GAME_NVERSIONS).
@@ -215,11 +173,11 @@
 +         f'#define DM_GAME_NVERSIONS {len([b for b in g.builds().values() if "main" in b])}',
           f'#define DM_GAME_PRESENT_DISPLAY {int(pi == "display")}',
           f'#define DM_GAME_CORE_PREEMPT {int(cp == "on")}',
-          f'#define DM_GAME_ALLOC_BIG_ALIGN {int(aba == "on")}',
-@@ -331,7 +473,10 @@
+          f'#define DM_GAME_FPS_TARGET {int(ft)}',
+@@ -330,26 +470,56 @@
+          f'#define DM_GAME_UE_TEXTURE_POOL {int(utp)}',
           f'#define DM_GAME_UE_FPS_CVAR {q(ufc)}',
           f'#define DM_GAME_PRESENT_SNAP {int(ps == "on")}',
-          f'#define DM_GAME_PSO_MTL4 {int(p4 == "on")}',
 -         *([f'#define DM_GAME_SHARED_FONT_TTF {int(sf == "ttf")}'] if g.get('shared_font', '') else []),   # without the key the host decides by the SDK version (hle_sdk16.c)
 +         # Always defined, with HAS_SHARED_FONT telling whether the profile set it: without the key the host decides by the
 +         # SDK version (hle_sdk16.c). A runtime host reads the same two values from its table (OHOS P4.1).
@@ -228,10 +186,9 @@
           f'#define DM_GAME_PAD_LAYOUT {("simple", "full", "touch").index(pl)}',
           f'#define DM_GAME_OPMODE {int(om == "console")}',
           f'#define DM_GAME_PERF_BOOST {int(pm == "boost")}',
-@@ -343,19 +488,46 @@
-          f'#define DM_GAME_DRAW_BARRIERS_GAME {int(dbr == "game")}',
+          f'#define DM_GAME_SHADER_KEY_SKIP_OFF {sko:#x}', f'#define DM_GAME_SHADER_KEY_SKIP_LEN {skl:#x}',
+          f'#define DM_GAME_INVALIDATE_WAIT {int(iw == "on")}',
           f'#define DM_GAME_UPSCALER_KEYS {q(",".join(ups))}', f'#define DM_GAME_UPSCALER_N {len(ups)}',
-          f'#define DM_GAME_VCONV_RANGE {int(vcr == "on")}',
 -         *([f'#define DM_GAME_NVN_API_MAJOR {api.split(".")[0]}', f'#define DM_GAME_NVN_API_MINOR {api.split(".")[1]}'] if g.get('device_api', '') else []),   # without the key: by the SDK version (hle_nvn.c nvn_api)
 +         # As above: always defined, HAS_DEVICE_API says whether the profile set them; without the key the version comes
 +         # from the SDK (hle_nvn.c nvn_api).

@@ -417,6 +417,22 @@ void crash_dump_stack(FILE *f, uint64_t fp, uint64_t sp) {
 }
 static struct sigaction g_prev_segv;
 
+#if defined(DM_OHOS)
+typedef struct {
+    bool (*sca_sigaction)(int, siginfo_t *, void *);
+    sigset_t sca_mask;
+    uint64_t sca_flags;
+} dm_sigchain_action_t;
+static bool dm_sigchain_fault(int sig, siginfo_t *si, void *uc_) {
+    if (sig != SIGSEGV && sig != SIGBUS) return false;
+    ucontext_t *uc = (ucontext_t *)uc_;
+    int is_write = (int)((DM_UC_ESR(uc) >> 6) & 1);
+    for (int i = 0; i < g_nfault_hook; i++)
+        if (g_fault_hook[i](si->si_addr, is_write, uc)) return true;
+    return false;
+}
+#endif
+
 static void on_crash(int sig, siginfo_t *si, void *uc_) {
     ucontext_t *uc = uc_;
     // The first thing that happens, before any hook or lock: one write(2) to the report's own descriptor. If a crash
@@ -607,6 +623,27 @@ void crash_install(void) {
         watchdog_start();
     }
     sigaction(SIGSEGV, &sa, &g_prev_segv); sigaction(SIGBUS, &sa, 0); sigaction(SIGILL, &sa, 0); sigaction(SIGTRAP, &sa, 0);
+#if defined(DM_OHOS)
+    {
+        static int sigchain_added;
+        if (!sigchain_added) {
+            typedef void (*add_special_fn)(int, dm_sigchain_action_t *);
+            add_special_fn add_sp = (add_special_fn)dlsym(RTLD_DEFAULT, "add_special_signal_handler");
+            if (add_sp) {
+                dm_sigchain_action_t act;
+                memset(&act, 0, sizeof act);
+                act.sca_sigaction = dm_sigchain_fault;
+                sigemptyset(&act.sca_mask);
+                add_sp(SIGSEGV, &act);
+                add_sp(SIGBUS, &act);
+                sigchain_added = 1;
+                LOG("[dm] sigchain: registered fault hook ahead of DFX_SignalHandler");
+            } else {
+                LOG("[dm] sigchain: add_special_signal_handler unavailable (using sigaction)");
+            }
+        }
+    }
+#endif
     // abort() too (an assertion or an uncaught exception in the host or a framework): Big Brain Academy: Brain vs. Brain died once with SIGABRT 11 minutes into a run with nothing
     // in the log and no crash report, so where it came from was lost
     sigaction(SIGABRT, &sa, 0);

@@ -178,6 +178,9 @@ struct Index {
   @State audioMuted: boolean = false;
   @State hudRightCorner: boolean = true;
   @State hudMode: number = 1; // 0 = Off, 1 = Compact, 2 = Pro (DiagHud)
+  @State aspectMode: string = 'stretch';
+  @State surfaceW: Length = '100%';
+  @State surfaceH: Length = '100%';
   private physicalPadDim: boolean = false;
   private idleDim: boolean = false;
   private idleTimer: number = -1;
@@ -833,14 +836,49 @@ struct Index {
       const av = lib.getSync('audioVolume', 100) as number;
       const am = lib.getSync('audioMuted', false) as boolean;
       const fv = lib.getSync('fpsVisible', true) as boolean;
+      const ar = lib.getSync('aspectMode', 'stretch') as string;
       if (typeof av === 'number') this.audioVolume = Math.max(0, Math.min(100, av));
       if (typeof am === 'boolean') this.audioMuted = am;
       if (typeof fv === 'boolean') {
         this.fpsVisible = fv;
         this.hudMode = fv ? 1 : 0;
       }
+      if (typeof ar === 'string' && (ar === 'stretch' || ar === '16:9' || ar === '4:3' || ar === '21:9')) {
+        this.aspectMode = ar;
+        this.updateSurfaceBounds();
+      }
       dmhost.setAudioVolume(this.audioVolume);
       dmhost.setAudioMuted(this.audioMuted);
+    }).catch(() => {});
+  }
+
+  private updateSurfaceBounds(): void {
+    if (this.aspectMode === 'stretch' || this.overlayW <= 0 || this.overlayH <= 0) {
+      this.surfaceW = '100%';
+      this.surfaceH = '100%';
+      return;
+    }
+    let ratio: number = 16 / 9;
+    if (this.aspectMode === '4:3') ratio = 4 / 3;
+    else if (this.aspectMode === '21:9') ratio = 21 / 9;
+    const screenRatio: number = this.overlayW / this.overlayH;
+    if (screenRatio > ratio) {
+      this.surfaceH = this.overlayH;
+      this.surfaceW = Math.round(this.overlayH * ratio);
+    } else {
+      this.surfaceW = this.overlayW;
+      this.surfaceH = Math.round(this.overlayW / ratio);
+    }
+  }
+
+  private setAspectMode(mode: string): void {
+    this.aspectMode = mode;
+    this.updateSurfaceBounds();
+    const ctx = this.getUIContext().getHostContext();
+    if (!ctx) return;
+    preferences.getPreferences(ctx, 'library').then((lib: preferences.Preferences) => {
+      lib.putSync('aspectMode', mode);
+      lib.flush();
     }).catch(() => {});
   }
 
@@ -1976,8 +2014,8 @@ struct Index {
   build() {
     Stack() {
       XComponent({ id: 'dmhost', type: XComponentType.SURFACE, controller: this.controller })
-        .width('100%')
-        .height('100%')
+        .width(this.surfaceW)
+        .height(this.surfaceH)
         .onLoad(() => {
           this.reportSurface();
           this.startOnce();
@@ -2074,6 +2112,7 @@ struct Index {
         floatingStick: this.floatingStick,
         hudMode: this.hudMode,
         hudRightCorner: this.hudRightCorner,
+        aspectMode: this.aspectMode,
         recording: this.recording,
         onClose: () => { this.quickMenuOpen = false; },
         onVolumeDelta: (d: number) => {
@@ -2123,6 +2162,9 @@ struct Index {
         },
         onSetHudCorner: (right: boolean) => {
           this.hudRightCorner = right;
+        },
+        onSetAspectMode: (mode: string) => {
+          this.setAspectMode(mode);
         },
         onToggleRecording: () => { this.toggleRecording(); },
         onOpenReport: () => {
@@ -2188,6 +2230,7 @@ struct Index {
         this.overlayW = w;
         this.overlayH = h;
         this.aspect = h / w;
+        this.updateSurfaceBounds();
         this.drawPad();
         if (this.fpsTimer < 0 && this.fpsVisible) this.fpsTimer = setInterval(() => this.fpsPoll(), 500);
       }

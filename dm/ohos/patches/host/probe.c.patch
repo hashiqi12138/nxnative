@@ -58,13 +58,10 @@
              if (g_probe[i].dump & 0x1000000) { uint64_t p = 0; vm_size_t g = 0; if (!vm_read_overwrite(mach_task_self(), at, 8, (vm_address_t)&p, &g) && p) at = p + g_probe[i].dpost; else at = 0; }   // @*offset[+post]: dereference first, then dump (post bytes further on)
              if (at && !vm_read_overwrite(mach_task_self(), at, 16, (vm_address_t)b, &got) && got == 16) {
                  fprintf(stderr, " [%sx%d+%#lx]", (g_probe[i].dump & 0x1000000) ? "*" : "", dr, g_probe[i].dump & 0xffffff);
-@@ -146,12 +147,12 @@
+@@ -145,10 +146,10 @@
+                 fputc('=', stderr); for (int k = 0; k < 16; k++) fprintf(stderr, "%02x", b[k]); }
          }
          fputc('\n', stderr);
-         { static long xd = -2; if (xd == -2) { const char *e = getenv("DM_PROBE_X2"); xd = e ? strtol(e, 0, 16) : -1; }   // DM_PROBE_X2=bytes: also print the memory x2 points to (to read object fields)
--          if (xd > 0) { uint64_t at = uc->uc_mcontext->__ss.__x[2]; uint8_t b[512]; vm_size_t got = 0; long n = xd > 512 ? 512 : xd;
-+          if (xd > 0) { uint64_t at = DM_UC_SS(uc)->__x[2]; uint8_t b[512]; vm_size_t got = 0; long n = xd > 512 ? 512 : xd;
-             if (!vm_read_overwrite(mach_task_self(), at, n, (vm_address_t)b, &got)) { fprintf(stderr, "[dm]   [x2]:"); for (long k = 0; k < (long)got; k += 8) { uint64_t v; memcpy(&v, b + k, 8); fprintf(stderr, "%s%llx", k % 32 ? " " : "\n[dm]   ", (unsigned long long)v); } fputc('\n', stderr); } } }
 -        if (g_probe[i].hreg >= 0) probe_heapwalk(uc->uc_mcontext->__ss.__x[g_probe[i].hreg]);
 -        dm_backtrace(uc->uc_mcontext->__ss.__fp);
 +        if (g_probe[i].hreg >= 0) probe_heapwalk(DM_UC_SS(uc)->__x[g_probe[i].hreg]);
@@ -75,7 +72,7 @@
          return 1;
      }
      return 0;
-@@ -193,7 +194,7 @@
+@@ -190,7 +191,7 @@
  static uint64_t watch_val(void) { uint64_t v = 0; memcpy(&v, (void *)g_wat, g_wlen < 8 ? g_wlen : 8); return v; }
  // Decode the store at pc: its address, size and data (up to 64 bytes); the base register write-back (wb: register number, value) for pre- and post-index forms. 0 when not a decodable store
  static int watch_decode(ucontext_t *uc, uint32_t in, uint64_t *ea, unsigned *len, uint8_t *data, int *wb, uint64_t *wbv) {
@@ -84,7 +81,7 @@
  #define XN(r) ((r) == 31 ? ss->__sp : (r) == 29 ? ss->__fp : (r) == 30 ? ss->__lr : ss->__x[r])        // base register: 31 = sp
  #define XT(r) ((r) == 31 ? 0 : (r) == 29 ? ss->__fp : (r) == 30 ? ss->__lr : ss->__x[r])                // data register: 31 = zero
      unsigned rt = in & 31, rn = (in >> 5) & 31, v = (in >> 26) & 1; *wb = -1;
-@@ -206,7 +207,7 @@
+@@ -203,7 +204,7 @@
          int64_t imm = ((int64_t)(int32_t)(in << 10) >> 25) * (int64_t)sz; uint64_t base = XN(rn);
          *ea = type == 1 ? base : base + imm; *len = 2 * sz;
          unsigned r2 = (in >> 10) & 31;
@@ -93,7 +90,7 @@
          else { uint64_t a = XT(rt), b = XT(r2); memcpy(data, &a, sz); memcpy(data + sz, &b, sz); }
          if (type == 1 || type == 3) { *wb = (int)rn; *wbv = base + imm; }
          return 1;
-@@ -228,7 +229,7 @@
+@@ -225,7 +226,7 @@
              addr = base + (s ? x << __builtin_ctz(sz) : x);
          }
          *ea = addr; *len = sz;
@@ -102,7 +99,7 @@
          return 1;
      }
      return 0;
-@@ -238,21 +239,21 @@
+@@ -235,21 +236,21 @@
  static int watch_fault(void *addr, int is_write, void *ucv) {
      uint64_t a = (uint64_t)addr;
      if (!is_write || !g_wat || a < g_wpg || a >= g_wpg + g_wpsz) return 0;
@@ -129,7 +126,7 @@
              funlockfile(stderr);
          }
          return 1;
-@@ -261,7 +262,7 @@
+@@ -258,7 +259,7 @@
      // (its new value lands when it runs on the unprotected page). Tears of the Kingdom's memory-shortage flag is set by such a store, and the page it lies on takes many of them
      { uint32_t in = *(uint32_t *)pc; int ex = (in & 0x3f000000) == 0x08000000, at = (in & 0x3f200c00) == 0x38200000;   // exclusive class (CAS / CASP among them); LD<op> / SWP
        if (ex || at) {
@@ -138,7 +135,7 @@
            uint64_t base = rn == 31 ? ss->__sp : rn == 29 ? ss->__fp : rn == 30 ? ss->__lr : ss->__x[rn];
            if ((in & 0xbfa00000) == 0x88200000) sz *= 2;   // STXP / STLXP: a register pair
            if (base < g_wat + g_wlen && base + sz > g_wat) {
-@@ -383,7 +384,7 @@
+@@ -380,7 +381,7 @@
          uint64_t pg = (uint64_t)getpagesize(), p = a & ~(pg - 1);
          mprotect((void *)(uintptr_t)p, pg, PROT_READ | PROT_WRITE);
          if (atomic_fetch_add(&g_atlog, 1) < 64) { ucontext_t *uc = uc_; char b[256]; int k = snprintf(b, sizeof b, "[dm] atrace %s %#llx (range %d +%#llx):", is_write ? "write" : "read", (unsigned long long)a, i, (unsigned long long)(a - g_at[i].lo));

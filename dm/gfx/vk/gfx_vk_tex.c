@@ -221,12 +221,28 @@ static vkimg_t *img_new(const tex_t *t, const vkfmt_t *f) {
     im->w = d->width ? d->width : 1; im->h = d->target == 0 || d->target == 3 ? 1 : (d->height ? d->height : 1);
     im->d = d->target == 2 ? (d->depth ? d->depth : 1) : 1; im->layers = layers_of(d);
     im->levels = d->levels ? d->levels : 1; im->samples = d->samples > 1 ? d->samples : 1; im->target = d->target; im->nvn_format = d->format;
-    // On devices without hardware BC compression (e.g. OHOS/Maleoon), CPU-decoded RGBA8 expands
-    // BC1/BC7 textures 4x-8x (4096x4096 -> 85.4 MB). Drop mip 0 on large mipmapped BC textures
-    // so Fast Fusion and similar Switch 2 titles stay well below the kernel GPU_OVER_LIMIT cap.
-    if (f->dec && bc_mip_skip() > 0 && im->levels > 1 && im->samples <= 1 &&
-        !(d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) &&
-        (uint64_t)im->w * im->h >= (2048ull * 1024ull)) {
+    // On OHOS/Maleoon, Switch 2 titles stream 1-2 GB of mipmapped BC/ASTC textures while guest RAM
+    // already holds 4+ GB, pushing AnonPage + GL past HarmonyOS's ~7.3 GB RSS_THRESHOLD_KILLER.
+    // Drop mip 0 on large mipmapped compressed textures (both CPU-decoded BC and ASTC) >= 512x512
+    // so GL texture VRAM drops ~4x (matching phone screen density) with faster decode and bandwidth.
+    static uint64_t bc_min_px = 0;
+    if (!bc_min_px) {
+        const char *em = getenv("DM_VK_BC_MIP_MIN");
+#if defined(DM_OHOS)
+        uint64_t side = (em && atoi(em) > 0) ? (uint64_t)atoi(em) : 512ull;
+        bc_min_px = side * side;
+#else
+        bc_min_px = (em && atoi(em) > 0) ? (uint64_t)atoi(em) * (uint64_t)atoi(em) : (2048ull * 1024ull);
+#endif
+    }
+#if defined(DM_OHOS)
+    int mip_cand = (f->dec || f->compressed) && !f->depth && !f->stencil;
+#else
+    int mip_cand = f->dec != 0;
+#endif
+    if (mip_cand && bc_mip_skip() > 0 && im->levels > 1 && im->samples <= 1 &&
+        !(d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_COMPRESSIBLE)) &&
+        (uint64_t)im->w * im->h * (im->layers > 1 ? im->layers : 1) >= bc_min_px) {
         im->mip_skip = 1;
         im->w = im->w > 1 ? im->w >> 1 : 1;
         im->h = im->h > 1 ? im->h >> 1 : 1;
@@ -499,12 +515,26 @@ static void evict_overlaps(uint64_t pool, int64_t off, int64_t size) {
 static vkimg_t *vk_tex_(const tex_t *t);
 vkimg_t *vk_tex(const tex_t *t) { extern int g_prof_on; extern uint64_t g_prof_ns[8]; struct timespec a, b; if (g_prof_on) clock_gettime(CLOCK_MONOTONIC, &a);
     vkimg_t *im = vk_tex_(t); if (g_prof_on) { clock_gettime(CLOCK_MONOTONIC, &b); g_prof_ns[1] += (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec)); } return im; }
+int vk_tex_is_live(const tex_t *t) {
+    if (!t || !t->serial || t->magic != MAGIC('T', 'E', 'X', 0) || t->d.target == NVN_TEXTURE_TARGET_BUFFER) return 0;
+    const vkfmt_t *f = vk_fmt(t->d.format);
+    if (!f) return 0;
+    akey k; memset(&k, 0, sizeof k); k.pool = (uint64_t)(uintptr_t)t->pool; k.off = t->off; k.d = t->d;
+    k.d.flags &= NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_MINIMAL_LAYOUT | (f->depth || f->stencil ? 0 : NVN_TEXTURE_FLAGS_IMAGE);
+    if (k.d.format == 0x38) k.d.format = 0x25;
+    else if (k.d.format == 0x9B) k.d.format = 0x99;
+    else if (k.d.format == 0x9C) k.d.format = 0x9A;
+    pthread_mutex_lock(&g_img_mu);
+    vkimg_t *im = t->pool ? nvn_hm_get(&g_by_key, &k) : nvn_hm_get(&g_by_serial, &t->serial);
+    pthread_mutex_unlock(&g_img_mu);
+    return im != NULL;
+}
 static uint64_t img_budget_bytes(void) {
     static uint64_t b = 1;
     if (b == 1) {
         const char *e = getenv("DM_VK_IMG_BUDGET_MB");
 #if defined(DM_OHOS)
-        b = (e && atoi(e) > 0 ? (uint64_t)atoi(e) : 2048ull) << 20;
+        b = (e && atoi(e) > 0 ? (uint64_t)atoi(e) : 1536ull) << 20;
 #else
         b = e && atoi(e) > 0 ? (uint64_t)atoi(e) << 20 : 0;
 #endif
@@ -554,7 +584,18 @@ static vkimg_t *vk_tex_(const tex_t *t) {
                     else { im->sp_gen = sg; im->pkg_seen = now; }
                 }
             }
-        } else if (fresh) vk_tex_prepare(vk_upload_cmd(), im);
+        } else if (fresh) {
+            VkCommandBuffer ucb = vk_upload_cmd();
+            vk_tex_prepare(ucb, im);
+#if defined(DM_OHOS)
+            if (im->aspect == VK_IMAGE_ASPECT_COLOR_BIT && im->samples <= 1 && !f->compressed && !f->dec && (im->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+                VkClearColorValue z = {{0, 0, 0, 0}};
+                VkImageSubresourceRange sr = {VK_IMAGE_ASPECT_COLOR_BIT, 0, im->levels, 0, im->layers};
+                vkCmdClearColorImage(ucb, im->img, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &sr);
+                vk_img_barrier_all(ucb);
+            }
+#endif
+        }
     } else if (t->mem && lin_copy(im, t, f)) {}
     else if (t->mem && (packaged_tex(t) || (!im->gpu_w && !(f->depth || f->stencil) && nvn_ft_written(t) && (mtl_tex_cpu_written(t), 1)))) {
         im->pkg_used = g_tex_frame;
@@ -565,7 +606,18 @@ static vkimg_t *vk_tex_(const tex_t *t) {
             im->pkg_seen = now;
         }
     } else if (fresh) {
-        if (!tex_init_fill(im, t, f)) vk_tex_prepare(vk_upload_cmd(), im);
+        if (!tex_init_fill(im, t, f)) {
+            VkCommandBuffer ucb = vk_upload_cmd();
+            vk_tex_prepare(ucb, im);
+#if defined(DM_OHOS)
+            if (im->aspect == VK_IMAGE_ASPECT_COLOR_BIT && im->samples <= 1 && !f->compressed && !f->dec && (im->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+                VkClearColorValue z = {{0, 0, 0, 0}};
+                VkImageSubresourceRange sr = {VK_IMAGE_ASPECT_COLOR_BIT, 0, im->levels, 0, im->layers};
+                vkCmdClearColorImage(ucb, im->img, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &sr);
+                vk_img_barrier_all(ucb);
+            }
+#endif
+        }
     }
     return im;
 }
@@ -581,14 +633,21 @@ static int pkg_age_cmp(const void *a, const void *b) { uint64_t x = ((const pkg_
 static void tex_evict_budget(uint64_t budget) {
     if (!budget || g_img_alloc_bytes <= budget) return;
     static uint64_t last_sweep = 0;
-    if (last_sweep && g_tex_frame >= last_sweep && g_tex_frame - last_sweep < 30) return;
+    int urgent = g_img_alloc_bytes > budget + (budget >> 2);
+    if (!urgent && last_sweep && g_tex_frame >= last_sweep && g_tex_frame - last_sweep < 30) return;
     last_sweep = g_tex_frame;
     pkg_age *ev = NULL; size_t nev = 0, ecap = 0;
     for (int m = 0; m < 2; m++) {
         nvn_hmap *h = m ? &g_by_serial : &g_by_key;
         for (uint32_t i = 0; i < h->cap; i++) {
             vkimg_t *im = h->vals[i];
-            if (!im || g_tex_frame - im->used < (im->packaged ? 15u : 60u)) continue;
+            if (!im) continue;
+#if defined(DM_OHOS)
+            uint64_t min_age = urgent ? (im->packaged ? 30u : 15u) : (im->packaged ? 60u : 30u);
+            if (g_tex_frame - im->used < min_age) continue;
+#else
+            if (g_tex_frame - im->used < (im->packaged ? 15u : 60u)) continue;
+#endif
             if (nev == ecap) { ecap = ecap ? ecap * 2 : 512; pkg_age *nw = realloc(ev, ecap * sizeof *ev); if (!nw) break; ev = nw; }
             pkg_age item = {im->used, im, (uint8_t)(m == 0), {0}};
             if (h->klen <= sizeof item.key) memcpy(&item.key, h->keys + (size_t)i * h->klen, h->klen);
@@ -656,7 +715,7 @@ void vk_tex_sweep(void) {
     if ((idle || lru) && (g_tex_frame % 3000 == 0 || lru)) VKLOG("packaged textures: %llu not drawn for %d presents and %llu least recently drawn released their write protection (%llu pages; %llu so far); %d protected runs",
                     (unsigned long long)idle, PKG_IDLE, (unsigned long long)lru, (unsigned long long)(nvn_dirty_released() - before), (unsigned long long)total, runs);
 }
-void vk_tex_drop_pool(const void *pool) {   // the pool is finalized: its textures' images go once the GPU is done with them
+static void vk_tex_drop_pool_imgs(const void *pool) {   // caller holds g_rmu + g_pool_life_rwl(w)
     pthread_mutex_lock(&g_img_mu);
     for (uint32_t i = 0; i < g_by_key.cap; i++) {
         if (!g_by_key.vals[i]) continue;
@@ -871,8 +930,37 @@ uint64_t mtl_samp_seq(void) { return __atomic_load_n(&g_sregs, __ATOMIC_ACQUIRE)
 static pthread_mutex_t g_rmu = PTHREAD_MUTEX_INITIALIZER;
 __attribute__((weak)) uint64_t nvn_jobs_queued(void) { return 0; }
 __attribute__((weak)) uint64_t nvn_replaying_job(void) { return 0; }
+static pthread_rwlock_t g_pool_life_rwl = PTHREAD_RWLOCK_INITIALIZER;
+void vk_pool_life_rlock(void) { pthread_rwlock_rdlock(&g_pool_life_rwl); }
+void vk_pool_life_runlock(void) { pthread_rwlock_unlock(&g_pool_life_rwl); }
+void vk_tex_drop_pool(const void *pool) {   // pool finalized: retire its descriptor registrations before tearing down its images
+    if (!pool) return;
+    pthread_rwlock_wrlock(&g_pool_life_rwl);
+    pthread_mutex_lock(&g_rmu);
+    int dropped = 0;
+    for (int i = 0; i < g_ntreg; i++) {
+        if (g_treg[i].cur.ok && (const void *)g_treg[i].cur.t.pool == pool) {
+            g_treg[i].cur.ok = 0; dropped++;
+#if defined(DM_OHOS)
+            vk_seen_clear((uint32_t)i);
+#endif
+        }
+        if (g_treg[i].old) {
+            for (int k = 0; k < TREG_OLD; k++) {
+                if (g_treg[i].old[k].ok && (const void *)g_treg[i].old[k].t.pool == pool) {
+                    g_treg[i].old[k].ok = 0; dropped++;
+                }
+            }
+        }
+    }
+    if (dropped) g_tex_gen++;
+    vk_tex_drop_pool_imgs(pool);
+    pthread_mutex_unlock(&g_rmu);
+    pthread_rwlock_unlock(&g_pool_life_rwl);
+}
 void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
     if (tid < 0) return;
+    if (t && t->pool && t->pool->magic != MAGIC('P', 'O', 'O', 'L')) t = NULL;
     const char *lt = getenv("DM_VK_LOG_TID"); if (lt && tid == atoi(lt)) VKLOG("reg tex %d: serial %llu pool %p+%#llx", tid, (unsigned long long)(t ? t->serial : 0), (const void *)(t ? t->pool : NULL), (unsigned long long)(t ? t->off : 0));
     uint64_t seq = nvn_jobs_queued();
     pthread_mutex_lock(&g_rmu);

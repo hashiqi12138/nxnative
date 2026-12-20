@@ -349,8 +349,8 @@ static void cap_init(void) {
     g_cap.on = 1;
     g_cap.tl_hz = cap_env_int("DM_FRAMES_TL_HZ", 1, 1, 10);
     g_cap.tl_keep = cap_env_int("DM_FRAMES_TL_SECS", 1800, 30, 7200);
-    g_cap.ring_hz = cap_env_int("DM_FRAMES_RING_HZ", 10, 1, 30);
-    int ring_secs = cap_env_int("DM_FRAMES_RING_SECS", 20, 2, 60);
+    g_cap.ring_hz = cap_env_int("DM_FRAMES_RING_HZ", 5, 1, 30);
+    int ring_secs = cap_env_int("DM_FRAMES_RING_SECS", 10, 2, 60);
     int layers = g_cap.ring_hz * ring_secs; if (layers > CAP_RING_MAX) layers = CAP_RING_MAX;
     if ((uint32_t)layers > V.props.limits.maxImageArrayLayers) layers = (int)V.props.limits.maxImageArrayLayers;
     snprintf(g_cap.tl_dir, sizeof g_cap.tl_dir, "%s/frames_tl", root);
