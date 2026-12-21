@@ -72,6 +72,7 @@ export struct SettingsPage {
   @State audioMuted: boolean = false;
   @State fpsDefaultVisible: boolean = true;
   @State aspectMode: string = 'stretch';
+  @State opMode: string = 'auto';
   /** Bytes on disk; -1 while the walk runs. */
   @State gamesBytes: number = -1;
   @State cacheBytes: number = -1;
@@ -144,14 +145,19 @@ export struct SettingsPage {
       const am = lib.getSync('audioMuted', false) as boolean;
       const fv = lib.getSync('fpsVisible', true) as boolean;
       const ar = lib.getSync('aspectMode', 'stretch') as string;
+      const om = lib.getSync('opMode', 'auto') as string;
       if (typeof av === 'number') this.audioVolume = Math.max(0, Math.min(100, av));
       if (typeof am === 'boolean') this.audioMuted = am;
       if (typeof fv === 'boolean') this.fpsDefaultVisible = fv;
       if (typeof ar === 'string' && (ar === 'stretch' || ar === '16:9' || ar === '4:3' || ar === '21:9')) {
         this.aspectMode = ar;
       }
+      if (typeof om === 'string' && (om === 'handheld' || om === 'docked' || om === 'auto')) {
+        this.opMode = om;
+      }
       dmhost.setAudioVolume(this.audioVolume);
       dmhost.setAudioMuted(this.audioMuted);
+      dmhost.setOpMode(this.opMode === 'handheld' ? 0 : this.opMode === 'docked' ? 1 : -1);
     } catch (e) {
       // defaults stand
     }
@@ -285,6 +291,17 @@ export struct SettingsPage {
     if (!ctx) return;
     preferences.getPreferences(ctx, PREF_LIBRARY).then((lib: preferences.Preferences) => {
       lib.putSync('aspectMode', mode);
+      lib.flush();
+    }).catch(() => {});
+  }
+
+  private saveOpMode(mode: string): void {
+    this.opMode = mode;
+    dmhost.setOpMode(mode === 'handheld' ? 0 : mode === 'docked' ? 1 : -1);
+    const ctx = this.getUIContext().getHostContext();
+    if (!ctx) return;
+    preferences.getPreferences(ctx, PREF_LIBRARY).then((lib: preferences.Preferences) => {
+      lib.putSync('opMode', mode);
       lib.flush();
     }).catch(() => {});
   }
@@ -716,6 +733,42 @@ export struct SettingsPage {
                 .backgroundColor(this.aspectMode === '21:9' ? Semantic.accent : Bg.card)
                 .borderRadius(Radius.sm)
                 .onClick(() => this.saveAspectMode('21:9'))
+            }
+            .width('100%')
+          }
+          .width('100%')
+          .padding({ top: Space.s2, bottom: Space.s2 })
+
+          Column({ space: Space.s2 }) {
+            Row() {
+              Text('运行模式（重进游戏生效）')
+                .fontSize(Font.label)
+                .fontColor(TextToken.secondary)
+                .layoutWeight(1)
+              Text(this.opMode === 'handheld' ? '掌机 720p（省电提帧）' : this.opMode === 'docked' ? '主机 900p+' : '默认配置（推荐）')
+                .fontSize(Font.caption)
+                .fontColor(Semantic.accent)
+            }
+            .width('100%')
+            Row({ space: Space.s2 }) {
+              Button('掌机 720p')
+                .layoutWeight(1).height(32).fontSize(Font.caption)
+                .fontColor(this.opMode === 'handheld' ? TextToken.inverse : TextToken.secondary)
+                .backgroundColor(this.opMode === 'handheld' ? Semantic.accent : Bg.card)
+                .borderRadius(Radius.sm)
+                .onClick(() => this.saveOpMode('handheld'))
+              Button('主机 900p+')
+                .layoutWeight(1).height(32).fontSize(Font.caption)
+                .fontColor(this.opMode === 'docked' ? TextToken.inverse : TextToken.secondary)
+                .backgroundColor(this.opMode === 'docked' ? Semantic.accent : Bg.card)
+                .borderRadius(Radius.sm)
+                .onClick(() => this.saveOpMode('docked'))
+              Button('默认配置')
+                .layoutWeight(1).height(32).fontSize(Font.caption)
+                .fontColor(this.opMode === 'auto' ? TextToken.inverse : TextToken.secondary)
+                .backgroundColor(this.opMode === 'auto' ? Semantic.accent : Bg.card)
+                .borderRadius(Radius.sm)
+                .onClick(() => this.saveOpMode('auto'))
             }
             .width('100%')
           }

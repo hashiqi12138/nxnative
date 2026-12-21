@@ -228,6 +228,13 @@ static napi_value js_log(napi_env env, napi_callback_info info) {
 void dm_fps_read(int *now, double *avg_ms, int *avg10);   // gfx_vk_present_ohos.c
 void dm_ohos_audio_set_volume(int vol_0_100);   // audiotoolbox_ohos.c
 void dm_ohos_audio_set_muted(int muted);        // audiotoolbox_ohos.c
+void dm_ohos_set_op_mode(int mode);             // front_ohos.c (-1=auto, 0=handheld, 1=docked)
+static napi_value js_set_op_mode(napi_env env, napi_callback_info info) {
+    napi_value argv[1] = {0}; size_t argc = 1; napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    napi_value undef; napi_get_undefined(env, &undef);
+    if (argc >= 1) dm_ohos_set_op_mode((int)arg_num(env, argv[0]));
+    return undef;
+}
 static napi_value js_set_audio_volume(napi_env env, napi_callback_info info) {
     napi_value argv[1] = {0}; size_t argc = 1; napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
     napi_value undef; napi_get_undefined(env, &undef);
@@ -267,6 +274,7 @@ static napi_value dmhost_init(napi_env env, napi_value exports) {
         {"setSurfaceId", js_set_surface}, {"surfaceLost", js_surface_lost}, {"startGame", js_start},
         {"startDemo", js_demo}, {"stopDemo", js_demo_stop}, {"stopGame", js_stop}, {"prepareExit", js_prepare_exit}, {"setPad", js_set_pad}, {"log", js_log},
         {"getFps", js_get_fps}, {"setAudioVolume", js_set_audio_volume}, {"setAudioMuted", js_set_audio_muted},
+        {"setOpMode", js_set_op_mode},
         {"flushInput", js_flush_input}, {"recording", js_recording},
         {"dumpFrames", js_dump_frames}, {"frameNumber", js_frame_number},
         {"getDiagStats", js_get_diag_stats}, {"getRecentLogs", js_get_recent_logs},

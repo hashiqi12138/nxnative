@@ -370,6 +370,7 @@ struct Index {
     this.status = 'dm: game';
     dmhost.log(`launch: ${titleId} from ${root}`);
     this.loadPadConfig(root);
+    this.applySavedOpMode();
     dmhost.startGame(root, filesDir + '/save', cache);
   }
 
@@ -827,6 +828,23 @@ struct Index {
       lib.putSync('audioMuted', this.audioMuted);
       lib.flush();
     }).catch(() => {});
+  }
+
+  private applySavedOpMode(): void {
+    let mode: string = 'auto';
+    try {
+      const ctx = this.getUIContext().getHostContext();
+      if (ctx) {
+        const lib = preferences.getPreferencesSync(ctx, { name: 'library' });
+        const om = lib.getSync('opMode', 'auto') as string;
+        if (typeof om === 'string' && (om === 'handheld' || om === 'docked' || om === 'auto')) {
+          mode = om;
+        }
+      }
+    } catch (_e) {
+      // default to profile opmode
+    }
+    dmhost.setOpMode(mode === 'handheld' ? 0 : mode === 'docked' ? 1 : -1);
   }
 
   private loadAppAudioPrefs(): void {
@@ -1991,6 +2009,7 @@ struct Index {
       // always called it; this branch was the one that forgot.
       dmhost.stopDemo();
       this.loadPadConfig(root);   // P1.4: the pack's default layout and the user's saved layout (async, draws when loaded)
+      this.applySavedOpMode();
       dmhost.startGame(root, files + '/save', cache);
     } else {
       this.pendingEditOnLoad = false;

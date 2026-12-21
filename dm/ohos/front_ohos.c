@@ -14,6 +14,11 @@
 #include <unistd.h>
 
 static OHNativeWindow *g_win; static int g_win_w, g_win_h; static pthread_mutex_t g_win_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_op_mode_override = -1;   // -1 = follow profile/env.txt, 0 = handheld (720p), 1 = docked (900p/1080p)
+
+void dm_ohos_set_op_mode(int mode) {
+    g_op_mode_override = (mode == 0 || mode == 1) ? mode : -1;
+}
 
 OHNativeWindow *dm_front_window(void) { pthread_mutex_lock(&g_win_mu); OHNativeWindow *w = g_win; pthread_mutex_unlock(&g_win_mu); return w; }
 void dm_ohos_surface_size(int *w, int *h) {
@@ -201,15 +206,43 @@ void dm_ohos_game_start(const char *root, const char *save, const char *temp) {
     snprintf(g_buf[2], sizeof g_buf[2], "%s/log.txt", root);
     if (freopen(g_buf[2], "w", stderr)) setvbuf(stderr, NULL, _IOLBF, 0);
     env_under_root("DM_AOC_DIR", root, g_buf[2], sizeof g_buf[2]);
+    env_under_root("DM_FONT_DIR", root, g_buf[2], sizeof g_buf[2]);
+    env_under_root("DM_SHARED_FONT", root, g_buf[2], sizeof g_buf[2]);
     env_under_root("DM_SHARED_FONT_EXT", root, g_buf[2], sizeof g_buf[2]);
     env_under_root("DM_FPS_LOCKS", root, g_buf[2], sizeof g_buf[2]);
     if (!getenv("DM_AOC_DIR")) {   // a pack with DLC that names no folder: the pack's own aoc/
         struct stat st; snprintf(g_buf[2], sizeof g_buf[2], "%s/aoc", root);
         if (!stat(g_buf[2], &st) && S_ISDIR(st.st_mode)) setenv("DM_AOC_DIR", g_buf[2], 1);
     }
+    if (!getenv("DM_FONT_DIR") && !getenv("DM_SHARED_FONT")) {
+        // HarmonyOS has no macOS Arial Unicode fallback: prefer pack-local fonts/, else the lightweight
+        // system HarmonyOS_Sans.ttf (342 KB TrueType, fits nn::fontll work buffers).
+        struct stat st;
+        snprintf(g_buf[2], sizeof g_buf[2], "%s/fonts", root);
+        if (!stat(g_buf[2], &st) && S_ISDIR(st.st_mode)) {
+            setenv("DM_FONT_DIR", g_buf[2], 1);
+        } else {
+            static const char *const kSysFonts[] = {
+                "/system/fonts/HarmonyOS_Sans.ttf",
+                "/system/fonts/HarmonyOS_Sans_Condensed.ttf",
+                "/system/fonts/NotoSans-Regular.ttf",
+            };
+            for (size_t i = 0; i < sizeof(kSysFonts) / sizeof(kSysFonts[0]); i++) {
+                if (access(kSysFonts[i], R_OK) == 0) {
+                    setenv("DM_SHARED_FONT", kSysFonts[i], 1);
+                    LOG("front: default shared font %s", kSysFonts[i]);
+                    break;
+                }
+            }
+        }
+    }
 #ifdef DM_RELEASE
     unsetenv("DM_CTL");   // as Android's front_android.c: a release build takes no remote key presses (the control file is a development tool)
 #endif
+    if (g_op_mode_override == 0 || g_op_mode_override == 1) {
+        setenv("DM_OPMODE", g_op_mode_override == 0 ? "0" : "1", 1);
+        LOG("front: opmode override = %s", g_op_mode_override == 0 ? "0 (handheld)" : "1 (docked)");
+    }
     LOG("front: root %s", root);
     for (int i = 0; i < 600 && !dm_front_window(); i++) usleep(20 * 1000);   // the XComponent surface normally arrives in a few frames
     if (!dm_front_window()) LOG("[ERR] front: no window after 12 s: the game starts headless (nothing will be shown)");

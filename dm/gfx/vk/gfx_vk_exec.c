@@ -163,7 +163,17 @@ void vk_watch(const vkimg_t *im, const char *what) {
     g_watch_n--; VKLOG("watch: present %llu pass %d (%ux%u): %s %ux%u fmt %d pool %#llx+%#llx (image %p, nvn flags %#x, %d overlapping)", (unsigned long long)g_tex_frame, g_sub_pass - 1, S.pass_w, S.pass_h, what, im->w, im->h, im->fmt,
                        (unsigned long long)im->pool, (unsigned long long)im->off, (const void *)im, im->flags, im->novl);
 }
-static void x_read(void) { const char *c = getenv("DM_VK_CB_DRAWS"); g_x_cbdraws = c ? atoi(c) : 128; g_sub_pass = 0;
+static void x_read(void) {
+    g_sub_pass = 0;
+#if defined(DM_OHOS)
+    // Release builds unset DM_CTL, so live env-var toggling is off: cache the 50+ getenv() calls
+    // after the first submission (hiperf measured ~108M cycles / 6s spent in getenv on NVN queue replay).
+    static int x_cached = 0;
+    if (x_cached) return;
+    const char *ctl_env = getenv("DM_CTL");
+    if (!ctl_env || !*ctl_env) x_cached = 1;
+#endif
+    const char *c = getenv("DM_VK_CB_DRAWS"); g_x_cbdraws = c ? atoi(c) : 128;
     const char *fy = getenv("DM_VK_FLIPY"); g_flipy = !(fy && !atoi(fy));   // on unless DM_VK_FLIPY=0
     if (g_x_listpasses) { g_x_listpasses = 0; setenv("DM_VK_TRACE_PASS", "-1", 1); }
     const char *tp = getenv("DM_VK_TRACE_PASS"); g_x_tracepass = tp ? atoi(tp) : -1;
@@ -937,6 +947,33 @@ static void clear_color(const p_clear_color *c) {
     if (f && f->is_int) for (int i = 0; i < 4; i++) { if (f->is_sint) a.clearValue.color.int32[i] = (int32_t)c->rgba[i]; else a.clearValue.color.uint32[i] = c->rgba[i] > 0 ? (uint32_t)c->rgba[i] : 0; }
     VkClearRect r = {scissor_rect(), 0, 1};
     if (S.pass_open == 2 && (c->mask & 0xf) == 0xf && pass_whole(r.rect)) {   // the whole attachment before any draw: its load op
+#if defined(DM_OHOS)
+        // Maleoon 910 (0x19e5) ignores clearValue.a (zeros alpha) when ClearColor(rgba) is folded into
+        // VkRenderPass loadOp=CLEAR on RGBA16F (and/or non-zero alpha clears), both on 0-draw passes and
+        // passes with draws — wiping Super Mario Odyssey's half-res fog transmittance (alpha=1.0 -> 0.0)
+        // and causing the subsequent composite (dst * srcAlpha) to black out Cap Kingdom.
+        // Use vkCmdClearColorImage directly before pass_commit() so loadOp stays LOAD with exact RGBA.
+        if (V.props.vendorID == 0x19e5u && P_att[c->index].im &&
+            P_att[c->index].im->aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
+            P_att[c->index].im->samples <= 1 &&
+            (P_att[c->index].im->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) &&
+            S.cfmt[c->index] == VK_FORMAT_R16G16B16A16_SFLOAT && c->rgba[3] != 0.0f) {
+            vkimg_t *im = P_att[c->index].im;
+            VkCommandBuffer cb = vk_cmd();
+            const view_t *cv = S.rt_has_cview[c->index] ? &S.rt_cview[c->index] : NULL;
+            uint32_t lv = cv && cv->set_levels ? cv->base_level : 0;
+            uint32_t ly = cv && cv->set_layers ? cv->min_layer : 0;
+            uint32_t nly = P_att[c->index].layers ? P_att[c->index].layers : 1;
+            if (lv >= im->levels) lv = 0;
+            if (ly >= im->layers) ly = 0;
+            if (ly + nly > im->layers) nly = im->layers - ly;
+            VkImageSubresourceRange rg = {VK_IMAGE_ASPECT_COLOR_BIT, lv, 1, ly, nly};
+            vk_img_barrier_all(cb);
+            vkCmdClearColorImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, &a.clearValue.color, 1, &rg);
+            vk_img_barrier_all(cb);
+            return;
+        }
+#endif
         P_ca[c->index].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; P_ca[c->index].clearValue.color = a.clearValue.color; P_cleared = 1; g_vkst.folded++; return;
     }
     if (!pass_commit()) return;
