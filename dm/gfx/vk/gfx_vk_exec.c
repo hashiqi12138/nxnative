@@ -1633,7 +1633,8 @@ static int cbuf_desc(int st, const vkshader_t *s, const dmsv_bind *b, VkDescript
         VKLOG("ubo gpu shadow: buf %p off %#llx first16 %.2f %.2f %.2f %.2f | %.2f %.2f %.2f %.2f | %.2f %.2f %.2f %.2f | %.2f %.2f %.2f %.2f", (void *)buf, (unsigned long long)off,
               m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15]);
     }
-    if (vk_ubd_shadow(u->addr, n, &buf, &off)) { *bi = (VkDescriptorBufferInfo){buf, off, ubo_range(n)}; return 1; }   // deferred updates in it: their shadow
+    int shad = vk_ubd_shadow(u->addr, n, &buf, &off);
+    if (shad) { *bi = (VkDescriptorBufferInfo){buf, off, ubo_range(n)}; return shad; }   // deferred updates in it: their shadow
     VkDeviceSize al = V.props.limits.minUniformBufferOffsetAlignment; if (off % al) VKRED_ONCE(40, "uniform buffer at an offset not aligned to %llu", (unsigned long long)al);
     *bi = (VkDescriptorBufferInfo){buf, off - off % al, ubo_range(n + off % al)};
     return 0;
@@ -2005,7 +2006,7 @@ static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs) {
         case RK_CBUF: {
             int shad = cbuf_desc(st, s, b, &bi[nw]);
 #if defined(DM_OHOS)
-            if (shad) persist = 0;
+            if (shad == 1 || (shad == 2 && !s->dyn[i])) persist = 0;
 #else
             (void)shad;
 #endif

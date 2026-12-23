@@ -1095,6 +1095,9 @@ struct vksub {
     dfree_t *df; int ndf, capdf;
     post_op *post; int npost, cappost;
     struct { uint64_t lo, hi; } gw[64]; int ngw;   // GPU writes into pool memory in this submission (sub_gpu_wrote), for pools_copy_back: nearby ones merged, and once full each joins the nearest
+#if defined(DM_OHOS)
+    VkDeviceSize ubd_ring_used;
+#endif
 };
 enum { GW_SUB = 64 };
 static vksub_t g_slot[NSLOT]; static int g_cur = -1; uint64_t g_cmd_gen;   // g_cmd_gen: main command buffers begun (gfx_vk_exec.c bind cache)
@@ -1297,6 +1300,9 @@ static void slot_recycle(vksub_t *s) {   // the GPU has passed this slot's last 
     s->nblk = keep;
     for (int i = 0; i < s->ndp; i++) vkResetDescriptorPool(V.dev, s->dp[i], 0);
     s->dp_cur = 0; s->dp_counted = -1;
+#if defined(DM_OHOS)
+    s->ubd_ring_used = 0;
+#endif
     // The pool is not reset: each command buffer is reset as it is begun again (the pool allows it). A reset of the transient pool made Adreno's driver free the
     // command memory and map it again as the next submission grew (ioctl, mmap and munmap): in Xenoblade Chronicles 3's battles the submission's start took 21%
     // of the replay thread, now 9%, and frames went from about 42 to 38 ms
@@ -1930,23 +1936,65 @@ void vk_ubd_read(uint64_t a, uint64_t n, uint8_t *dst) {
     for (int i = 0; i < g_nubd; i++) { uint64_t lo = g_ubd[i].lo > a ? g_ubd[i].lo : a, hi = g_ubd[i].hi < a + n ? g_ubd[i].hi : a + n;
         if (lo < hi) memcpy(dst + (lo - a), g_ubd[i].p + (lo - g_ubd[i].lo), hi - lo); }
 }
-// a uniform binding [a, a + n) that deferred updates overlap: its shadow (0 when none overlaps). Shadows are kept per (address, size) until the next update.
+#if defined(DM_OHOS)
+// Persistent per-slot partitioned ring buffer for vk_ubd_shadow so dynamic UBOs keep a stable VkBuffer handle across frames.
+enum { UBD_SLOT_SZ = 4u << 20 };
+static VkBuffer g_ubd_ring_buf;
+static VkDeviceMemory g_ubd_ring_mem;
+static uint8_t *g_ubd_ring_ptr;
+static int g_ubd_ring_inited;
+static uint8_t *ubd_ring_alloc(VkDeviceSize n, VkDeviceSize align, VkBuffer *buf, VkDeviceSize *off) {
+    if (g_cur < 0 || n > UBD_SLOT_SZ) return NULL;
+    if (!g_ubd_ring_inited) {
+        g_ubd_ring_inited = 1;
+        VkDeviceSize sz = (VkDeviceSize)NSLOT * UBD_SLOT_SZ;
+        VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, NULL, 0, sz, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VK_SHARING_MODE_EXCLUSIVE};
+        if (vkCreateBuffer(V.dev, &bi, NULL, &g_ubd_ring_buf) != VK_SUCCESS) { g_ubd_ring_buf = VK_NULL_HANDLE; return NULL; }
+        VkMemoryRequirements req; vkGetBufferMemoryRequirements(V.dev, g_ubd_ring_buf, &req);
+        uint32_t mt = vk_mem_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
+        VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, req.size, mt};
+        if (mt == UINT32_MAX || vkAllocateMemory(V.dev, &ai, NULL, &g_ubd_ring_mem) != VK_SUCCESS ||
+            vkBindBufferMemory(V.dev, g_ubd_ring_buf, g_ubd_ring_mem, 0) != VK_SUCCESS ||
+            vkMapMemory(V.dev, g_ubd_ring_mem, 0, sz, 0, (void **)&g_ubd_ring_ptr) != VK_SUCCESS) {
+            if (g_ubd_ring_mem) vkFreeMemory(V.dev, g_ubd_ring_mem, NULL);
+            vkDestroyBuffer(V.dev, g_ubd_ring_buf, NULL);
+            g_ubd_ring_buf = VK_NULL_HANDLE; g_ubd_ring_mem = VK_NULL_HANDLE; g_ubd_ring_ptr = NULL;
+            return NULL;
+        }
+    }
+    if (!g_ubd_ring_buf) return NULL;
+    vksub_t *s = &g_slot[g_cur];
+    VkDeviceSize o = (s->ubd_ring_used + align - 1) & ~(align - 1);
+    if (o + n > UBD_SLOT_SZ) return NULL;
+    s->ubd_ring_used = o + n;
+    VkDeviceSize base = (VkDeviceSize)g_cur * UBD_SLOT_SZ + o;
+    *buf = g_ubd_ring_buf; *off = base;
+    return g_ubd_ring_ptr + base;
+}
+#endif
+// a uniform binding [a, a + n) that deferred updates overlap: its shadow (0 when none overlaps; 2 if persistent ring buffer, 1 if transient scratch). Shadows are kept per (address, size) until the next update.
 int vk_ubd_shadow(uint64_t a, uint64_t n, VkBuffer *buf, VkDeviceSize *off) {
     if (!g_nix) return 0;   // (a binding no deferred update touches reads memory on the GPU, after the in-flight copies: no shadow needed)
     uint64_t t = a + n; int lo = 0, hi = g_nix;
     while (lo < hi) { int m = (lo + hi) / 2; if (g_ubd_ix[m].lo < t) lo = m + 1; else hi = m; }
     if (!lo || g_ubd_pm[lo - 1] <= a) return 0;
     uint64_t seq = g_ubd_ps[lo - 1];   // the newest update touching the range: the shadow's content only changes when it or a landing does
-    enum { NC = 1024 }; static struct { uint64_t a, n, gen, seq, f; VkBuffer b; VkDeviceSize o; } c[NC];
+    enum { NC = 1024 }; static struct { uint64_t a, n, gen, seq, f; VkBuffer b; VkDeviceSize o; uint8_t is_ring; } c[NC];
     unsigned k = (unsigned)((a ^ n * 0x9E3779B97F4A7C15ull) >> 6) % NC;
     extern int g_x_noshc;
     // the cache used to break on any update anywhere (g_ubd_gen): every binding rebuilt its whole range on every draw. Now only an update over the range
     // (seq), a landing or a new submission breaks it. A rebuild always takes fresh scratch: draws of one submission execute after it is committed, so an
     // earlier draw's set must keep its own snapshot (patching a shared buffer in place would rewrite what an earlier draw reads).
-    if (c[k].a == a && c[k].n == n && c[k].gen == g_ubd_land_gen && c[k].seq == seq && c[k].f == g_fence && !g_x_noshc) { *buf = c[k].b; *off = c[k].o; return 1; }
-    uint8_t *d = vk_scratch(n, V.props.limits.minUniformBufferOffsetAlignment, buf, off); vk_ubd_read(a, n, d); g_ubd_bytes += n;
-    c[k].a = a; c[k].n = n; c[k].gen = g_ubd_land_gen; c[k].seq = seq; c[k].f = g_fence; c[k].b = *buf; c[k].o = *off; g_ubd_shadows++;
-    return 1;
+    if (c[k].a == a && c[k].n == n && c[k].gen == g_ubd_land_gen && c[k].seq == seq && c[k].f == g_fence && !g_x_noshc) { *buf = c[k].b; *off = c[k].o; return c[k].is_ring ? 2 : 1; }
+    uint8_t *d = NULL; uint8_t is_ring = 0;
+#if defined(DM_OHOS)
+    d = ubd_ring_alloc(n, V.props.limits.minUniformBufferOffsetAlignment, buf, off);
+    if (d) is_ring = 1;
+#endif
+    if (!d) d = vk_scratch(n, V.props.limits.minUniformBufferOffsetAlignment, buf, off);
+    vk_ubd_read(a, n, d); g_ubd_bytes += n;
+    c[k].a = a; c[k].n = n; c[k].gen = g_ubd_land_gen; c[k].seq = seq; c[k].f = g_fence; c[k].b = *buf; c[k].o = *off; c[k].is_ring = is_ring; g_ubd_shadows++;
+    return is_ring ? 2 : 1;
 }
 void mtl_sub_index(const uint64_t *h, int n) { (void)h; (void)n; }
 void mtl_exec_rest(const uint64_t *h, int n) { (void)h; (void)n; }
