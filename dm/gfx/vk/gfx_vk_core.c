@@ -2137,7 +2137,14 @@ uint64_t mtl_gpu_write_fence_since(uint64_t a, uint64_t n, uint64_t since) {
     return best;
 }
 void mtl_gpu_write_wait_fence(uint64_t fence) { if (fence) mtl_wait(fence, ~0ull); }
-void mtl_gpu_write_wait_tex(const tex_t *t) { (void)t; }
+void mtl_gpu_write_wait_tex(const tex_t *t) {
+#if defined(DM_OHOS)
+    uint64_t wf = vk_tex_write_fence(t);
+    if (wf && wf > vk_fence_done()) mtl_wait(wf, ~0ull);
+#else
+    (void)t;
+#endif
+}
 int mtl_q2_on(void) { return 0; }
 int mtl_sub_mq(void) { return 0; }
 int mtl_fence_mq(uint64_t fence) { (void)fence; return 0; }

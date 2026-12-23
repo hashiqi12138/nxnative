@@ -47,7 +47,8 @@ static struct {
     int pass_open; uint32_t pass_w, pass_h; VkFormat cfmt[8], dfmt; VkImageAspectFlags daspect; uint32_t samples; int ncol;
     VkPipeline bound_pipe; int rp_pass;   // rp_pass: the open pass began with vkCmdBeginRenderPass
 #if defined(DM_OHOS)
-    int rt_depth_hidden;   // DM_VK_RT_SUB_DEPTH: [C, D] -> [C] continuation; depth stays physically attached, tests/writes disabled
+    int rt_depth_hidden;   // DM_VK_RT_SUB_DEPTH: [C, D] -> [C] / [C] -> [C, D] continuation; depth stays physically attached, tests/writes disabled
+    uint8_t rt_col_hidden; // DM_VK_RT_SUB_DEPTH: bitmask of physically attached color slots logically unbound (wmask forced 0)
 #endif
 } S;
 static p_tf_bind g_tf[4]; static uint64_t g_tf_off[4]; static int g_tf_on, g_tf_in_pass; static uint32_t g_tf_verts;   // transform feedback: buffers, bytes written into each, capture on, a capture in the open pass (xfb_begin), vertices captured since Begin
@@ -114,7 +115,10 @@ static struct { int idxed; p_draw d; p_draw_idx di; } P_sp[16]; static int P_nsp
 static int g_x_fsoutmask;   // DM_VK_FS_OUT_MASK=1: diagnostic, disable writes to locations absent from the fragment shader
 static int g_skip_coarse_zpre;   // DM_VK_SKIP_COARSE_ZPRE (live, default 1 on Maleoon): skip coarse biased depth-only pre-passes in colour passes
 #if defined(DM_OHOS)
-static int g_rt_sub_depth;       // DM_VK_RT_SUB_DEPTH (live, default 1 on Maleoon): continue TBDR render pass across [C, D] -> [C] -> [C, D]
+static int g_rt_sub_depth;       // DM_VK_RT_SUB_DEPTH (live, default 1 on Maleoon): continue TBDR render pass across [C, D] -> [C] -> [C, D] / MRT subsets
+static int g_cs_hoist;           // DM_VK_CS_HOIST (live, default 1 on Maleoon): hoist RT-disjoint compute dispatches ahead of render pass open
+static const uint8_t *g_hoisted_disp[16]; static int g_nhoisted_disp;
+static const uint8_t *g_hoisted_bar[16];  static int g_nhoisted_bar;
 #endif
 static uint64_t g_x_depthvs; static unsigned g_x_depthfunc;   // DM_VK_X_DEPTHFUNC=VS十六进制:NVN比较函数；仅诊断，默认关闭
 static int g_vbound = 1;   // DM_VK_VBOUND (see vbuf_bound)
@@ -212,6 +216,7 @@ static void x_read(void) {
     g_skip_coarse_zpre = (e = getenv("DM_VK_SKIP_COARSE_ZPRE")) ? atoi(e) : (V.props.vendorID == 0x19e5u ? 1 : 0);
 #if defined(DM_OHOS)
     g_rt_sub_depth = (e = getenv("DM_VK_RT_SUB_DEPTH")) ? atoi(e) : (V.props.vendorID == 0x19e5u ? 1 : 0);
+    g_cs_hoist = (e = getenv("DM_VK_CS_HOIST")) ? atoi(e) : (V.props.vendorID == 0x19e5u ? 1 : 0);
 #endif
     g_x_depthvs = 0; g_x_depthfunc = 0;
     if ((e = getenv("DM_VK_X_DEPTHFUNC"))) { unsigned long long vs; unsigned func;
@@ -259,6 +264,9 @@ void vk_exec_reset(void) {   // a new submission: NVN state does not carry over 
     g_last_cs_img = NULL;
     P_nfb = 0;
     S.rt_depth_hidden = 0;
+    S.rt_col_hidden = 0;
+    g_nhoisted_disp = 0;
+    g_nhoisted_bar = 0;
     vk_seen_poll();
     vk_pframe_set_check();
 #endif
@@ -397,6 +405,21 @@ static int pass_commit(void) {
     if (g_lrz_touch && dim && g_lrz_prev && g_lrz_prev != dim) lrz_touch(g_lrz_prev, 1);
     if (dim) g_lrz_prev = dim;
     if (g_lrz_touch && dim && P_da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) lrz_touch(dim, 0);
+#if defined(DM_OHOS)
+    for (uint32_t i = 0; i < P_ri.colorAttachmentCount; i++) {
+        vkimg_t *oim = P_att[i].oim;
+        if (!oim) continue;
+        if (oim->zero_pending) {
+            if (P_ca[i].imageView && P_ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && P_att[i].im == oim && !g_x_color) {
+                P_ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                memset(&P_ca[i].clearValue, 0, sizeof P_ca[i].clearValue);
+            }
+            oim->zero_pending = 0;
+        }
+        vk_tex_mark_write(oim);
+    }
+    if (dim) vk_tex_mark_write(dim);
+#endif
     void vk_pass_ts(int end, uint32_t w, uint32_t h, uint32_t fmt, uint32_t draws); vk_pass_ts(0, 0, 0, 0, 0);
     if (rp_on()) {
         rpkey k; memset(&k, 0, sizeof k); k.ncol = P_ri.colorAttachmentCount; k.samples = S.samples ? S.samples : 1;
@@ -727,6 +750,7 @@ void vk_end_pass(void) {
 #if defined(DM_OHOS)
     P_nfb = 0;
     S.rt_depth_hidden = 0;
+    S.rt_col_hidden = 0;
 #endif
     if (P_sp_owe) {   // mode 8: re-run the fog draws in a one-attachment pass so the dropped slot's true store lands
         P_sp_owe = 0; P_sp_capture = 0;
@@ -762,7 +786,11 @@ static int begin_pass(void) {
         if (!S.rt_has_col[i]) continue;
         vkimg_t *im; VkImageView v = vk_tex_view(&S.rt_col[i], S.rt_has_cview[i] ? &S.rt_cview[i] : NULL, 0xff, 0, 1, &im);
         if (!v) continue;
+#if defined(DM_OHOS)
+        vk_tex_prepare_rt(cb, im);
+#else
         vk_tex_prepare(cb, im);
+#endif
         uint32_t lv = S.rt_has_cview[i] && S.rt_cview[i].set_levels ? S.rt_cview[i].base_level : 0;
         uint32_t iw = im->w >> lv ? im->w >> lv : 1, ih = im->h >> lv ? im->h >> lv : 1;
         // a block-compressed texture drawn into through an uncompressed view (RGBA32UI over BC3: one texel per 4x4 block, Mario Kart 8 Deluxe compressing its
@@ -957,6 +985,9 @@ static void clear_color(const p_clear_color *c) {
         redirected = *c; redirected.index = P_dup_owner[c->index]; c = &redirected;
     }
     if (c->index < 0 || c->index >= S.ncol || S.cfmt[c->index] == VK_FORMAT_UNDEFINED) return;
+#if defined(DM_OHOS)
+    if (S.rt_col_hidden & (1u << c->index)) return;
+#endif
     if (!c->mask) return;
     if ((c->mask & 0xf) != 0xf) { VkRect2D r = scissor_rect(); if (!r.extent.width || !r.extent.height) return;
         if (clear_masked(c, r)) return; VKRED_ONCE(31, "partial channel clear mask %#x cleared in full", c->mask); }
@@ -2388,19 +2419,34 @@ static VkImageView fb_snap_copy(VkCommandBuffer cb, vkimg_t *im, VkImage *out_im
 // the render pass, copy the attachment to a snapshot image, and bind the snapshot for sampling.
 static void fb_check_self_sample(void) {
     if (S.rast_discard || !S.sh[1] || !S.pass_open) return;
-    if (S.rt_depth_hidden && P_att[8].im) {
-        vkimg_t *dim = P_att[8].im;
-        int depth_sampled = 0;
-        for (int st = 0; st < 2 && !depth_sampled; st++) {
+    if ((S.rt_depth_hidden && P_att[8].im) || S.rt_col_hidden) {
+        vkimg_t *dim = S.rt_depth_hidden ? P_att[8].im : NULL;
+        int hidden_sampled = 0;
+        for (int st = 0; st < 2 && !hidden_sampled; st++) {
             vkshader_t *sh = S.sh[st];
             if (!sh) continue;
-            for (int i = 0; i < sh->nbind && !depth_sampled; i++) {
+            for (int i = 0; i < sh->nbind && !hidden_sampled; i++) {
                 const dmsv_bind *b = &sh->b[i];
-                if (b->kind == RK_TEX_POOL || b->kind == RK_IMG_POOL) { depth_sampled = 1; break; }
+                if (b->kind == RK_TEX_POOL || b->kind == RK_IMG_POOL) { hidden_sampled = 1; break; }
+                if (b->kind == RK_SBUF) {
+                    if (b->reg >= 0 && b->reg < 16 && S.ssbo[st][b->reg].addr && S.ssbo[st][b->reg].size) {
+                        uint64_t slo = S.ssbo[st][b->reg].addr, shi = slo + S.ssbo[st][b->reg].size;
+                        if (dim && S.rt_dep.mem && dim->size > 0) {
+                            uint64_t alo = (uint64_t)(uintptr_t)S.rt_dep.mem, ahi = alo + (uint64_t)dim->size;
+                            if (slo < ahi && alo < shi) { hidden_sampled = 1; break; }
+                        }
+                        for (int c = 0; c < S.ncol && !hidden_sampled; c++) {
+                            if (!(S.rt_col_hidden & (1u << c)) || !P_att[c].oim || !S.rt_col[c].mem || P_att[c].oim->size <= 0) continue;
+                            uint64_t alo = (uint64_t)(uintptr_t)S.rt_col[c].mem, ahi = alo + (uint64_t)P_att[c].oim->size;
+                            if (slo < ahi && alo < shi) { hidden_sampled = 1; break; }
+                        }
+                    }
+                    continue;
+                }
                 if (b->kind != RK_TEX && b->kind != RK_TEX_UBO && b->kind != RK_TEX_C2A) continue;
                 int cnt = b->count ? b->count : 32;
                 if (cnt > 32) cnt = 1;
-                for (int k = 0; k < cnt; k++) {
+                for (int k = 0; k < cnt && !hidden_sampled; k++) {
                     uint64_t h = b->kind == RK_TEX ? (b->reg >= 0 && b->reg < 256 ? S.tex[st][b->reg] : 0) :
                                  b->kind == RK_TEX_UBO ? ubo_word(st, b->reg, b->off + 8 * k) : (b->off >= 0 ? c2_handle(st, b->off + 8 * k) : 0);
                     int tid = (int)(h & 0xfffff);
@@ -2408,21 +2454,38 @@ static void fb_check_self_sample(void) {
                     unsigned ck = ((unsigned)tid * 2654435761u ^ (unsigned)b->dim * 97u ^ (unsigned)(b->flags & 1)) % TVC;
                     if (g_tvc[ck].epoch == g_set_epoch && g_tvc[ck].gen == g_tex_gen && g_tvc[ck].tid == tid &&
                         g_tvc[ck].dim == b->dim && g_tvc[ck].arr == (b->flags & 1)) {
-                        if (g_tvc[ck].im == dim) { depth_sampled = 1; break; }
+                        vkimg_t *im = g_tvc[ck].im;
+                        if (dim && im == dim) { hidden_sampled = 1; break; }
+                        for (int c = 0; c < S.ncol; c++)
+                            if ((S.rt_col_hidden & (1u << c)) && P_att[c].oim == im) { hidden_sampled = 1; break; }
                     } else {
                         const view_t *v = NULL; const tex_t *t = NULL;
-                        if (vk_tex_by_id(tid, &v, &t) && t &&
-                            (uint64_t)(uintptr_t)t->pool == dim->pool && t->off == dim->off &&
-                            t->d.width == dim->w && t->d.height == dim->h) {
-                            depth_sampled = 1; break;
+                        if (vk_tex_by_id(tid, &v, &t) && t) {
+                            if (dim && (uint64_t)(uintptr_t)t->pool == dim->pool && t->off == dim->off &&
+                                t->d.width == dim->w && t->d.height == dim->h) {
+                                hidden_sampled = 1; break;
+                            }
+                            for (int c = 0; c < S.ncol; c++) {
+                                vkimg_t *am = (S.rt_col_hidden & (1u << c)) ? P_att[c].oim : NULL;
+                                if (am && (uint64_t)(uintptr_t)t->pool == am->pool && t->off == am->off &&
+                                    t->d.width == am->w && t->d.height == am->h) {
+                                    hidden_sampled = 1; break;
+                                }
+                            }
                         }
                     }
                 }
             }
         }
-        if (depth_sampled) {
+        if (hidden_sampled) {
+            uint8_t drop_col = S.rt_col_hidden;
+            int drop_dep = S.rt_depth_hidden;
             vk_end_pass();
-            S.rt_has_dep = 0; S.rt_has_dview = 0; S.rt_depth_hidden = 0;
+            if (drop_dep) { S.rt_has_dep = 0; S.rt_has_dview = 0; }
+            if (drop_col) {
+                for (int c = 0; c < S.rt_n; c++) if (drop_col & (1u << c)) { S.rt_has_col[c] = 0; S.rt_has_cview[c] = 0; }
+                while (S.rt_n > 0 && !S.rt_has_col[S.rt_n - 1]) S.rt_n--;
+            }
             if (!begin_pass()) return;
         }
     }
@@ -2626,6 +2689,9 @@ static int prepare_draw(int prim, int indexed) {
     for (int i = 0; i < S.ncol; i++) {
         k.cfmt[i] = S.cfmt[i];
         k.wmask[i] = S.cfmt[i] && S.sh[1] ? (S.chmask.mask >> (4 * i)) & 0xf : 0;   // no fragment shader: no colour written
+#if defined(DM_OHOS)
+        if (S.rt_col_hidden & (1u << i)) k.wmask[i] = 0;
+#endif
         if (P_dup_owner[i] >= 0 && S.sh[1] && ((S.chmask.mask >> (4 * i)) & 0xf)) {
             static int reports; if (reports++ < 16) VKLOG("[RED] RT_DUP mode 2 drops writable slot %u (owner %d), FS %016llx outputs %#x mask %#x", i, P_dup_owner[i], (unsigned long long)S.sh[1]->key, S.sh[1]->out_locs, (S.chmask.mask >> (4 * i)) & 0xf);
         }
@@ -3310,6 +3376,9 @@ static bool copy_d32_r32(VkCommandBuffer cb, vkimg_t *s, vkimg_t *d, VkImageSubr
     vkCmdCopyBufferToImage(cb, b, d->img, VK_IMAGE_LAYOUT_GENERAL, 1, &t);
     vk_img_barrier_all(cb);
     d->gpu_w = 1;
+#if defined(DM_OHOS)
+    vk_tex_mark_write(d);
+#endif
     vk_defer_free_buffer(b, m);
     static unsigned reports;
     if (reports < 8) { reports++; VKLOG("D32_R32_COPY: format %d -> %d size %ux%u pool %#llx+%#llx -> %#llx+%#llx present %llu",
@@ -3330,6 +3399,9 @@ static void copy_t2t(const p_copy_t2t *c) {
     int32_t sw = (int32_t)(s->w >> ss.mipLevel ? s->w >> ss.mipLevel : 1), sh = (int32_t)(s->h >> ss.mipLevel ? s->h >> ss.mipLevel : 1);
     int32_t dw = (int32_t)(d->w >> ds.mipLevel ? d->w >> ds.mipLevel : 1), dh = (int32_t)(d->h >> ds.mipLevel ? d->h >> ds.mipLevel : 1);
     p_copy_t2t k = *c; c = &k; d->gpu_w = 1;
+#if defined(DM_OHOS)
+    vk_tex_mark_write(d);
+#endif
     if (k.sr.height <= 0) k.sr.height = 1; if (k.dr.height <= 0) k.dr.height = 1;
     if (ss.mipLevel >= s->levels || ds.mipLevel >= d->levels || k.sr.xoffset < 0 || k.sr.yoffset < 0 || k.dr.xoffset < 0 || k.dr.yoffset < 0 || k.sr.xoffset >= sw || k.sr.yoffset >= sh || k.dr.xoffset >= dw || k.dr.yoffset >= dh) {
         VKRED_ONCE(72, "texture copy outside its images (src %dx%d @%d,%d of %dx%d level %u, dst %dx%d @%d,%d of %dx%d level %u): skipped", c->sr.width, c->sr.height, c->sr.xoffset, c->sr.yoffset, sw, sh, ss.mipLevel,
@@ -3389,6 +3461,31 @@ static int rt_colors_same(const p_set_rt *r) {
     }
     return 1;
 }
+#if defined(DM_OHOS)
+static int rt_colors_subset(const p_set_rt *r, uint8_t *hidden_out) {
+    int n = r->n > 8 ? 8 : r->n;
+    if (n > S.rt_n) return 0;
+    uint8_t hidden = 0;
+    for (int i = 0; i < S.rt_n; i++) {
+        int has = i < n && r->color[i] != NULL && r->color[i]->magic == MAGIC('T', 'E', 'X', 0);
+        if (has) {
+            if (!S.rt_has_col[i] || memcmp(r->color[i], &S.rt_col[i], sizeof S.rt_col[i])) return 0;
+            if (r->has_cview[i] != S.rt_has_cview[i] || (r->has_cview[i] && memcmp(&r->cview[i], &S.rt_cview[i], sizeof S.rt_cview[i]))) return 0;
+        } else if (S.rt_has_col[i]) {
+            hidden |= (uint8_t)(1u << i);
+        }
+    }
+    if (hidden && S.rt_n > 2) return 0;   // keep wide G-buffer MRT passes (3+ targets) closing cleanly to avoid shrinking TBDR tile size
+    *hidden_out = hidden;
+    return 1;
+}
+static int rt_depth_same(const p_set_rt *r) {
+    int hd = r->depth != NULL && r->depth->magic == MAGIC('T', 'E', 'X', 0);
+    if (hd != S.rt_has_dep || (hd && memcmp(r->depth, &S.rt_dep, sizeof S.rt_dep))) return 0;
+    if (r->has_dview != S.rt_has_dview || (r->has_dview && memcmp(&r->dview, &S.rt_dview, sizeof S.rt_dview))) return 0;
+    return 1;
+}
+#endif
 static int rt_same(const p_set_rt *r) {   // the targets the open pass draws into already
     if (!rt_colors_same(r)) return 0;
     int hd = r->depth != NULL && r->depth->magic == MAGIC('T', 'E', 'X', 0);
@@ -3396,21 +3493,28 @@ static int rt_same(const p_set_rt *r) {   // the targets the open pass draws int
     if (r->has_dview != S.rt_has_dview || (r->has_dview && memcmp(&r->dview, &S.rt_dview, sizeof S.rt_dview))) return 0;
     return 1;
 }
-static void set_rt(const p_set_rt *r) {
+static void set_rt(const p_set_rt *r, const uint8_t *next_p) {
+    (void)next_p;
     if (S.pass_open && !g_x_nokeep && rt_same(r)) {
 #if defined(DM_OHOS)
         S.rt_depth_hidden = 0;
+        S.rt_col_hidden = 0;
 #endif
         g_vkst.rt_kept++; return;
     }   // the same targets again (Unity sets them before many draws): the pass goes on
 #if defined(DM_OHOS)
-    // TBDR depth-drop continuation ([C, D] -> [C]): keep the render pass open with depth tests/writes disabled;
-    // fb_check_self_sample() splits safely if a later draw samples the hidden depth attachment.
-    if (S.pass_open && !g_x_nokeep && g_rt_sub_depth && S.rt_has_dep &&
-        !(r->depth != NULL && r->depth->magic == MAGIC('T', 'E', 'X', 0)) && rt_colors_same(r)) {
-        S.rt_depth_hidden = 1;
-        g_vkst.rt_kept++;
-        return;
+    // TBDR subset continuation ([C0..Cn, D] -> [C0..Ck, D] or [C0..Ck]): keep the render pass open with
+    // unbound color slots' wmask=0 and/or depth tests+writes disabled; fb_check_self_sample() splits safely
+    // if a later draw samples or SSBO-overlaps any hidden attachment.
+    if (S.pass_open && !g_x_nokeep && g_rt_sub_depth) {
+        uint8_t hidden = 0;
+        int hd = r->depth != NULL && r->depth->magic == MAGIC('T', 'E', 'X', 0);
+        if (rt_colors_subset(r, &hidden) && (rt_depth_same(r) || (S.rt_has_dep && !hd))) {
+            S.rt_col_hidden = hidden;
+            S.rt_depth_hidden = (S.rt_has_dep && !hd) ? 1 : 0;
+            g_vkst.rt_kept++;
+            return;
+        }
     }
 #endif
     vk_end_pass();
@@ -3422,6 +3526,33 @@ static void set_rt(const p_set_rt *r) {
     }
     S.rt_has_dep = r->depth != NULL && r->depth->magic == MAGIC('T', 'E', 'X', 0); if (S.rt_has_dep) S.rt_dep = *r->depth;
     S.rt_has_dview = r->has_dview; if (r->has_dview) S.rt_dview = r->dview;
+#if defined(DM_OHOS)
+    // TBDR depth pre-attach lookahead ([C] -> [C, D]): if a color-only pass is followed shortly by the same
+    // color targets plus a matching-size depth target, pre-attach D now with rt_depth_hidden=1 so both run
+    // in one uninterrupted TBDR render pass.
+    if (!S.rt_has_dep && S.rt_n > 0 && S.rt_has_col[0] && !g_x_nokeep && g_rt_sub_depth && next_p) {
+        const uint8_t *q = next_p;
+        for (int step = 0; step < 48; step++) {
+            op_hdr qh; memcpy(&qh, q, sizeof qh);
+            if (!qh.size || qh.op == OP_END || qh.op == OP_CALL || qh.op == OP_DISPATCH ||
+                qh.op == OP_BARRIER || qh.op == OP_COPY_B2T || qh.op == OP_COPY_T2B ||
+                qh.op == OP_COPY_T2T || qh.op == OP_CLEAR_TEX || qh.op == OP_FENCE_SYNC ||
+                qh.op == OP_SIGNAL_EVENT || qh.op == OP_TF_STATE) break;
+            if (qh.op == OP_SET_RT) {
+                const p_set_rt *r2 = (const p_set_rt *)(q + 8);
+                if (r2->depth && r2->depth->magic == MAGIC('T', 'E', 'X', 0) && rt_colors_same(r2) &&
+                    r2->depth->d.width == S.rt_col[0].d.width && r2->depth->d.height == S.rt_col[0].d.height &&
+                    r2->depth->d.samples == S.rt_col[0].d.samples) {
+                    S.rt_has_dep = 1; S.rt_dep = *r2->depth;
+                    S.rt_has_dview = r2->has_dview; if (r2->has_dview) S.rt_dview = r2->dview;
+                    S.rt_depth_hidden = 1;
+                }
+                break;
+            }
+            q += qh.size;
+        }
+    }
+#endif
 }
 static void bind_handles_rec(uint32_t op, const void *a) {
     p_bind_handles tmp; const p_bind_handles *b = bind_rec(op, a, &tmp);
@@ -3436,6 +3567,178 @@ static void bind_handles_rec(uint32_t op, const void *a) {
         if (d && *d != b->h[i]) { *d = b->h[i]; g_bind_gen[st]++; }   // only a change counts: games bind the same handles again before many draws (stage_set's memo)
     }
 }
+#if defined(DM_OHOS)
+static int cs_overlaps_rt(vkshader_t *cs) {
+    if (!cs) return 1;
+    for (int i = 0; i < cs->nbind; i++) {
+        const dmsv_bind *b = &cs->b[i];
+        if (b->kind == RK_TEX_POOL || b->kind == RK_IMG_POOL) return 1;
+        if (b->kind == RK_SBUF) {
+            if (b->reg >= 0 && b->reg < 16 && S.ssbo[5][b->reg].addr && S.ssbo[5][b->reg].size) {
+                uint64_t slo = S.ssbo[5][b->reg].addr, shi = slo + S.ssbo[5][b->reg].size;
+                for (int c = 0; c < S.rt_n; c++) {
+                    if (!S.rt_has_col[c] || !S.rt_col[c].mem || !S.rt_col[c].L.size) continue;
+                    uint64_t alo = (uint64_t)(uintptr_t)S.rt_col[c].mem, ahi = alo + S.rt_col[c].L.size;
+                    if (slo < ahi && alo < shi) return 1;
+                }
+                if (S.rt_has_dep && S.rt_dep.mem && S.rt_dep.L.size) {
+                    uint64_t alo = (uint64_t)(uintptr_t)S.rt_dep.mem, ahi = alo + S.rt_dep.L.size;
+                    if (slo < ahi && alo < shi) return 1;
+                }
+            }
+            continue;
+        }
+        if (b->kind == RK_IMG || b->kind == RK_TEX || b->kind == RK_TEX_UBO || b->kind == RK_TEX_C2A) {
+            int cnt = b->count ? b->count : 1;
+            if (cnt > 8) return 1;
+            for (int k = 0; k < cnt; k++) {
+                uint64_t h = b->kind == RK_IMG ? (b->reg >= 0 && b->reg < 32 ? S.img[5][b->reg] : 0) :
+                             b->kind == RK_TEX ? (b->reg >= 0 && b->reg < 256 ? S.tex[5][b->reg] : 0) :
+                             b->kind == RK_TEX_UBO ? ubo_word(5, b->reg, b->off + 8 * k) : (b->off >= 0 ? c2_handle(5, b->off + 8 * k) : 0);
+                int tid = (int)(h & 0xfffff);
+                if (!tid) continue;
+                const view_t *v = NULL; const tex_t *t = NULL;
+                if (!vk_tex_by_id(tid, &v, &t) || !t) continue;
+                for (int c = 0; c < S.rt_n; c++) {
+                    if (S.rt_has_col[c] && S.rt_col[c].pool == t->pool && S.rt_col[c].off == t->off) return 1;
+                }
+                if (S.rt_has_dep && S.rt_dep.pool == t->pool && S.rt_dep.off == t->off) return 1;
+            }
+        }
+    }
+    return 0;
+}
+static int gfx_sh_has_rw(vkshader_t *sh) {
+    if (!sh) return 0;
+    for (int i = 0; i < sh->nbind; i++) {
+        uint8_t k = sh->b[i].kind;
+        if (k == RK_SBUF || k == RK_IMG || k == RK_IMG_POOL) return 1;
+    }
+    return 0;
+}
+// Hoist RT-disjoint compute dispatches ahead of an upcoming render pass (upstream 4e4d06cd1 idea) so
+// tiny mid-pass compute emitters do not split a TBDR render pass and force tile store+load round trips.
+static void cs_hoist_scan(const uint8_t *next_p) {
+    if (!g_cs_hoist || S.pass_open || !next_p || g_nhoisted_disp >= 16) return;
+    if (!S.rt_n && !S.rt_has_dep) return;
+    // Quick check: is there even an OP_DISPATCH within the next 48 ops before pass-ending ops?
+    const uint8_t *q = next_p;
+    int has_disp = 0;
+    for (int step = 0; step < 48; step++) {
+        op_hdr qh; memcpy(&qh, q, sizeof qh);
+        if (!qh.size || qh.op == OP_END || qh.op == OP_CALL || qh.op == OP_COPY_B2T ||
+            qh.op == OP_COPY_T2B || qh.op == OP_COPY_T2T || qh.op == OP_CLEAR_TEX ||
+            qh.op == OP_COPY_B2B || qh.op == OP_CLEAR_BUF || qh.op == OP_UPDATE_UB ||
+            qh.op == OP_FENCE_SYNC || qh.op == OP_SIGNAL_EVENT || qh.op == OP_TF_STATE ||
+            qh.op == OP_RENDER_COND) break;
+        if (qh.op == OP_SET_RT) {
+            const p_set_rt *r2 = (const p_set_rt *)(q + 8);
+            uint8_t hid = 0;
+            if (!rt_same(r2) && !rt_colors_subset(r2, &hid)) break;
+        }
+        if (qh.op == OP_BARRIER) {
+            int32_t fl = *(const int32_t *)(q + 8);
+            if (fl & ~(0x20 | 0x4 | 0x2 | 0x1)) break;
+        }
+        if (qh.op == OP_DISPATCH) { has_disp = 1; break; }
+        q += qh.size;
+    }
+    if (!has_disp) return;
+    // Save compute stage state so we can replay compute bindings cleanly and restore before the pass runs.
+    vkshader_t *sv_sh5 = S.sh[5];
+    const prog_t *sv_prog = S.prog;
+    p_bind_buf sv_ubo5[16], sv_ssbo5[16];
+    memcpy(sv_ubo5, S.ubo[5], sizeof sv_ubo5);
+    memcpy(sv_ssbo5, S.ssbo[5], sizeof sv_ssbo5);
+    uint64_t sv_tex5[256], sv_samp5[128], sv_img5[32];
+    memcpy(sv_tex5, S.tex[5], sizeof sv_tex5);
+    memcpy(sv_samp5, S.samp[5], sizeof sv_samp5);
+    memcpy(sv_img5, S.img[5], sizeof sv_img5);
+    uint8_t sv_push1[0x800];
+    memcpy(sv_push1, S.push[1], sizeof sv_push1);
+    vkshader_t *cur_gfx[3] = {S.sh[0], S.sh[1], S.sh[2]};
+    int hoisted_any = 0;
+    const uint8_t *prev_sh_bar = NULL;
+    q = next_p;
+    for (int step = 0; step < 48 && g_nhoisted_disp < 16; step++) {
+        op_hdr qh; memcpy(&qh, q, sizeof qh);
+        if (!qh.size || qh.op == OP_END || qh.op == OP_CALL || qh.op == OP_COPY_B2T ||
+            qh.op == OP_COPY_T2B || qh.op == OP_COPY_T2T || qh.op == OP_CLEAR_TEX ||
+            qh.op == OP_COPY_B2B || qh.op == OP_CLEAR_BUF || qh.op == OP_UPDATE_UB ||
+            qh.op == OP_FENCE_SYNC || qh.op == OP_SIGNAL_EVENT || qh.op == OP_TF_STATE ||
+            qh.op == OP_RENDER_COND) break;
+        const uint8_t *qa = q + 8;
+        if (qh.op == OP_SET_RT) {
+            const p_set_rt *r2 = (const p_set_rt *)qa;
+            uint8_t hid = 0;
+            if (!rt_same(r2) && !rt_colors_subset(r2, &hid)) break;
+        } else if (qh.op == OP_BARRIER) {
+            int32_t fl = *(const int32_t *)qa;
+            if (fl & ~(0x20 | 0x4 | 0x2 | 0x1)) break;
+            if (fl == 0x20) prev_sh_bar = q;
+        } else if (qh.op == OP_BIND_PROGRAM) {
+            const p_bind_program *bp = (const p_bind_program *)qa;
+            uint32_t mask = bp->stages ? (uint32_t)bp->stages & 0x3f : 0x3f;
+            if (mask & 0x20) {
+                vkshader_t *sv0 = S.sh[0], *sv1 = S.sh[1], *sv2 = S.sh[2], *sv3 = S.sh[3], *sv4 = S.sh[4];
+                p_bind_program cs_bp = *bp; cs_bp.stages = 0x20;
+                bind_program(&cs_bp);
+                S.sh[0] = sv0; S.sh[1] = sv1; S.sh[2] = sv2; S.sh[3] = sv3; S.sh[4] = sv4;
+            }
+            if (mask & 0x7) {
+                for (int st = 0; st < 3; st++) if (mask & (1u << st)) cur_gfx[st] = NULL;
+                if (bp->prog) {
+                    int vk_shader_stage(uint64_t key);
+                    for (int i = 0; i < 6; i++) {
+                        uint8_t key[8]; if (!prog_key(bp->prog, i, key)) continue;
+                        uint64_t k64 = key64(key); int st = vk_shader_stage(k64);
+                        if (st >= 0 && st < 3 && (mask & (1u << st))) cur_gfx[st] = vk_shader(k64, st);
+                    }
+                }
+            }
+        } else if (qh.op == OP_BIND_UBO || qh.op == OP_BIND_UBO_SMALL) {
+            p_bind_buf tmp; const p_bind_buf *b = bind_buf_rec(qh.op, qa, &tmp);
+            if (b->stage == 5 && b->index >= 0 && b->index < 16) { S.ubo[5][b->index] = *b; g_ubo_gen[5]++; }
+        } else if (qh.op == OP_BIND_SSBO) {
+            const p_bind_buf *b = (const p_bind_buf *)qa;
+            if (b->stage == 5 && b->index >= 0 && b->index < 16) { S.ssbo[5][b->index] = *b; g_bind_gen[5]++; }
+        } else if (qh.op == OP_BIND_TEX || qh.op == OP_BIND_SAMP || qh.op == OP_BIND_IMG || qh.op == OP_BIND_TEX1) {
+            p_bind_handles tmp; const p_bind_handles *bh = bind_rec(qh.op, qa, &tmp);
+            if (bh->stage == 5) bind_handles_rec(qh.op, qa);
+        } else if (qh.op == OP_PUSH_CONST) {
+            const p_push_const *pc = (const p_push_const *)qa;
+            if (pc->compute && (size_t)pc->offset + pc->size <= sizeof S.push[1]) {
+                memcpy(S.push[1] + pc->offset, pc->data, pc->size); g_bind_gen[5]++;
+            }
+        } else if (qh.op == OP_DRAW || qh.op == OP_DRAW_IDX) {
+            if (gfx_sh_has_rw(cur_gfx[0]) || gfx_sh_has_rw(cur_gfx[1]) || gfx_sh_has_rw(cur_gfx[2])) break;
+            prev_sh_bar = NULL;
+        } else if (qh.op == OP_DISPATCH) {
+            const p_dispatch *d = (const p_dispatch *)qa;
+            if (d->ind || !S.sh[5] || cs_skip_hmma(S.sh[5]) || cs_overlaps_rt(S.sh[5])) break;
+            dispatch(d);
+            g_hoisted_disp[g_nhoisted_disp++] = q;
+            if (prev_sh_bar && g_nhoisted_bar < 16) { g_hoisted_bar[g_nhoisted_bar++] = prev_sh_bar; prev_sh_bar = NULL; }
+            hoisted_any = 1;
+        }
+        q += qh.size;
+    }
+    S.sh[5] = sv_sh5; S.prog = sv_prog;
+    memcpy(S.ubo[5], sv_ubo5, sizeof sv_ubo5);
+    memcpy(S.ssbo[5], sv_ssbo5, sizeof sv_ssbo5);
+    memcpy(S.tex[5], sv_tex5, sizeof sv_tex5);
+    memcpy(S.samp[5], sv_samp5, sizeof sv_samp5);
+    memcpy(S.img[5], sv_img5, sizeof sv_img5);
+    memcpy(S.push[1], sv_push1, sizeof sv_push1);
+    if (hoisted_any) { g_bind_gen[5]++; g_ubo_gen[5]++; }
+}
+static int hoisted_take(const uint8_t **arr, int *n, const uint8_t *p) {
+    for (int i = 0; i < *n; i++) {
+        if (arr[i] == p) { arr[i] = arr[--(*n)]; return 1; }
+    }
+    return 0;
+}
+#endif
 uint32_t g_sub_ops[64];   // record ops replayed in the open submission, by op (logged when the driver refuses it)
 static void exec_ops(const uint8_t *p);
 // DM_VK_PROF=1 (start-up): a 1 ms CPU-time timer on the replay thread samples where it is; every 20 s the most frequent places are logged: offsets in this library,
@@ -3510,7 +3813,12 @@ static void exec_ops(const uint8_t *p) {
         case OP_COPY_B2B: { uint64_t s_, d, n; memcpy(&s_, a, 8); memcpy(&d, a + 8, 8); memcpy(&n, a + 16, 8); mtl_sub_copy(s_, d, n); break; }
         case OP_CLEAR_BUF: { const p_clear_buf *c = (const p_clear_buf *)a; mtl_sub_fill(c->addr, c->size, c->value); break; }
         case OP_UPDATE_UB: { uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, a + 8, 8); vk_sub_update(d, a + 16, n); break; }
-        case OP_SET_RT: set_rt((const p_set_rt *)a); break;
+        case OP_SET_RT:
+            set_rt((const p_set_rt *)a, p + h.size);
+#if defined(DM_OHOS)
+            if (!S.pass_open) cs_hoist_scan(p + h.size);
+#endif
+            break;
         case OP_CLEAR_COLOR: if (!g_rc_skip) clear_color((const p_clear_color *)a); break;
         case OP_CLEAR_DS: if (!g_rc_skip) clear_ds((const p_clear_ds *)a); break;
         case OP_VIEWPORTS: { const p_viewports *v = (const p_viewports *)a; for (int i = 0; i < v->n && v->first + i < 16; i++) memcpy(S.vp[v->first + i], v->v[i], 16); break; }
@@ -3544,8 +3852,15 @@ static void exec_ops(const uint8_t *p) {
         case OP_PRIM_RESTART: S.prim_restart = ((const p_prim_restart *)a)->on; break;
         case OP_DRAW: { if (g_rc_skip) break; p_draw t; draw(draw_rec(a, h.size, &t)); break; }
         case OP_DRAW_IDX: { if (g_rc_skip) break; p_draw_idx t; draw_idx(draw_idx_rec(a, h.size, &t)); break; }
-        case OP_DISPATCH: dispatch((const p_dispatch *)a); break;
+        case OP_DISPATCH:
+#if defined(DM_OHOS)
+            if (g_nhoisted_disp && hoisted_take(g_hoisted_disp, &g_nhoisted_disp, p)) break;
+#endif
+            dispatch((const p_dispatch *)a); break;
         case OP_BARRIER:   // the pass ends at every barrier: kept across XC3's fragment- and primitive-order barriers (0x1 0x2 0x4) its characters drew torn in some frames
+#if defined(DM_OHOS)
+            if (g_nhoisted_bar && hoisted_take(g_hoisted_bar, &g_nhoisted_bar, p)) break;
+#endif
             if (g_x_listpasses) VKLOG("    barrier %#x", *(const int32_t *)a);
             vk_end_pass(); vk_img_barrier_all(vk_cmd()); break;
         case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: break;   // the handles were rebased when recorded (hle_nvn.c bind_handles)

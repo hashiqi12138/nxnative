@@ -304,6 +304,38 @@ static vkimg_t *img_new(const tex_t *t, const vkfmt_t *f) {
     im->layout = VK_IMAGE_LAYOUT_UNDEFINED;
     return im;
 }
+#if defined(DM_OHOS)
+static int defer_zero_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("DM_VK_DEFER_ZERO"); on = !(e && !atoi(e)); }
+    return on;
+}
+void vk_tex_prepare_rt(VkCommandBuffer cb, vkimg_t *im) {
+    if (im->layout == VK_IMAGE_LAYOUT_GENERAL) return;
+    VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, 0, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+        VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, im->img, {im->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS}};
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+    im->layout = VK_IMAGE_LAYOUT_GENERAL;
+}
+void vk_tex_prepare(VkCommandBuffer cb, vkimg_t *im) {
+    vk_tex_prepare_rt(cb, im);
+    if (im->zero_pending) {
+        im->zero_pending = 0;
+        if (im->aspect == VK_IMAGE_ASPECT_COLOR_BIT && (im->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+            VkClearColorValue z = {{0, 0, 0, 0}};
+            VkImageSubresourceRange sr = {VK_IMAGE_ASPECT_COLOR_BIT, 0, im->levels, 0, im->layers};
+            vkCmdClearColorImage(cb, im->img, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &sr);
+            vk_img_barrier_all(cb);
+        }
+    }
+}
+void vk_tex_mark_write(vkimg_t *im) {
+    if (!im) return;
+    uint64_t mtl_active_fence(void);
+    im->gpu_w = 1;
+    im->write_fence = mtl_active_fence();
+}
+#else
 void vk_tex_prepare(VkCommandBuffer cb, vkimg_t *im) {
     if (im->layout == VK_IMAGE_LAYOUT_GENERAL) return;
     VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, 0, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
@@ -311,6 +343,7 @@ void vk_tex_prepare(VkCommandBuffer cb, vkimg_t *im) {
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
     im->layout = VK_IMAGE_LAYOUT_GENERAL;
 }
+#endif
 // Upload a packaged texture from guest memory: each level and layer deswizzled into scratch memory, copied in by the upload command buffer
 uint64_t g_pkg_n, g_pkg_bytes, g_pkg_ns;   // packaged texture uploads: count, bytes, CPU time (the replay's per-frame line)
 static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f, int track_dirty);
@@ -586,14 +619,20 @@ static vkimg_t *vk_tex_(const tex_t *t) {
             }
         } else if (fresh) {
             VkCommandBuffer ucb = vk_upload_cmd();
-            vk_tex_prepare(ucb, im);
 #if defined(DM_OHOS)
+            vk_tex_prepare_rt(ucb, im);
             if (im->aspect == VK_IMAGE_ASPECT_COLOR_BIT && im->samples <= 1 && !f->compressed && !f->dec && (im->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
-                VkClearColorValue z = {{0, 0, 0, 0}};
-                VkImageSubresourceRange sr = {VK_IMAGE_ASPECT_COLOR_BIT, 0, im->levels, 0, im->layers};
-                vkCmdClearColorImage(ucb, im->img, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &sr);
-                vk_img_barrier_all(ucb);
+                if (defer_zero_on() && im->levels == 1 && im->layers == 1 && im->d == 1 && (uint64_t)im->w * im->h <= 16777216ull) {
+                    im->zero_pending = 1;
+                } else {
+                    VkClearColorValue z = {{0, 0, 0, 0}};
+                    VkImageSubresourceRange sr = {VK_IMAGE_ASPECT_COLOR_BIT, 0, im->levels, 0, im->layers};
+                    vkCmdClearColorImage(ucb, im->img, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &sr);
+                    vk_img_barrier_all(ucb);
+                }
             }
+#else
+            vk_tex_prepare(ucb, im);
 #endif
         }
     } else if (t->mem && lin_copy(im, t, f)) {}
@@ -608,14 +647,20 @@ static vkimg_t *vk_tex_(const tex_t *t) {
     } else if (fresh) {
         if (!tex_init_fill(im, t, f)) {
             VkCommandBuffer ucb = vk_upload_cmd();
-            vk_tex_prepare(ucb, im);
 #if defined(DM_OHOS)
+            vk_tex_prepare_rt(ucb, im);
             if (im->aspect == VK_IMAGE_ASPECT_COLOR_BIT && im->samples <= 1 && !f->compressed && !f->dec && (im->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
-                VkClearColorValue z = {{0, 0, 0, 0}};
-                VkImageSubresourceRange sr = {VK_IMAGE_ASPECT_COLOR_BIT, 0, im->levels, 0, im->layers};
-                vkCmdClearColorImage(ucb, im->img, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &sr);
-                vk_img_barrier_all(ucb);
+                if (defer_zero_on() && im->levels == 1 && im->layers == 1 && im->d == 1 && (uint64_t)im->w * im->h <= 16777216ull) {
+                    im->zero_pending = 1;
+                } else {
+                    VkClearColorValue z = {{0, 0, 0, 0}};
+                    VkImageSubresourceRange sr = {VK_IMAGE_ASPECT_COLOR_BIT, 0, im->levels, 0, im->layers};
+                    vkCmdClearColorImage(ucb, im->img, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &sr);
+                    vk_img_barrier_all(ucb);
+                }
             }
+#else
+            vk_tex_prepare(ucb, im);
 #endif
         }
     }
@@ -628,57 +673,94 @@ static vkimg_t *vk_tex_(const tex_t *t) {
 // limit of 65,530, to about 17,500)
 enum { PKG_IDLE = 1800, PKG_KEEP = 60, PKG_RUNS = 8000 };   // about 60 s and 2 s at 30 fps; at most about 16,000 mappings for the protection
 uint64_t g_tex_frame;
-typedef struct { uint64_t used; vkimg_t *im; uint8_t is_key; akey key; } pkg_age;
-static int pkg_age_cmp(const void *a, const void *b) { uint64_t x = ((const pkg_age *)a)->used, y = ((const pkg_age *)b)->used; return x < y ? -1 : x > y; }
+typedef struct { uint64_t used; vkimg_t *im; uint8_t is_key; uint8_t prio; akey key; } pkg_age;
+static int pkg_age_cmp(const void *a, const void *b) {
+    const pkg_age *pa = (const pkg_age *)a, *pb = (const pkg_age *)b;
+    if (pa->prio != pb->prio) return pa->prio < pb->prio ? -1 : 1;
+    return pa->used < pb->used ? -1 : pa->used > pb->used ? 1 : 0;
+}
 static void tex_evict_budget(uint64_t budget) {
-    if (!budget || g_img_alloc_bytes <= budget) return;
+    if (!budget) return;
+#if defined(DM_OHOS)
+    static uint64_t last_sweep = 0;
+    static int g_budget_trim_lv = 0;
+    uint64_t warn_b = budget * 85 / 100;
+    int lv = g_img_alloc_bytes > budget ? 2 : (g_img_alloc_bytes > warn_b ? 1 : 0);
+    if (!lv) { g_budget_trim_lv = 0; return; }
+    int escalating = lv > g_budget_trim_lv;
+    uint64_t cooldown = lv >= 2 ? 15u : 30u;
+    if (!escalating && last_sweep && g_tex_frame >= last_sweep && g_tex_frame - last_sweep < cooldown) return;
+    last_sweep = g_tex_frame;
+    g_budget_trim_lv = lv;
+    uint64_t done_f = vk_fence_done();
+#else
+    if (g_img_alloc_bytes <= budget) return;
     static uint64_t last_sweep = 0;
     int urgent = g_img_alloc_bytes > budget + (budget >> 2);
     if (!urgent && last_sweep && g_tex_frame >= last_sweep && g_tex_frame - last_sweep < 30) return;
     last_sweep = g_tex_frame;
+#endif
     pkg_age *ev = NULL; size_t nev = 0, ecap = 0;
     for (int m = 0; m < 2; m++) {
         nvn_hmap *h = m ? &g_by_serial : &g_by_key;
         for (uint32_t i = 0; i < h->cap; i++) {
             vkimg_t *im = h->vals[i];
             if (!im) continue;
+            uint8_t prio = 1;
 #if defined(DM_OHOS)
-            uint64_t min_age = urgent ? (im->packaged ? 30u : 15u) : (im->packaged ? 60u : 30u);
+            // Upstream f924e9295 idea: under residency pressure, prioritize evicting completed idle
+            // GPU-written render targets (overwritten dynamic-res / transient RTs) before packaged textures.
+            int is_rt = im->gpu_w && !im->packaged;
+            uint64_t min_age = is_rt ? (lv >= 2 ? 4u : 12u) : (lv >= 2 ? 30u : 60u);
             if (g_tex_frame - im->used < min_age) continue;
+            if (is_rt && im->last_use > done_f) continue;
+            prio = is_rt ? 0 : 1;
 #else
             if (g_tex_frame - im->used < (im->packaged ? 15u : 60u)) continue;
 #endif
             if (nev == ecap) { ecap = ecap ? ecap * 2 : 512; pkg_age *nw = realloc(ev, ecap * sizeof *ev); if (!nw) break; ev = nw; }
-            pkg_age item = {im->used, im, (uint8_t)(m == 0), {0}};
+            pkg_age item = {im->used, im, (uint8_t)(m == 0), prio, {0}};
             if (h->klen <= sizeof item.key) memcpy(&item.key, h->keys + (size_t)i * h->klen, h->klen);
             ev[nev++] = item;
         }
     }
     if (ev && nev) {
         qsort(ev, nev, sizeof *ev, pkg_age_cmp);
-        uint64_t target = budget * 3 / 4, dropped = 0;
+        uint64_t target = budget * 3 / 4, dropped = 0, dropped_rt = 0;
         for (size_t i = 0; i < nev && g_img_alloc_bytes > target; i++) {
             nvn_hmap *h = ev[i].is_key ? &g_by_key : &g_by_serial;
             if (nvn_hm_get(h, &ev[i].key) == ev[i].im) {
+                if (ev[i].prio == 0) dropped_rt++;
                 nvn_hm_del(h, &ev[i].key);
                 img_drop(ev[i].im); g_img_evicted++; dropped++;
             }
         }
         if (dropped) {
             vk_drain_retired_slots();
-            VKLOG("images budget sweep: evicted %llu idle images, now %llu live (%.0f MB req / %.0f MB guest)", (unsigned long long)dropped, (unsigned long long)g_img_n, g_img_alloc_bytes / 1048576.0, g_img_bytes / 1048576.0);
+            VKLOG("images budget sweep: evicted %llu idle images (%llu overwritten RTs), now %llu live (%.0f MB req / %.0f MB guest)", (unsigned long long)dropped, (unsigned long long)dropped_rt, (unsigned long long)g_img_n, g_img_alloc_bytes / 1048576.0, g_img_bytes / 1048576.0);
         }
     }
+#if defined(DM_OHOS)
+    if (g_img_alloc_bytes <= warn_b) g_budget_trim_lv = 0;
+#endif
     free(ev);
 }
 void vk_tex_sweep(void) {
     ++g_tex_frame;
     uint64_t budget = img_budget_bytes();
+#if defined(DM_OHOS)
+    if (budget && g_tex_frame % 15 == 0 && __atomic_load_n(&g_img_alloc_bytes, __ATOMIC_RELAXED) > budget * 85 / 100) {
+        pthread_mutex_lock(&g_img_mu);
+        tex_evict_budget(budget);
+        pthread_mutex_unlock(&g_img_mu);
+    }
+#else
     if (budget && g_tex_frame % 60 == 0 && __atomic_load_n(&g_img_alloc_bytes, __ATOMIC_RELAXED) > budget) {
         pthread_mutex_lock(&g_img_mu);
         tex_evict_budget(budget);
         pthread_mutex_unlock(&g_img_mu);
     }
+#endif
     if (g_tex_frame % 300) return;
     uint64_t idle = 0, lru = 0, before = nvn_dirty_released();
     pthread_mutex_lock(&g_img_mu);
@@ -1182,6 +1264,23 @@ static void read_texels_storage(const tex_t *t, unsigned level, unsigned layer0,
     }
     free(lin); free(part);
 }
+#if defined(DM_OHOS)
+uint64_t vk_tex_write_fence(const tex_t *t) {
+    if (!t || !t->serial || t->magic != MAGIC('T', 'E', 'X', 0) || t->d.target == NVN_TEXTURE_TARGET_BUFFER) return 0;
+    const vkfmt_t *f = vk_fmt(t->d.format);
+    if (!f) return 0;
+    akey k; memset(&k, 0, sizeof k); k.pool = (uint64_t)(uintptr_t)t->pool; k.off = t->off; k.d = t->d;
+    k.d.flags &= NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_MINIMAL_LAYOUT | (f->depth || f->stencil ? 0 : NVN_TEXTURE_FLAGS_IMAGE);
+    if (k.d.format == 0x38) k.d.format = 0x25;
+    else if (k.d.format == 0x9B) k.d.format = 0x99;
+    else if (k.d.format == 0x9C) k.d.format = 0x9A;
+    pthread_mutex_lock(&g_img_mu);
+    vkimg_t *im = t->pool ? nvn_hm_get(&g_by_key, &k) : nvn_hm_get(&g_by_serial, &t->serial);
+    uint64_t wf = im ? im->write_fence : 0;
+    pthread_mutex_unlock(&g_img_mu);
+    return wf;
+}
+#endif
 // CPU readback of texels (ReadTexels): for CPU-written/packaged textures read directly from guest storage; the rest are copied from the GPU image to scratch memory
 void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, uint8_t *dst, size_t row, size_t img) {
     if (t && t->mem && !linear_tex(t) && t->d.samples <= 1 && (packaged_tex(t) || nvn_ft_written(t))) {

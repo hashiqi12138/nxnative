@@ -153,8 +153,17 @@ struct vkimg {
     uint64_t pool; int64_t off, size; uint64_t alloc_size; uint32_t mem_type; uint8_t mip_skip; int flags;   // its storage (pool, offset, layout size, VkDeviceMemory size/type) and NVN texture flags: images over the same memory find each other
     struct vkimg *ovl[8]; int novl;   // the other images over some of the same memory (a texture of another description over it: on the Switch it sees these texels)
     uint64_t wseq, rseen;             // when it was last rendered to (gfx_vk_tex.c g_wseq); the newest overlapping write already reported
+#if defined(DM_OHOS)
+    uint8_t zero_pending;             // deferred RT zero-init: folded into LOAD_OP_CLEAR on pass open, or flushed on non-RT use
+    uint64_t write_fence;             // submission fence of the last GPU write to this image (per-texture ReadTexels wait)
+#endif
 };
 vkimg_t *vk_tex(const tex_t *t);                                 // the image of a texture object (created, uploaded or refreshed as needed)
+#if defined(DM_OHOS)
+void vk_tex_prepare_rt(VkCommandBuffer cb, vkimg_t *im);         // layout transition only (keeps zero_pending for LOAD_OP_CLEAR folding)
+void vk_tex_mark_write(vkimg_t *im);                             // mark GPU write with active submission fence
+uint64_t vk_tex_write_fence(const tex_t *t);                     // last GPU write fence of texture t (0 if none)
+#endif
 void vk_lrz_forget(vkimg_t *im);                                 // an image is being dropped: the pass code forgets it (gfx_vk_exec.c)
 int vk_window_bottom_up(void);                                   // the game draws in lower-left origin mode: its window image is stored bottom-up (gfx_vk_exec.c)
 VkImageView vk_tex_view(const tex_t *t, const view_t *v, int dim, int arrayed, int as_attachment, vkimg_t **img_out);   // a view for sampling / storage / rendering
