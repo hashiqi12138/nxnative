@@ -46,6 +46,9 @@ static struct {
     // the open render pass
     int pass_open; uint32_t pass_w, pass_h; VkFormat cfmt[8], dfmt; VkImageAspectFlags daspect; uint32_t samples; int ncol;
     VkPipeline bound_pipe; int rp_pass;   // rp_pass: the open pass began with vkCmdBeginRenderPass
+#if defined(DM_OHOS)
+    int rt_depth_hidden;   // DM_VK_RT_SUB_DEPTH: [C, D] -> [C] continuation; depth stays physically attached, tests/writes disabled
+#endif
 } S;
 static p_tf_bind g_tf[4]; static uint64_t g_tf_off[4]; static int g_tf_on, g_tf_in_pass; static uint32_t g_tf_verts;   // transform feedback: buffers, bytes written into each, capture on, a capture in the open pass (xfb_begin), vertices captured since Begin
 static int g_depth_zero = 1, g_lower_left;
@@ -110,6 +113,9 @@ static int g_x_rtmaxcol;   // DM_VK_RT_MAXCOL (live): colour slots at/above this
 static struct { int idxed; p_draw d; p_draw_idx di; } P_sp[16]; static int P_nsp, P_sp_capture, P_sp_owe, P_sp_slot;
 static int g_x_fsoutmask;   // DM_VK_FS_OUT_MASK=1: diagnostic, disable writes to locations absent from the fragment shader
 static int g_skip_coarse_zpre;   // DM_VK_SKIP_COARSE_ZPRE (live, default 1 on Maleoon): skip coarse biased depth-only pre-passes in colour passes
+#if defined(DM_OHOS)
+static int g_rt_sub_depth;       // DM_VK_RT_SUB_DEPTH (live, default 1 on Maleoon): continue TBDR render pass across [C, D] -> [C] -> [C, D]
+#endif
 static uint64_t g_x_depthvs; static unsigned g_x_depthfunc;   // DM_VK_X_DEPTHFUNC=VS十六进制:NVN比较函数；仅诊断，默认关闭
 static int g_vbound = 1;   // DM_VK_VBOUND (see vbuf_bound)
 // DM_VK_PROF_SLOW=1 (live): a submission whose replay took over 40 ms logs where it went: pipelines built on the replay thread, textures (vk_tex: images made and
@@ -204,6 +210,9 @@ static void x_read(void) {
     g_x_rtmaxcol = (e = getenv("DM_VK_RT_MAXCOL")) ? atoi(e) : 0;
     g_x_fsoutmask = (e = getenv("DM_VK_FS_OUT_MASK")) && atoi(e);
     g_skip_coarse_zpre = (e = getenv("DM_VK_SKIP_COARSE_ZPRE")) ? atoi(e) : (V.props.vendorID == 0x19e5u ? 1 : 0);
+#if defined(DM_OHOS)
+    g_rt_sub_depth = (e = getenv("DM_VK_RT_SUB_DEPTH")) ? atoi(e) : (V.props.vendorID == 0x19e5u ? 1 : 0);
+#endif
     g_x_depthvs = 0; g_x_depthfunc = 0;
     if ((e = getenv("DM_VK_X_DEPTHFUNC"))) { unsigned long long vs; unsigned func;
         if (sscanf(e, "%llx:%u", &vs, &func) == 2 && func >= 1 && func <= 8) { g_x_depthvs = vs; g_x_depthfunc = func; } }
@@ -249,6 +258,7 @@ void vk_exec_reset(void) {   // a new submission: NVN state does not carry over 
 #if defined(DM_OHOS)
     g_last_cs_img = NULL;
     P_nfb = 0;
+    S.rt_depth_hidden = 0;
     vk_seen_poll();
     vk_pframe_set_check();
 #endif
@@ -716,6 +726,7 @@ void vk_end_pass(void) {
     S.pass_open = 0; S.bound_pipe = VK_NULL_HANDLE; g_tf_in_pass = 0;
 #if defined(DM_OHOS)
     P_nfb = 0;
+    S.rt_depth_hidden = 0;
 #endif
     if (P_sp_owe) {   // mode 8: re-run the fog draws in a one-attachment pass so the dropped slot's true store lands
         P_sp_owe = 0; P_sp_capture = 0;
@@ -987,6 +998,9 @@ static void clear_color(const p_clear_color *c) {
     if (r.rect.extent.width && r.rect.extent.height) vkCmdClearAttachments(vk_cmd(), 1, &a, 1, &r);
 }
 static void clear_ds(const p_clear_ds *c) {
+#if defined(DM_OHOS)
+    if (S.rt_depth_hidden) return;
+#endif
     if (!begin_pass() || !S.daspect) return;
     VkImageAspectFlags as = (c->depth_mask ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (c->stencil_mask && (S.daspect & VK_IMAGE_ASPECT_STENCIL_BIT) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
     as &= S.daspect; if (!as) return;
@@ -2373,7 +2387,46 @@ static VkImageView fb_snap_copy(VkCommandBuffer cb, vkimg_t *im, VkImage *out_im
 // returns zeros and overwrites the target with black. Detect self-sampling before committing
 // the render pass, copy the attachment to a snapshot image, and bind the snapshot for sampling.
 static void fb_check_self_sample(void) {
-    if (S.rast_discard || !S.sh[1] || S.ncol <= 0 || !S.pass_open) return;
+    if (S.rast_discard || !S.sh[1] || !S.pass_open) return;
+    if (S.rt_depth_hidden && P_att[8].im) {
+        vkimg_t *dim = P_att[8].im;
+        int depth_sampled = 0;
+        for (int st = 0; st < 2 && !depth_sampled; st++) {
+            vkshader_t *sh = S.sh[st];
+            if (!sh) continue;
+            for (int i = 0; i < sh->nbind && !depth_sampled; i++) {
+                const dmsv_bind *b = &sh->b[i];
+                if (b->kind == RK_TEX_POOL || b->kind == RK_IMG_POOL) { depth_sampled = 1; break; }
+                if (b->kind != RK_TEX && b->kind != RK_TEX_UBO && b->kind != RK_TEX_C2A) continue;
+                int cnt = b->count ? b->count : 32;
+                if (cnt > 32) cnt = 1;
+                for (int k = 0; k < cnt; k++) {
+                    uint64_t h = b->kind == RK_TEX ? (b->reg >= 0 && b->reg < 256 ? S.tex[st][b->reg] : 0) :
+                                 b->kind == RK_TEX_UBO ? ubo_word(st, b->reg, b->off + 8 * k) : (b->off >= 0 ? c2_handle(st, b->off + 8 * k) : 0);
+                    int tid = (int)(h & 0xfffff);
+                    if (!tid) continue;
+                    unsigned ck = ((unsigned)tid * 2654435761u ^ (unsigned)b->dim * 97u ^ (unsigned)(b->flags & 1)) % TVC;
+                    if (g_tvc[ck].epoch == g_set_epoch && g_tvc[ck].gen == g_tex_gen && g_tvc[ck].tid == tid &&
+                        g_tvc[ck].dim == b->dim && g_tvc[ck].arr == (b->flags & 1)) {
+                        if (g_tvc[ck].im == dim) { depth_sampled = 1; break; }
+                    } else {
+                        const view_t *v = NULL; const tex_t *t = NULL;
+                        if (vk_tex_by_id(tid, &v, &t) && t &&
+                            (uint64_t)(uintptr_t)t->pool == dim->pool && t->off == dim->off &&
+                            t->d.width == dim->w && t->d.height == dim->h) {
+                            depth_sampled = 1; break;
+                        }
+                    }
+                }
+            }
+        }
+        if (depth_sampled) {
+            vk_end_pass();
+            S.rt_has_dep = 0; S.rt_has_dview = 0; S.rt_depth_hidden = 0;
+            if (!begin_pass()) return;
+        }
+    }
+    if (S.ncol <= 0) return;
     vkshader_t *fs = S.sh[1];
     vkimg_t *hits[8]; int nhits = 0, need_new = 0;
     for (int i = 0; i < fs->nbind; i++) {
@@ -2506,7 +2559,10 @@ static int prepare_draw(int prim, int indexed) {
     if (var == 2) k.bias_en = 0;
     if (var == 8) k.raster_discard = 1;   // no fragment shader in the pipeline
     int has_depth = (S.daspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0, has_stencil = (S.daspect & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
-    k.dt = has_depth && S.ds.dt; k.dw = S.ds.dw; k.df = S.ds.df; k.st = has_stencil && S.ds.st;
+#if defined(DM_OHOS)
+    if (S.rt_depth_hidden) { has_depth = 0; has_stencil = 0; }
+#endif
+    k.dt = has_depth && S.ds.dt; k.dw = has_depth && S.ds.dw; k.df = S.ds.df; k.st = has_stencil && S.ds.st;
     if (g_x_depthvs && k.key[0] == g_x_depthvs) k.df = g_x_depthfunc;
     if (g_x_logfs && S.sh[1] && S.sh[1]->key == g_x_logfs) VKLOG("logfs: present %llu pass %d (%ux%u, %llu draws before): depth attachment %d test %d (state %d) func %u write %u; depth range %.9g %.9g; viewport %.1f %.1f %.1f %.1f",
         (unsigned long long)g_tex_frame, g_sub_pass - 1, S.pass_w, S.pass_h, (unsigned long long)g_pass_draws, has_depth, k.dt, S.ds.dt, k.df, k.dw, S.dnear, S.dfar, S.vp[0][0], S.vp[0][1], S.vp[0][2], S.vp[0][3]);
@@ -3324,20 +3380,39 @@ static void clear_tex(const p_clear_tex *c) {
 }
 
 // ---------------- the record walker ----------------
-static int rt_same(const p_set_rt *r) {   // the targets the open pass draws into already
+static int rt_colors_same(const p_set_rt *r) {
     int n = r->n > 8 ? 8 : r->n; if (n != S.rt_n) return 0;
     for (int i = 0; i < n; i++) {
         int has = r->color[i] != NULL && r->color[i]->magic == MAGIC('T', 'E', 'X', 0);
         if (has != S.rt_has_col[i] || (has && memcmp(r->color[i], &S.rt_col[i], sizeof S.rt_col[i]))) return 0;
         if (r->has_cview[i] != S.rt_has_cview[i] || (r->has_cview[i] && memcmp(&r->cview[i], &S.rt_cview[i], sizeof S.rt_cview[i]))) return 0;
     }
+    return 1;
+}
+static int rt_same(const p_set_rt *r) {   // the targets the open pass draws into already
+    if (!rt_colors_same(r)) return 0;
     int hd = r->depth != NULL && r->depth->magic == MAGIC('T', 'E', 'X', 0);
     if (hd != S.rt_has_dep || (hd && memcmp(r->depth, &S.rt_dep, sizeof S.rt_dep))) return 0;
     if (r->has_dview != S.rt_has_dview || (r->has_dview && memcmp(&r->dview, &S.rt_dview, sizeof S.rt_dview))) return 0;
     return 1;
 }
 static void set_rt(const p_set_rt *r) {
-    if (S.pass_open && !g_x_nokeep && rt_same(r)) { g_vkst.rt_kept++; return; }   // the same targets again (Unity sets them before many draws): the pass goes on
+    if (S.pass_open && !g_x_nokeep && rt_same(r)) {
+#if defined(DM_OHOS)
+        S.rt_depth_hidden = 0;
+#endif
+        g_vkst.rt_kept++; return;
+    }   // the same targets again (Unity sets them before many draws): the pass goes on
+#if defined(DM_OHOS)
+    // TBDR depth-drop continuation ([C, D] -> [C]): keep the render pass open with depth tests/writes disabled;
+    // fb_check_self_sample() splits safely if a later draw samples the hidden depth attachment.
+    if (S.pass_open && !g_x_nokeep && g_rt_sub_depth && S.rt_has_dep &&
+        !(r->depth != NULL && r->depth->magic == MAGIC('T', 'E', 'X', 0)) && rt_colors_same(r)) {
+        S.rt_depth_hidden = 1;
+        g_vkst.rt_kept++;
+        return;
+    }
+#endif
     vk_end_pass();
     S.rt_n = r->n > 8 ? 8 : r->n;
     for (int i = 0; i < S.rt_n; i++) {
