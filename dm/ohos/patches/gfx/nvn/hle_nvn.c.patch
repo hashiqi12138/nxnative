@@ -13,8 +13,8 @@
  #include "nvn_dirty.h"
  #include "nvn_hmap.h"
  #include <mach/mach_time.h>
-@@ -43,6 +49,8 @@
- #include <assert.h>
+@@ -44,6 +50,8 @@
+ #include <os/lock.h>
  #include <stdatomic.h>
  
 +extern void vk_pool_set_flags(const void *, int);
@@ -22,7 +22,7 @@
  // ---------- Slot table, thunks, unimplemented stubs ----------
  typedef struct { _Atomic uint64_t cnt; void *fn; } nvn_slot_t;
  nvn_slot_t nvn_slot[NVN_NFUNC];                 // The thunk accesses it by i*16; the layout must not change
-@@ -64,11 +72,31 @@
+@@ -65,11 +73,31 @@
  _Atomic uint64_t nvn_prof_ticks[NVN_NFUNC]; // DM_NVN_PROF: cumulative time of each function (cntvct counts)
  static uint8_t g_unimpl_seen[NVN_NFUNC];
  
@@ -55,7 +55,7 @@
      }
      return 0;
  }
-@@ -139,6 +167,7 @@
+@@ -140,6 +168,7 @@
      o->origin = NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT; mtl_set_origin_lower_left(1);   // NVN's default; every game so far switched to upper-left right away, Link's Awakening keeps it
      mtl_device_reset_depth();   // NVN's default depth mode: near = -w (GL), fresh per-device shader count
      OLOG("DeviceInitialize %p flags=%#x", (void *)d, o->flags);
@@ -63,7 +63,7 @@
      return 1;
  }
  NVN(nvnDeviceFinalize, void, NVNdevice *d) { ((dev_t_ *)d)->magic = 0; }
-@@ -203,9 +232,11 @@
+@@ -204,9 +233,11 @@
  __attribute__((weak)) int dm_sdk_nvn2_item(unsigned item, int *out) { (void)item; (void)out; return 0; }
  __attribute__((weak)) int dm_glslc_gpu_code(int *major, int *minor) { *major = *minor = 0; return 0; }   // hle_glslc.c: the game's own GLSLC's GPU code version
  static void nvn_api(int api[2]) {
@@ -78,7 +78,7 @@
      // The Switch 2's NVN2 is API 231, and its minor moves with the SDK: the game's sdk holds the answer of its own driver (dm_sdk_nvn2_item). Games require it and create their graphics system
      // only then: Donkey Kong Bananza (SDK 20.5.19) major == 231 and minor >= 30 (main+0x5c61a4), Splatoon Raiders (SDK 21.4.4) minor >= 39 (main+0x31b86b0)
      int m = dm_sdk_major();
-@@ -213,7 +244,7 @@
+@@ -214,7 +245,7 @@
      else if (DM_SDK_OLD(m)) { api[0] = 53; int minor = dm_sdk_nvn1_minor(); api[1] = minor >= 0 ? minor : 313; }
      else { api[0] = g_devinfo[0]; api[1] = g_devinfo[1]; }
      LOG("[nvn] device API %d.%d (SDK %d%s)", api[0], api[1], m, dm_sdk_ounce() ? ", Switch 2" : "");
@@ -87,7 +87,7 @@
  }
  NVN(nvnDeviceGetInteger, void, const NVNdevice *d, NVNdeviceInfo what, int *out) {
      (void)d;
-@@ -1572,7 +1603,9 @@
+@@ -1616,7 +1647,9 @@
      // not rewrite that queue state (Xenoblade 2 creates its queue first).
      *(queue_t *)q = (queue_t){MAGIC('Q', 'U', 'E', 'U'), d, 0,
                              !d || ((const dev_t_ *)d)->origin == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT, nvn_new_serial()};
@@ -98,7 +98,7 @@
  }
  NVN(nvnQueueFinalize, void, NVNqueue *q) {
      nvn_queue_forget((queue_t *)q);
-@@ -1785,7 +1818,12 @@
+@@ -1829,7 +1862,12 @@
          o->cb((NVNcommandBuffer *)o, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, size, o->cb_data);
      }
      if (cs_on()) { pthread_mutex_lock(&g_cs_mu); g_cs.bytes += size; g_cs.recs++; pthread_mutex_unlock(&g_cs_mu); }
@@ -112,7 +112,7 @@
      if (o->recording == 2) { o->begin = p; o->recording = 1; }
      if (o->recording) cmd_own_at(o, p);
      if (o->recording) {
-@@ -1862,7 +1900,7 @@
+@@ -1906,7 +1944,7 @@
      if (__builtin_expect(rem < 8u, 0)) { memset(h, 0, sizeof *h); return nvn_piece_record_bad(list, v, p, pe, h); }
      memcpy(h, p, sizeof *h);
      uint32_t sz = h->size;
@@ -121,7 +121,7 @@
      return nvn_piece_record_bad(list, v, p, pe, h);
  }
  // In real NVN (verified in SDK 1.6.0 subsdk1: 0x7c3ec / 0x7c668), FenceSync and WaitSync write control-memory tokens (opcodes 5 / 6), never command memory.
-@@ -5396,6 +5434,7 @@
+@@ -5516,6 +5554,7 @@
  // The host identifies stages by the control section and does not use the extension field: convert to plain NVNshaderData and hand it to SetShaders.
  typedef struct { NVNbufferAddress data; const void *control; uint64_t ext; } shader_data_ext;
  NVN_NOPROTO(nvnProgramSetShadersExt, NVNboolean, NVNprogram *p, int n, const shader_data_ext *sd) {
