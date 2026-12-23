@@ -1261,6 +1261,7 @@ static void df_free_one(const dfree_t *d) {
     else if (d->kind == 4) { void img_sub_free_(void *); vkDestroyImage(V.dev, (VkImage)d->a, NULL); img_sub_free_(d->b); }
     else if (d->kind == 2) vkDestroyImageView(V.dev, (VkImageView)d->a, NULL);
     else if (d->kind == 3) vkDestroyBufferView(V.dev, (VkBufferView)d->a, NULL);
+    else if (d->kind == 5) vkDestroyDescriptorPool(V.dev, (VkDescriptorPool)d->a, NULL);
 }
 static void df_drain_slot(vksub_t *s) {
     for (int i = 0; i < s->ndf; i++) {
@@ -1379,7 +1380,10 @@ void *vk_scratch(VkDeviceSize n, VkDeviceSize align, VkBuffer *buf, VkDeviceSize
     void *m; VKCHK(vkMapMemory(V.dev, b->m, 0, VK_WHOLE_SIZE, 0, &m)); b->p = m;
     b->used = n; *buf = b->b; *off = 0; return b->p;
 }
+static uint64_t g_vk_destroy_gen = 1;
+uint64_t vk_destroy_gen(void) { return __atomic_load_n(&g_vk_destroy_gen, __ATOMIC_ACQUIRE); }
 static void df_add(int kind, void *a, void *b, uint64_t sz, uint32_t mtype) {
+    if (kind >= 0 && kind <= 4) __atomic_fetch_add(&g_vk_destroy_gen, 1, __ATOMIC_RELEASE);
     dfree_t item = {kind, a, b, sz, mtype};
     if (g_cur < 0) {   // outside a submission (a pool finalized between frames): after everything submitted so far
         wait_fence(g_fence);
@@ -1684,6 +1688,64 @@ void vk_free_persist_set(VkDescriptorPool dp, VkDescriptorSet set, VkDescriptorS
     }
     pthread_mutex_unlock(&g_pdp_mu);
 }
+// Cross-frame persistent descriptor set pools for graphics stages (replay thread only).
+// Invalidated and deferred-destroyed whenever any GPU resource is deferred-freed (vk_destroy_gen changes)
+// or total cached sets exceed the cap, so cached sets never reference destroyed views/buffers.
+enum { PFDP_MAX = 16, PFDP_SETS_PER_POOL = 2048, PFDP_TOTAL_CAP = 12288 };
+static struct { VkDescriptorPool dp; uint32_t used[10], cap[10], sets; } g_pfdp[PFDP_MAX];
+static int g_npfdp;
+static uint32_t g_pf_total_sets;
+static uint64_t g_pf_gen = 1, g_pf_seen_dgen = 0;
+uint64_t vk_pframe_set_gen(void) { return g_pf_gen; }
+void vk_pframe_set_check(void) {
+    uint64_t dg = vk_destroy_gen();
+    if (!g_pf_seen_dgen) { g_pf_seen_dgen = dg; return; }
+    if (dg == g_pf_seen_dgen && g_pf_total_sets < PFDP_TOTAL_CAP) return;
+    for (int i = 0; i < g_npfdp; i++) df_add(5, (void *)g_pfdp[i].dp, NULL, 0, 0);
+    g_npfdp = 0; g_pf_total_sets = 0; g_pf_seen_dgen = dg; g_pf_gen++;
+}
+VkDescriptorSet vk_pframe_set_alloc(VkDescriptorSetLayout l, uint64_t *gen_out) {
+    pthread_mutex_lock(&g_dsl_mu); const uint32_t *need = nvn_hm_get(&g_dsl_need, &l); pthread_mutex_unlock(&g_dsl_mu);
+    for (int i = g_npfdp - 1; i >= 0; i--) {
+        if (g_pfdp[i].sets >= PFDP_SETS_PER_POOL) continue;
+        int fits = 1;
+        if (need) for (int t = 0; t < 10 && fits; t++) if (need[t] && g_pfdp[i].used[t] + need[t] > g_pfdp[i].cap[t]) fits = 0;
+        if (!fits) continue;
+        VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, g_pfdp[i].dp, 1, &l};
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        VkResult r = vkAllocateDescriptorSets(V.dev, &ai, &set);
+        if (r == VK_SUCCESS) {
+            g_pfdp[i].sets++; g_pf_total_sets++;
+            if (need) for (int t = 0; t < 10; t++) g_pfdp[i].used[t] += need[t];
+            if (gen_out) *gen_out = g_pf_gen;
+            return set;
+        }
+        if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL) return VK_NULL_HANDLE;
+    }
+    if (g_npfdp >= PFDP_MAX) return VK_NULL_HANDLE;
+    VkDescriptorPoolSize sz[10]; uint32_t nz = 0;
+    uint32_t cap[10];
+    for (int t = 0; t < 10; t++) {
+        uint32_t c = DP_CAP[t];
+        if (need && need[t] > c) c = need[t] * 2;
+        cap[t] = c;
+        if (c) sz[nz++] = (VkDescriptorPoolSize){(VkDescriptorType)t, c};
+    }
+    VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL, 0, PFDP_SETS_PER_POOL, nz, sz};
+    VkDescriptorPool dp = VK_NULL_HANDLE;
+    if (vkCreateDescriptorPool(V.dev, &pi, NULL, &dp) != VK_SUCCESS) return VK_NULL_HANDLE;
+    int idx = g_npfdp++;
+    memset(&g_pfdp[idx], 0, sizeof g_pfdp[idx]);
+    g_pfdp[idx].dp = dp;
+    memcpy(g_pfdp[idx].cap, cap, sizeof cap);
+    VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, dp, 1, &l};
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    if (vkAllocateDescriptorSets(V.dev, &ai, &set) != VK_SUCCESS) return VK_NULL_HANDLE;
+    g_pfdp[idx].sets++; g_pf_total_sets++;
+    if (need) for (int t = 0; t < 10; t++) g_pfdp[idx].used[t] += need[t];
+    if (gen_out) *gen_out = g_pf_gen;
+    return set;
+}
 #endif
 
 // ---------------- submissions: begin, CPU-visible effects, commit ----------------
@@ -1875,7 +1937,7 @@ int vk_ubd_shadow(uint64_t a, uint64_t n, VkBuffer *buf, VkDeviceSize *off) {
     while (lo < hi) { int m = (lo + hi) / 2; if (g_ubd_ix[m].lo < t) lo = m + 1; else hi = m; }
     if (!lo || g_ubd_pm[lo - 1] <= a) return 0;
     uint64_t seq = g_ubd_ps[lo - 1];   // the newest update touching the range: the shadow's content only changes when it or a landing does
-    enum { NC = 64 }; static struct { uint64_t a, n, gen, seq, f; VkBuffer b; VkDeviceSize o; } c[NC];
+    enum { NC = 1024 }; static struct { uint64_t a, n, gen, seq, f; VkBuffer b; VkDeviceSize o; } c[NC];
     unsigned k = (unsigned)((a ^ n * 0x9E3779B97F4A7C15ull) >> 6) % NC;
     extern int g_x_noshc;
     // the cache used to break on any update anywhere (g_ubd_gen): every binding rebuilt its whole range on every draw. Now only an update over the range

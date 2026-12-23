@@ -58,7 +58,7 @@
     X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdSetBlendConstants) X(vkCmdSetStencilReference) X(vkCmdSetStencilCompareMask) X(vkCmdSetStencilWriteMask) \
     X(vkCmdSetDepthBias) X(vkCmdSetLineWidth) X(vkCmdDraw) X(vkCmdPushConstants) X(vkCmdDrawIndexed) X(vkCmdDrawIndirect) X(vkCmdDrawIndexedIndirect) X(vkCmdDispatch) X(vkCmdDispatchIndirect) \
     X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreateDescriptorSetLayout) X(vkCreatePipelineLayout) X(vkCreateGraphicsPipelines) X(vkDestroyPipeline) X(vkCreateComputePipelines) X(vkCreatePipelineCache) \
-    X(vkGetPipelineCacheData) X(vkCreateDescriptorPool) X(vkResetDescriptorPool) X(vkAllocateDescriptorSets) X(vkFreeDescriptorSets) X(vkUpdateDescriptorSets) \
+    X(vkGetPipelineCacheData) X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkResetDescriptorPool) X(vkAllocateDescriptorSets) X(vkFreeDescriptorSets) X(vkUpdateDescriptorSets) \
     X(vkCreateBufferView) X(vkDestroyBufferView) DM_VK_AHB_PROPS(X) \
     X(vkCreateQueryPool) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults) \
     X(vkCreateSwapchainKHR) X(vkDestroySwapchainKHR) X(vkGetSwapchainImagesKHR) X(vkAcquireNextImageKHR) X(vkQueuePresentKHR) \
@@ -115,6 +115,10 @@ VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout l);    // from this submissio
 #if defined(DM_OHOS)
 VkDescriptorSet vk_alloc_persist_set(VkDescriptorSetLayout l, VkDescriptorPool *dp_out);
 void vk_free_persist_set(VkDescriptorPool dp, VkDescriptorSet set, VkDescriptorSetLayout l);
+uint64_t vk_destroy_gen(void);
+uint64_t vk_pframe_set_gen(void);
+void vk_pframe_set_check(void);
+VkDescriptorSet vk_pframe_set_alloc(VkDescriptorSetLayout l, uint64_t *gen_out);
 #endif
 uint64_t vk_fence_done(void);   // the highest submission fence the GPU has completed
 
@@ -199,6 +203,7 @@ typedef struct {
     VkDescriptorSetLayout pool_dsl;
     uint64_t pool_sig;
     int8_t pool_set;   // -1 if inline in s->set; else dedicated bindless pool set (3=VS, 4=FS, 1=CS)
+    int8_t hmma_skip;  // 0=unchecked, 1=keep, 2=skip (cached cs_skip_hmma result)
 #endif
 } vkshader_t;
 vkshader_t *vk_shader(uint64_t key, int stage);   // NULL when the bundle has no such shader
