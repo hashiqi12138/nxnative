@@ -2123,3 +2123,31 @@ int mtl_wait(uint64_t fence, uint64_t timeout_ns) {
 }
 void mtl_finish(void) { mtl_wait(g_fence, ~0ull); }
 void mtl_drain(void) { mtl_finish(); vk_pipeline_cache_save(); }
+
+// Upstream Metal-backend fence / GPU-write / dual-queue (q2) hooks bridged onto Vulkan's single queue.
+int mtl_fence_done(uint64_t fence) { return !fence || vk_fence_done() >= fence; }
+uint64_t mtl_active_fence(void) { return vk_sub_open() ? g_fence + 1 : g_fence; }
+int mtl_gpu_write_pending_range(uint64_t a, uint64_t n) { return vk_gpu_pending(a, n); }
+uint64_t mtl_gpu_write_fence_since(uint64_t a, uint64_t n, uint64_t since) {
+    uint64_t best = 0;
+    for (int i = g_ngw - 1; i >= 0; i--) {
+        if (g_gw[i].fence <= since) continue;
+        if (g_gw[i].lo < a + n && a < g_gw[i].hi && g_gw[i].fence > best) best = g_gw[i].fence;
+    }
+    return best;
+}
+void mtl_gpu_write_wait_fence(uint64_t fence) { if (fence) mtl_wait(fence, ~0ull); }
+void mtl_gpu_write_wait_tex(const tex_t *t) { (void)t; }
+int mtl_q2_on(void) { return 0; }
+int mtl_sub_mq(void) { return 0; }
+int mtl_fence_mq(uint64_t fence) { (void)fence; return 0; }
+int mtl_q2_waitall(void) { return 0; }
+uint64_t mtl_q2_last(int k) { return k == 0 ? g_fence : 0; }
+void mtl_sub_route(int want_b, const uint64_t need[2]) { (void)want_b; (void)need; }
+void mtl_sub_preneed(const uint64_t n[2]) { (void)n; }
+void mtl_q2_chain(unsigned mask) { (void)mask; }
+void mtl_q2_force_full_barrier(void) {}
+void mtl_q2_note(int kind) { (void)kind; }
+void mtl_q2_wait_q0(uint64_t fence) { (void)fence; }
+void mtl_q2_present_mark(void) {}
+void mtl_q2_activate(void) {}

@@ -88,6 +88,25 @@ uint64_t mtl_last_fence(void) { return g_fence; }
 int mtl_wait(uint64_t fence, uint64_t timeout_ns) { (void)fence; (void)timeout_ns; return 1; }
 void mtl_finish(void) {}
 void mtl_drain(void) {}
+int mtl_fence_done(uint64_t fence) { (void)fence; return 1; }
+uint64_t mtl_active_fence(void) { return g_fence; }
+int mtl_gpu_write_pending_range(uint64_t a, uint64_t n) { (void)a; (void)n; return 0; }
+uint64_t mtl_gpu_write_fence_since(uint64_t a, uint64_t n, uint64_t since) { (void)a; (void)n; (void)since; return 0; }
+void mtl_gpu_write_wait_fence(uint64_t fence) { (void)fence; }
+void mtl_gpu_write_wait_tex(const tex_t *t) { (void)t; }
+int mtl_q2_on(void) { return 0; }
+int mtl_sub_mq(void) { return 0; }
+int mtl_fence_mq(uint64_t fence) { (void)fence; return 0; }
+int mtl_q2_waitall(void) { return 0; }
+uint64_t mtl_q2_last(int k) { return k == 0 ? g_fence : 0; }
+void mtl_sub_route(int want_b, const uint64_t need[2]) { (void)want_b; (void)need; }
+void mtl_sub_preneed(const uint64_t n[2]) { (void)n; }
+void mtl_q2_chain(unsigned mask) { (void)mask; }
+void mtl_q2_force_full_barrier(void) {}
+void mtl_q2_note(int kind) { (void)kind; }
+void mtl_q2_wait_q0(uint64_t fence) { (void)fence; }
+void mtl_q2_present_mark(void) {}
+void mtl_q2_activate(void) {}
 
 // ---------------- presentation: frames are counted, not shown ----------------
 static uint64_t g_presents; static double g_pres_t[64];
