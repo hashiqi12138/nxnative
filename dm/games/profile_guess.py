@@ -84,6 +84,7 @@ APP_POOL = 0xCD500000               # the application memory pool of a 4 GB Swit
 OUNCE_POOL = 0x240000000            # a Switch 2 game's (9 GB of 12 GB, not measured; Donkey Kong Bananza's heaps do not fit in a Switch 1 pool)
 MiB = 1 << 20
 SDK_VERSION = re.compile(rb'(?i)NintendoSDK_nnSdk-(?:[a-z]+_)?([0-9_]+)')   # SDK 12 spells it NintendoSdk_, SDK 16 NintendoSDK_; the Switch 2's SDKs name a variant (nnSdk-Generic_22_2_0, loader.c dm_sdk_major)
+UNITY_VERSION = re.compile(rb'(?<![0-9.])(?:5\.[56]|(?:20[12][0-9]|6000)\.[0-9]+)\.[0-9]+[abfp][0-9]+(?![0-9.])')   # 5.5.0p1, 2021.3.16f1, 2017.1.2p4 (a patch release), 6000.0.58f2 (Unity 6)
 
 
 def glsl_sources(img):
@@ -178,7 +179,7 @@ def facts_of(exefs, romfs):
         for pat, name in MARKERS:
             if pat in img: F['markers'].setdefault(name, []).append(p.name)
         if p.name == 'main':
-            F['unity'] = {v.decode() for v in re.findall(rb'20[12][0-9]\.[0-9]+\.[0-9]+f[0-9]', img)}
+            F['unity'] = {v.decode() for v in UNITY_VERSION.findall(img)}
             F['glslc'], F['glsl_src'], F['gl_names'] = img.count(GLSLC_MAGIC), glsl_sources(img), gl_name_count(img, m['imports'])
             F['gl_src'] = gl_sources(img)
             F['gl_fixed_calls'] = gl_fixed_calls(img, m['imports'])
@@ -314,7 +315,7 @@ def modules_supplying(exefs, want, modules, hooks=None):   # the modules left ou
 
 
 # ---- Shader sources: decided at each build from the game files and any recorded runtime capture ----
-def shader_sources(imports, glsl_src, glslc_mods, spirv, unreal_paks, trinity_packs=0, legacy_paks=0, gl_names=0, gl_src=0, gl_files=0, oodle_pkz=0, nro_imports=frozenset(), oodle_gfpak=0, oodle_ue3=0, frostbite=False, romfs_glsl=0, oodle_ttdat=0, gl_fixed_calls=False, vk_named=False, anvil_forges=0, visual_concepts=False, packaged_glslc=False, oodle_idcl=0, oodle_dcx=0, oodle_drp=0, oodle_sdf=0, *, captured_gl=False, vk_gro_cache=False, embedded_nvn=False, graphics=''):
+def shader_sources(imports, glsl_src, glslc_mods, spirv, unreal_paks, trinity_packs=0, legacy_paks=0, gl_names=0, gl_src=0, gl_files=0, oodle_pkz=0, nro_imports=frozenset(), oodle_gfpak=0, oodle_ue3=0, frostbite=False, romfs_glsl=0, oodle_ttdat=0, gl_fixed_calls=False, vk_named=False, anvil_forges=0, visual_concepts=False, packaged_glslc=False, oodle_idcl=0, oodle_dcx=0, oodle_drp=0, oodle_sdf=0, oodle_zip=0, *, captured_gl=False, vk_gro_cache=False, embedded_nvn=False, graphics=''):
     """{name: (value, reason)}: graphics (vulkan when main names Vulkan through nn::ro or vkGetInstanceProcAddr with render commands, or imports Vulkan without nvnBootstrapLoader, including loader-only games with SPIR-V and no EGL or NVN NROs;
     gl when main imports eglCreateWindowSurface and has GLSL or fixed-function evidence; else nvn), vk_capture (collects shaders from games with no packaged SPIR-V or with a Serious Engine cache), gl_capture (an OpenGL game with no
     GLSL source where gl_shaders.py looks, gl_src strings in main and gl_files files in the RomFS: it puts its shaders together at run time, LÖVE from its Lua), glslc_capture (main holds GLSL sources and calls glslcCompile in a module the game loads: it compiles some shaders at run time), ue_decode (prepare shared Unreal shader code
@@ -382,7 +383,7 @@ def shader_sources(imports, glsl_src, glslc_mods, spirv, unreal_paks, trinity_pa
                               f'found GLSL in {romfs_glsl} RomFS file{"s" if romfs_glsl != 1 else ""} and a glslcCompile import from {", ".join(glslc_mods) or "no loaded module"}. Capturing shaders at boot on the Mac' if romfs_glsl and not glsl_src else
                               f'main holds {glsl_src} GLSL sources and calls glslcCompile in {", ".join(glslc_mods) or "no module it loads"}: shaders compiled at run time (Fire Emblem: Three Houses), captured by booting it on the Mac'),
             'ue_decode': (not vulkan and not gl and bool(unreal_paks), f'{unreal_paks} Unreal source(s) selected for shared shader archive preparation'),
-            'oodle_packs': (not vulkan and not gl and bool(trinity_packs or oodle_pkz or oodle_gfpak or oodle_ue3 or frostbite or oodle_ttdat or anvil_forges or visual_concepts or oodle_idcl or oodle_dcx or oodle_drp or oodle_sdf), (f'{trinity_packs} Trinity pack file(s) (ONEPACK, arc/data.trpfs: Pokémon Legends: Z-A)' if trinity_packs else
+            'oodle_packs': (not vulkan and not gl and bool(trinity_packs or oodle_pkz or oodle_gfpak or oodle_ue3 or frostbite or oodle_ttdat or anvil_forges or visual_concepts or oodle_idcl or oodle_dcx or oodle_drp or oodle_sdf or oodle_zip), (f'{trinity_packs} Trinity pack file(s) (ONEPACK, arc/data.trpfs: Pokémon Legends: Z-A)' if trinity_packs else
                             'Frostbite superbundles (Data/layout.toc, cas files: EA SPORTS FC 27), the shaders in their CompiledBytecode resources' if frostbite else
                             f'{oodle_pkz} PlatinumGames PKZ archive(s) with Oodle Kraken entries (Bayonetta 3)' if oodle_pkz else
                             f'{oodle_gfpak} Game Freak GFPAK archive(s) with Oodle Kraken entries (Pokémon Legends: Arceus)' if oodle_gfpak else
@@ -393,6 +394,7 @@ def shader_sources(imports, glsl_src, glslc_mods, spirv, unreal_paks, trinity_pa
                             f'{oodle_drp} Bandai Namco DRP archives (New Pokémon Snap)' if oodle_drp else
                             f'{oodle_dcx} FromSoftware DCX shader bundle(s) with Oodle Kraken (KRAK)' if oodle_dcx else
                             f'{oodle_sdf} Snowdrop WEST v43+ SDF archive(s) (Star Wars Outlaws)' if oodle_sdf else
+                            f'{oodle_zip} Oodle-compressed ZIP archive(s) (method 15)' if oodle_zip else
                             f'{oodle_ue3} Unreal Engine 3 package(s) with Oodle-compressed chunks (Batman: Arkham Knight, its combined shader cache among them)') + ', Oodle-compressed: the shader split decodes them with the game\'s own decoder in the Mac host (dm/host/hle_oodle.c DM_OODLE_SERVE)'),
             'ue_legacy': (not vulkan and not gl and bool(legacy_paks), f'{legacy_paks} Unreal pak(s) with the shaders inline in the cooked packages (legacy, version 4, UE 4.18: DRAGON QUEST XI S, LZ5, decoded by the game\'s own decoder in the Mac host, dm/host/hle_oodle.c DM_OODLE_SERVE; '
                           'version 11 without shader code archives, UE 4.27: OCTOPATH TRAVELER II, Zlib, or with the cooked packages in an IoStore container beside it: Mario & Luigi: Brothership, Oodle): the shader split reads them file by file')}
@@ -425,13 +427,18 @@ def ue3_oodle_package(h, ext=''):
 
 
 def romfs_glsl_files(romfs):
-    """Count text .vert / .frag files and Lua scripts containing GLSL for run-time compilation."""
+    """Count text .vert / .frag / .vs / .fs files and Lua scripts containing GLSL for run-time compilation."""
     n = 0
     for d, _, names in os.walk(romfs):
         for name in names:
-            if name.lower().endswith(('.vert', '.frag')):
+            low = name.lower()
+            if low.endswith(('.vert', '.frag')):
                 with open(Path(d) / name, 'rb') as f: n += glsl_text(f.read(4096))
-            elif name.lower().endswith('.lua'):
+            elif low.endswith(('.vs', '.fs')):
+                # Plain text .vs / .fs files with GLSL (#version or void main(); The Binding of Isaac: Afterbirth+'s resources/shaders/*.vs, *.fs).
+                with open(Path(d) / name, 'rb') as f: head = f.read(4096)
+                if glsl_text(head) and (b'#version' in head or re.search(GL_ENTRY, head)): n += 1
+            elif low.endswith('.lua'):
                 # Visionaire supplies #version separately. Look for a shader entry point and an output in the script.
                 with open(Path(d) / name, 'rb') as f: script = f.read(1 << 20)
                 if (b'gl_Position' in script or b'gl_FragColor' in script) and glsl_text(script) and re.search(GL_ENTRY, script): n += 1
@@ -453,7 +460,7 @@ def has_packaged_glslc(romfs):
                                 if not member.filename.lower().endswith('.glslc'): continue
                                 with archive.open(member) as shader:
                                     if shader.read(4) == GLSLC_MAGIC: return True
-                    except (zipfile.BadZipFile, RuntimeError, zlib.error):
+                    except (zipfile.BadZipFile, RuntimeError, zlib.error, NotImplementedError):
                         continue   # the shader split reports unreadable archives if selected
     return False
 
@@ -472,6 +479,23 @@ class DecoderArchives(TypedDict):
     oodle_dcx: int
     oodle_drp: int
     oodle_sdf: int
+    oodle_zip: int
+
+
+def _zip_has_oodle(f, head):
+    """True when a ZIP archive begins with Oodle-compressed members (method 15, stepping past any empty directory entries)."""
+    if len(head) < 30 or head[:4] != b'PK\x03\x04': return False
+    h = head
+    pos = 0
+    for _ in range(16):
+        method = struct.unpack_from('<H', h, 8)[0]
+        if method == 15: return True
+        csz, usz, nlen, xlen = struct.unpack_from('<IIHH', h, 18)
+        if method != 0 or csz != 0 or usz != 0: return False
+        pos += 30 + nlen + xlen
+        f.seek(pos); h = _read_exact(f, 30)
+        if len(h) < 30 or h[:4] != b'PK\x03\x04': return False
+    return False
 
 
 def decoder_archives(roots, mains=()) -> DecoderArchives:
@@ -479,7 +503,7 @@ def decoder_archives(roots, mains=()) -> DecoderArchives:
     gfx_tools = str(HERE.parent / 'gfx/tools')
     if gfx_tools not in sys.path: sys.path.insert(0, gfx_tools)
     import drp, forge, frostbite, idcl, ttdat, uepak, visual_concepts
-    trinity = oodle_pkz = oodle_gfpak = oodle_ue3 = oodle_ttdat = anvil_forges = legacy_paks = oodle_idcl = oodle_dcx = oodle_drp = oodle_sdf = 0
+    trinity = oodle_pkz = oodle_gfpak = oodle_ue3 = oodle_ttdat = anvil_forges = legacy_paks = oodle_idcl = oodle_dcx = oodle_drp = oodle_sdf = oodle_zip = 0
     is_frostbite = vc_stores = False
     for root in roots:
         has_pak = False
@@ -512,6 +536,8 @@ def decoder_archives(roots, mains=()) -> DecoderArchives:
                             oodle_dcx += _read_exact(f, 0x0c)[0x08:0x0c] == b'KRAK'
                         elif n.endswith('.sdftoc') and len(head) >= 8 and head[:4] == b'WEST' and struct.unpack_from('<I', head, 4)[0] >= 0x2b:
                             oodle_sdf += 1
+                        if head[:4] == b'PK\x03\x04' and _zip_has_oodle(f, head):
+                            oodle_zip += 1
                         if head[:4] == UE3_TAG:
                             if len(head) == 0x20: head += _read_exact(f, 0x1000 - len(head))
                             oodle_ue3 += ue3_oodle_package(head, os.path.splitext(n)[1])
@@ -525,7 +551,7 @@ def decoder_archives(roots, mains=()) -> DecoderArchives:
                 is_frostbite = True
     return {'trinity_packs': trinity, 'legacy_paks': legacy_paks, 'oodle_pkz': oodle_pkz, 'oodle_gfpak': oodle_gfpak,
             'oodle_ue3': oodle_ue3, 'frostbite': is_frostbite, 'oodle_ttdat': oodle_ttdat, 'anvil_forges': anvil_forges, 'visual_concepts': vc_stores,
-            'oodle_idcl': oodle_idcl, 'oodle_dcx': oodle_dcx, 'oodle_drp': oodle_drp, 'oodle_sdf': oodle_sdf}
+            'oodle_idcl': oodle_idcl, 'oodle_dcx': oodle_dcx, 'oodle_drp': oodle_drp, 'oodle_sdf': oodle_sdf, 'oodle_zip': oodle_zip}
 
 
 def decoder_sources(roots, mains=()):
@@ -572,13 +598,15 @@ def build_sources(exefs, romfs, modules, *, captured_gl=False, graphics=''):
             spirv = int(next(vk_shaders.bgfx_modules(main), None) is not None)
     gl_files = 0
     if gl_names or fixed_calls:
-        from gl_shaders import is_standalone_glsl, paired_sources, text_of
+        from gl_shaders import crab_sources, is_standalone_glsl, paired_sources, text_of
         for d, _, names in os.walk(romfs):
             for n in names:
                 low = n.lower()
                 if low.endswith(('.mvgl', '.vert', '.frag')): gl_files += 1
                 elif low.endswith('.glsl'):
                     with open(os.path.join(d, n), 'rb') as f: gl_files += is_standalone_glsl(text_of(f.read()))
+                elif low.endswith('.bar'):
+                    gl_files += int(next(crab_sources(os.path.join(d, n)), None) is not None)
             gl_files += len(paired_sources(d, names))
     dec = decoder_archives([romfs], mains=[exefs / 'main'])
     shared = len(uepak.unreal_paks(str(romfs), inline=False, mains=[exefs / 'main'])) + len(uepak.io_shader_tocs(str(romfs)))

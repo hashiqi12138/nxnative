@@ -24,6 +24,7 @@
 # Nintendo 64 – Nintendo Classics stores per-title fragment shaders in Hovercraft .dtz archives.
 # Serious Engine stores compressed SPIR-V in ZIP-backed GRO shader caches.
 # The Forge (FSL) stores compiled SPIR-V derivatives in @FSL binary shader containers.
+# Pixelbite's CRAB (.bar) archives store uncompressed .spv entries indexed by a trailing CAOE directory.
 # Output: <out>/vk/vk_shaders.metallib and <out>/vk/vk_shaders.tsv; --ios <dir> also writes <dir>/vk/ with an iPhone library (same table)
 # Table rows: key <TAB> stage (vert / frag / comp:x,y,z / geomvp:location) <TAB> resources, space-separated kind:set.binding=slot[*count]; lower-case u/b/t/s/c/p bind discrete buffers, textures, samplers and push constants;
 #   upper-case U/B/T/S are argument-buffer members, with @id after the slot and count for the first element's Metal ID;
@@ -38,6 +39,7 @@ from hovercraft import read_dtz, records
 import nso
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dmsh_chain import SPIRV_CROSS, MAC_MIN_FLAG   # the in-repo spirv-cross build the NVN chain uses too (spirv_cross_bin)
+import crab
 import vk_geom
 import vk_gro
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../ios/tools')); from ios_metal import IOS_FLAGS   # the iPhone's deployment target and math mode
@@ -46,11 +48,14 @@ MAGIC = 0x07230203
 SPIRV_MAGIC = struct.pack('<I', MAGIC)
 FSL_MAGIC = b'@FSL'
 FSL_HEADER_SIZES = (36, 12)   # The Forge 1.54+ (36-byte FSLHeader) and 1.53 (12-byte)
+CRAB_MAGIC = crab.MAGIC
+CRAB_FOOTER = crab.FOOTER
 MATERIAL_MAGIC = struct.pack('<Q', 0x0A11DA1A)
 BGFX_SHADER = re.compile(rb'[VF]SH[\x05\x06\x08]|CSH\x03')
+OP_NAME, OP_ENTRY_POINT, OP_FUNCTION, OP_VARIABLE = 5, 15, 54, 59
 OP_DECORATE, OP_MEMBER_DECORATE, OP_TYPE_ARRAY, OP_TYPE_RTARRAY, OP_TYPE_STRUCT = 71, 72, 28, 29, 30
 DEC_ARRAY_STRIDE, DEC_BINDING, DEC_SET = 6, 33, 34
-DEC_BUILTIN, DEC_LOCATION = 11, 30
+DEC_BUILTIN, DEC_LOCATION, DEC_COMPONENT = 11, 30, 31
 POSITION, INSTANCE_INDEX, VIEWPORT_INDEX = 0, 43, 10
 KINDS = {'ubos': 'u', 'ssbos': 'b', 'separate_images': 't', 'images': 't', 'separate_samplers': 's', 'textures': 'c'}
 SLOT_CLASS = {'u': 'buffer', 'b': 'buffer', 't': 'texture', 's': 'sampler', 'c': 'texture', 'p': 'buffer'}
@@ -147,6 +152,12 @@ def fsl_modules(data):
             return
 
 
+def crab_modules(f):
+    """Read uncompressed SPIR-V members from a Pixelbite CRAB (.bar) archive."""
+    for name, data in crab.entries(f, ('.spv',)):
+        if whole_module(data, 0, len(data)): yield name, data
+
+
 def shader_inputs(root):
     if os.path.isfile(root):   # explicit ExeFS input for built-in shaders
         with open(root, 'rb') as f:
@@ -158,6 +169,7 @@ def shader_inputs(root):
             with open(p, 'rb') as fh: head = fh.read(8)
             if head.startswith(SPIRV_MAGIC): yield p, 'spirv'
             elif head.startswith(FSL_MAGIC): yield p, 'fsl'
+            elif head == CRAB_MAGIC + struct.pack('<I', 1): yield p, 'crab'
             elif head == MATERIAL_MAGIC: yield p, 'material'
             elif head.startswith(b'ucfb'): yield p, 'ucfb'
             elif f.lower().endswith('.dtz'): yield p, 'dtz'
@@ -180,6 +192,9 @@ def embedded_modules(path, kind):
     with open(path, 'rb') as f:
         if kind == 'ucfb':
             yield from ucfb_modules(f)
+            return
+        if kind == 'crab':
+            yield from crab_modules(f)
             return
         data = f.read()
     if kind == 'fsl':
@@ -250,10 +265,11 @@ def fix_strides(words):
     return words[:at] + [w for t, s in add.items() for w in ((4 << 16) | OP_DECORATE, t, DEC_ARRAY_STRIDE, s)] + words[at:]
 
 def unsigned_bone_indices(words):
-    """Repair RenderDragon's R16_UINT bone input, preserving signed values/arithmetic after each load.
+    """Repair RenderDragon's unsigned integer vertex inputs, preserving signed values/arithmetic after each load.
 
-    Its material compiler declares scalar a_indices as int. The engine's bone layout supplies an unsigned
-    short (the binary trace and the other layout paths are recorded in Minecraft's game note).
+    Its material compiler declares scalar a_indices (bone index, supplied as R16_UINT) and scalar
+    a_texcoord4 (PBR texture ID / cloud flags, supplied as R16G16_UINT) as int. Changing the SPIR-V
+    input to uint and bitcasting after each OpLoad matches Vulkan's unsigned widening on Metal.
     """
     instructions, names, ints, pointers, variables, models = [], set(), {}, {}, {}, []
     locations, interface = set(), set()
@@ -262,7 +278,7 @@ def unsigned_bone_indices(words):
         n, op = words[i] >> 16, words[i] & 0xffff
         if not n: red('SPIR-V instruction length 0')
         ins = words[i:i + n]; instructions.append(ins)
-        if op == 5 and struct.pack(f'<{n - 2}I', *ins[2:]).split(b'\0', 1)[0] == b'a_indices': names.add(ins[1])   # OpName
+        if op == 5 and struct.pack(f'<{n - 2}I', *ins[2:]).split(b'\0', 1)[0] in (b'a_indices', b'a_texcoord4'): names.add(ins[1])   # OpName
         elif op == 15:   # OpEntryPoint: interfaces follow the nul-terminated entry name
             models.append(ins[1])
             end = next(j for j in range(3, n) if b'\0' in struct.pack('<I', ins[j]))
@@ -284,7 +300,7 @@ def unsigned_bone_indices(words):
         if op == 54: in_function = True   # OpFunction
         if op in (8, 317): continue   # OpLine / OpNoLine contain debug literals, not input-pointer uses
         if in_function and targets.intersection(ins[1:]) and not (op == 61 and ins[3] in targets):
-            red('RenderDragon a_indices input has a use other than OpLoad')
+            red('RenderDragon integer vertex input has a use other than OpLoad')
     targets &= {ins[3] for ins in instructions if ins[0] & 0xffff == 61}   # ignore declared but unread inputs
     if not targets: return words
     bound = words[3]
@@ -488,10 +504,48 @@ def viewport_variant(src, key, location):
     i, j = out.start(1) + member.start(1), out.start(1) + member.end(1)
     return (src[:i] + '[[viewport_array_index]]' + src[j:]).replace(f'vk_{key}', f'vk_{key}_vp{location}')
 
+def strip_fn_names(words):
+    """Drop OpName debug names on OpFunction IDs so SPIRV-Cross helper functions cannot collide with Metal stdlib names (e.g. metal::length_squared under using namespace metal)."""
+    fns = set()
+    i = 5
+    while i < len(words):
+        op, n = words[i] & 0xffff, words[i] >> 16
+        if not n: red('SPIR-V instruction length 0')
+        if op == OP_FUNCTION and n >= 3: fns.add(words[i + 2])
+        i += n
+    if not fns: return words
+    out, changed, i = list(words[:5]), False, 5
+    while i < len(words):
+        op, n = words[i] & 0xffff, words[i] >> 16
+        if op == OP_NAME and n >= 2 and words[i + 1] in fns:
+            changed = True
+        else:
+            out.extend(words[i:i + n])
+        i += n
+    return out if changed else words
+
+
+def has_duplicate_input_locations(words):
+    """Return True if two distinct Input variables share the same (Location, Component) (invalid before runtime location relinking, rejected by Metal stage_in)."""
+    locs, comps, inputs = {}, {}, set()
+    for op, a in spv_ops(words):
+        if op == OP_VARIABLE and len(a) >= 3 and a[2] == 1: inputs.add(a[1])
+        elif op == OP_DECORATE and len(a) >= 3:
+            if a[1] == DEC_LOCATION: locs[a[0]] = a[2]
+            elif a[1] == DEC_COMPONENT: comps[a[0]] = a[2]
+    seen = set()
+    for vid in inputs:
+        if vid not in locs: continue
+        slot = (locs[vid], comps.get(vid, 0))
+        if slot in seen: return True
+        seen.add(slot)
+    return False
+
+
 def shader_words(source):
     _, path, data = source
     if len(data) % 4: red(f'{path}: SPIR-V length {len(data)} is not a multiple of 4')
-    words = fix_strides(list(struct.unpack(f'<{len(data) // 4}I', data)))
+    words = strip_fn_names(fix_strides(list(struct.unpack(f'<{len(data) // 4}I', data))))
     if '.material.bin@' in path: words = unsigned_bone_indices(words)
     return words
 
@@ -616,6 +670,7 @@ def one(source, tmp, *, words=None, isolate=False, tess_points=(), has_geom=Fals
         location = geometry_viewport(words)
         if location is not None: return key, f'geomvp:{location}', [], [], path
     if stage not in ('vert', 'frag', 'comp', 'tesc', 'tese', 'geom'): return stage   # skipped (main counts them)
+    if stage == 'frag' and has_duplicate_input_locations(words): return 'duplicate stage input location'
     field = stage
     if stage == 'comp':
         wg = eps[0].get('workgroup_size') or []
