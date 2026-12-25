@@ -87,16 +87,28 @@ __attribute__((constructor)) static void shader_set_on(void) { extern void (*g_n
 // missing; without a denominator there is no way to say whether that was 1 of 3 or 1 of 3000, which is
 // the difference between "this port's bundle is nearly whole" and "this game is not covered". Counted
 // per distinct key, so a shader a frame asks for every frame does not drown the number.
-#define COV_MAX 4096
-static uint64_t g_cov_hit[COV_MAX], g_cov_miss[COV_MAX];
+#define COV_SLOTS 8192u   // power-of-2 open-addressed hash table (replaces O(N) 4096-entry linear scan on every shader lookup)
+static _Atomic uint64_t g_cov_hit[COV_SLOTS], g_cov_miss[COV_SLOTS];
 static _Atomic int g_cov_nhit, g_cov_nmiss;
 static void cov_note(uint64_t key, int hit) {
-    uint64_t *tab = hit ? g_cov_hit : g_cov_miss;
+    if (!key) return;
+    _Atomic uint64_t *tab = hit ? g_cov_hit : g_cov_miss;
     _Atomic int *n = hit ? &g_cov_nhit : &g_cov_nmiss;
-    int cap = atomic_load(n);
-    for (int i = 0; i < cap; i++) if (tab[i] == key) return;
-    int slot = atomic_fetch_add(n, 1);
-    if (slot < COV_MAX) tab[slot] = key;                 // past the table's end the count still grows
+    uint32_t idx = (uint32_t)((key * 11400714819323198485ull) >> 51) & (COV_SLOTS - 1u);
+    for (uint32_t probe = 0; probe < COV_SLOTS; probe++) {
+        uint32_t slot = (idx + probe) & (COV_SLOTS - 1u);
+        uint64_t cur = atomic_load_explicit(&tab[slot], memory_order_relaxed);
+        if (cur == key) return;
+        if (cur == 0) {
+            uint64_t expected = 0;
+            if (atomic_compare_exchange_strong_explicit(&tab[slot], &expected, key,
+                                                        memory_order_relaxed, memory_order_relaxed)) {
+                atomic_fetch_add_explicit(n, 1, memory_order_relaxed);
+                return;
+            }
+            if (expected == key) return;
+        }
+    }
 }
 void vk_shader_coverage(int *hit, int *miss) {
     *hit = atomic_load(&g_cov_nhit); *miss = atomic_load(&g_cov_nmiss);
