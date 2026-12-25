@@ -217,11 +217,19 @@ class Registry {
       it.state = PackState.Importing;
       it.speed = 0;
       this.notify();
-      const info: PackInfo = readPackHeader(tmp);
-      const dst: string = gamesDir(this.filesDir) + '/' + info.title;
-      await importPack(tmp, dst, info, (p: ImportProgress) => { });
-      writeStamp(dst, info.stamp);
-      try { fs.unlinkSync(tmp); } catch (e) { }
+      try {
+        const info: PackInfo = readPackHeader(tmp);
+        const dst: string = gamesDir(this.filesDir) + '/' + info.title;
+        await importPack(tmp, dst, info, (p: ImportProgress) => { });
+        writeStamp(dst, info.stamp);
+        try { fs.unlinkSync(tmp); } catch (e) { }
+      } catch (impErr) {
+        // A failed import means the cached .nxpk is corrupt or stitched from mismatched stamps; drop it so Retry re-downloads cleanly.
+        try { fs.unlinkSync(tmp); } catch (e) { }
+        it.got = 0;
+        const impErrObj: Error = impErr instanceof Error ? impErr : new Error(JSON.stringify(impErr));
+        throw impErrObj;
+      }
       it.state = PackState.Installed;
       it.got = it.total;
       it.note = 'installed';

@@ -110,6 +110,7 @@ static void create_keys(void) {
 }
 // K slot check: the slot the rewritten code reads (tpidr_el0 + TPOFF + the key page entry) is the one dm_tsd_set wrote
 static void tsd_check(void) {
+    if (g_nmod <= 0 || g_mod[0].is_arm32) return;
     const uintptr_t m = 0x5AD0BEEF00001234ull;
     dm_tsd_set(g_key18, (const void *)m);
     uint64_t off = *(uint64_t *)(g_mod[0].base + g_mod[0].key_page_off + g_mod[0].key_idx[KEY_K18] * 8);
@@ -121,7 +122,7 @@ static void tsd_check(void) {
 // Every thread that runs guest code must see its own key values where the key page says: a key array musl placed elsewhere shows up here, instead of
 // surfacing later as a corrupt x18 value
 void dm_tsd_verify_thread(void) {
-    if (g_nmod <= 0) return;
+    if (g_nmod <= 0 || g_mod[0].is_arm32) return;
     uint64_t want = *(uint64_t *)(g_mod[0].base + g_mod[0].key_page_off + g_mod[0].key_idx[KEY_TPOFF] * 8);
     if (want != g_tpoff) die("key page TPOFF is %lu but %lu was measured", (unsigned long)want, (unsigned long)g_tpoff);
     uint64_t off = *(uint64_t *)(g_mod[0].base + g_mod[0].key_page_off + g_mod[0].key_idx[KEY_K18] * 8);
@@ -728,7 +729,7 @@ static void read_layout(module_t *m, const char *dir) {
     }
     fclose(f);
 #if defined(DM_OHOS)
-    if (strcmp(target, "ohos")) die("%s: the module was rewritten for %s, this host runs on ohos: rewrite it with DM_TARGET=ohos dm/tools/patch_nso.py", path, target);
+    if (!m->is_arm32 && strcmp(target, "ohos")) die("%s: the module was rewritten for %s, this host runs on ohos: rewrite it with DM_TARGET=ohos dm/tools/patch_nso.py", path, target);
 #endif
     if (m->is_arm32) {
         if (!m->text_end || !m->image_size || !m->file_image_len || !m->tr_code_size)

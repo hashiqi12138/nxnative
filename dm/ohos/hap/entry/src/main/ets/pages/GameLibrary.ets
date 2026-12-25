@@ -138,6 +138,18 @@ export enum GameState {
 }
 
 /**
+ * Path to the main rewritten/translated code module on disk: AArch64 games ship `mods/main.patched.bin`,
+ * while 32-bit ARM games (translated by arm32_xlate) ship `mods/main.tr.bin`. Returns '' when absent.
+ */
+export function mainModulePath(root: string): string {
+  const arm64: string = root + '/mods/main.patched.bin';
+  if (hasFile(arm64)) return arm64;
+  const arm32: string = root + '/mods/main.tr.bin';
+  if (hasFile(arm32)) return arm32;
+  return '';
+}
+
+/**
  * Whether startGame can run this folder right now: exactly the two paths the loader opens, checked on disk.
  *
  * statSync (hasFile), not the cached hasData: a folder whose files were removed after the import kept its
@@ -145,7 +157,7 @@ export enum GameState {
  * self-test scene (Celeste's folder has RomFS/ but no mods/, measured 2026-11-21). The check is two stats.
  */
 export function isStartable(root: string): boolean {
-  return hasFile(root + '/RomFS') && hasFile(root + '/mods/main.patched.bin');
+  return hasFile(root + '/RomFS') && mainModulePath(root).length > 0;
 }
 
 /** Which of the three a game is in, from what is on disk. */
@@ -226,7 +238,9 @@ function isStaleBuild(root: string): boolean {
     // the app's data folder). So the comparison is against the pack's own manifest, which the import writes when
     // it stages the data: a module older than the data that was staged with it means the module is from an
     // earlier round.
-    const built: number = fs.statSync(root + '/mods/main.patched.bin').mtime * 1000;
+    const modPath: string = mainModulePath(root);
+    if (!modPath.length) return false;
+    const built: number = fs.statSync(modPath).mtime * 1000;
     const staged: number = fs.statSync(root + '/nx2a-data.json').mtime * 1000;
     // a minute of slack: both are written seconds apart in the same round
     return built + 60000 < staged;
@@ -660,7 +674,7 @@ export interface VerifyResult {
 export function verifyGame(root: string): VerifyResult {
   const checked: string[] = [];
   const missing: string[] = [];
-  const need: string[] = ['RomFS', 'mods/main.patched.bin', 'nx2a-data.json', '.stamp'];
+  const need: string[] = ['RomFS', 'nx2a-data.json', '.stamp'];
   for (const rel of need) {
     checked.push(rel);
     let there: boolean = false;
@@ -671,6 +685,8 @@ export function verifyGame(root: string): VerifyResult {
     }
     if (!there) missing.push(rel);
   }
+  checked.push('mods/main.patched.bin | mods/main.tr.bin');
+  if (!mainModulePath(root).length) missing.push('mods/main.patched.bin');
   if (missing.length === 0) {
     return { ok: true, detail: '数据完整，可以运行', checked: checked };
   }

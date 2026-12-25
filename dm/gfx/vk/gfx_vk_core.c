@@ -1034,11 +1034,7 @@ static void vk_pools_sync_(VkCommandBuffer cb) {
         // at its block would otherwise never count (its page is writable from then on, and clean by every later stamp). A dirty block is copied twice
         if (!p->hot) p->hot = calloc((size_t)((size + BLK - 1) / BLK), 1);
         p->sync_n++;
-#if defined(DM_OHOS)
-        int cool = (p->sync_n & 63u) == 0;
-#else
         int cool = (p->sync_n & 1023u) == 0;
-#endif
         for (uint64_t off = 0; off < size; off += BLK) {
             uint64_t n = size - off < BLK ? size - off : BLK;
             uint32_t bi = (uint32_t)(off / BLK);
@@ -1266,12 +1262,37 @@ static void df_free_one(const dfree_t *d) {
     else if (d->kind == 3) vkDestroyBufferView(V.dev, (VkBufferView)d->a, NULL);
     else if (d->kind == 5) vkDestroyDescriptorPool(V.dev, (VkDescriptorPool)d->a, NULL);
 }
+static pthread_mutex_t g_df_mu = PTHREAD_MUTEX_INITIALIZER;
 static void df_drain_slot(vksub_t *s) {
-    for (int i = 0; i < s->ndf; i++) {
-        df_free_one(&s->df[i]);
-        if (s->df[i].sz) __atomic_fetch_sub(&g_df_pending_live, s->df[i].sz, __ATOMIC_RELAXED);
+    dfree_t stack_buf[64];
+    dfree_t *arr = NULL;
+    int n = 0;
+    pthread_mutex_lock(&g_df_mu);
+    if (g_cur < 0 || s != &g_slot[g_cur]) {
+        n = s->ndf;
+        if (n > 0) {
+            arr = n <= 64 ? stack_buf : malloc((size_t)n * sizeof *arr);
+            if (arr) { memcpy(arr, s->df, (size_t)n * sizeof *arr); s->ndf = 0; }
+        }
     }
-    s->ndf = 0;
+    pthread_mutex_unlock(&g_df_mu);
+    if (arr) {
+        for (int i = 0; i < n; i++) {
+            df_free_one(&arr[i]);
+            if (arr[i].sz) __atomic_fetch_sub(&g_df_pending_live, arr[i].sz, __ATOMIC_RELAXED);
+        }
+        if (arr != stack_buf) free(arr);
+        return;
+    }
+    if (n > 0) {   // OOM fallback
+        pthread_mutex_lock(&g_df_mu);
+        for (int i = 0; i < s->ndf; i++) {
+            df_free_one(&s->df[i]);
+            if (s->df[i].sz) __atomic_fetch_sub(&g_df_pending_live, s->df[i].sz, __ATOMIC_RELAXED);
+        }
+        s->ndf = 0;
+        pthread_mutex_unlock(&g_df_mu);
+    }
 }
 static void slot_recycle(vksub_t *s) {   // the GPU has passed this slot's last submission: free what it held, rewind its allocators
     if (g_prereset < 0) { const char *e = getenv("DM_VK_X_NOPRERESET"); g_prereset = !(e && atoi(e)); }
@@ -1391,14 +1412,26 @@ uint64_t vk_destroy_gen(void) { return __atomic_load_n(&g_vk_destroy_gen, __ATOM
 static void df_add(int kind, void *a, void *b, uint64_t sz, uint32_t mtype) {
     if (kind >= 0 && kind <= 4) __atomic_fetch_add(&g_vk_destroy_gen, 1, __ATOMIC_RELEASE);
     dfree_t item = {kind, a, b, sz, mtype};
-    if (g_cur < 0) {   // outside a submission (a pool finalized between frames): after everything submitted so far
-        wait_fence(g_fence);
-        df_free_one(&item);
-        return;
+    pthread_mutex_lock(&g_df_mu);
+    int ci = g_cur;
+    if (ci >= 0) {
+        vksub_t *s = &g_slot[ci];
+        if (s->ndf == s->capdf) {
+            int nc = s->capdf ? 2 * s->capdf : 64;
+            dfree_t *nd = realloc(s->df, (size_t)nc * sizeof *nd);
+            if (nd) { s->df = nd; s->capdf = nc; }
+        }
+        if (s->df && s->ndf < s->capdf) {
+            s->df[s->ndf++] = item;
+            if (sz) __atomic_fetch_add(&g_df_pending_live, sz, __ATOMIC_RELAXED);
+            pthread_mutex_unlock(&g_df_mu);
+            return;
+        }
     }
-    vksub_t *s = cur(); if (s->ndf == s->capdf) { s->capdf = s->capdf ? 2 * s->capdf : 64; s->df = realloc(s->df, s->capdf * sizeof *s->df); }
-    s->df[s->ndf++] = item;
-    if (sz) __atomic_fetch_add(&g_df_pending_live, sz, __ATOMIC_RELAXED);
+    uint64_t f = g_fence;
+    pthread_mutex_unlock(&g_df_mu);
+    wait_fence(f);
+    df_free_one(&item);
 }
 // Image memory. Small images share blocks: each allocation the driver makes is a mapping of the process (Adreno maps them all), and a game with thousands of textures
 // ran towards the kernel's per-process mapping limit (Xenoblade Chronicles 3: about 9,400 driver mappings in its first area, 2,216 of them 172 KB). Images up to
@@ -1763,8 +1796,9 @@ void mtl_sub_begin(void) {
     pthread_mutex_lock(&g_sub_lock);
     // the next slot of the ring (g_cur is -1 between submissions, so it cannot say where the ring is: every submission took slot 0 and waited in slot_recycle
     // for the one before to finish on the GPU, which kept the replay of a frame from overlapping the GPU work of the last)
-    static int next; g_cur = next; next = (next + 1) % NSLOT; vksub_t *s = &g_slot[g_cur];
+    static int next; int idx = next; next = (next + 1) % NSLOT; vksub_t *s = &g_slot[idx];
     slot_recycle(s);
+    pthread_mutex_lock(&g_df_mu); g_cur = idx; pthread_mutex_unlock(&g_df_mu);
     s->npost = 0; s->up_used = 0; s->ngw = 0;
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, NULL, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     s->main = s->mains[0]; s->nmain_used = 1; s->cb_err = 0; s->up = s->ups[0]; s->nup_used = 1; s->nmain_sent = 0;
@@ -2101,7 +2135,8 @@ uint64_t mtl_sub_commit(void) {
     c->npass = g_npass[g_cur]; memcpy(c->pmeta, g_pmeta[g_cur], sizeof(pass_meta) * (size_t)c->npass);
     if (s->npost) { c->ops = malloc(s->npost * sizeof *c->ops); memcpy(c->ops, s->post, s->npost * sizeof *c->ops); }
     pthread_mutex_lock(&g_cmu); if (g_ct) g_ct->next = c; else g_ch = c; g_ct = c; pthread_cond_signal(&g_ccv); pthread_mutex_unlock(&g_cmu);
-    s->npost = 0; g_cur = -1;
+    s->npost = 0;
+    pthread_mutex_lock(&g_df_mu); g_cur = -1; pthread_mutex_unlock(&g_df_mu);
     pthread_mutex_unlock(&g_sub_lock);
     return f;
 }

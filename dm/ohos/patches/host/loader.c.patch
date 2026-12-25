@@ -21,7 +21,7 @@
  static void create_keys(void) {
      if (pthread_key_create(&g_key18, NULL) || pthread_key_create(&g_keytls, NULL) ||
          pthread_key_create(&g_keytlr, NULL) || pthread_key_create(&g_keygate, NULL)) die("cannot create the host key");
-@@ -48,6 +53,83 @@
+@@ -48,6 +53,84 @@
      if (((uint64_t *)(base & ~7ull))[off / 8] != 0x1234) die("TSD layout mismatch");
      pthread_setspecific(g_key18, 0);
  }
@@ -82,6 +82,7 @@
 +}
 +// K slot check: the slot the rewritten code reads (tpidr_el0 + TPOFF + the key page entry) is the one dm_tsd_set wrote
 +static void tsd_check(void) {
++    if (g_nmod <= 0 || g_mod[0].is_arm32) return;
 +    const uintptr_t m = 0x5AD0BEEF00001234ull;
 +    dm_tsd_set(g_key18, (const void *)m);
 +    uint64_t off = *(uint64_t *)(g_mod[0].base + g_mod[0].key_page_off + g_mod[0].key_idx[KEY_K18] * 8);
@@ -93,7 +94,7 @@
 +// Every thread that runs guest code must see its own key values where the key page says: a key array musl placed elsewhere shows up here, instead of
 +// surfacing later as a corrupt x18 value
 +void dm_tsd_verify_thread(void) {
-+    if (g_nmod <= 0) return;
++    if (g_nmod <= 0 || g_mod[0].is_arm32) return;
 +    uint64_t want = *(uint64_t *)(g_mod[0].base + g_mod[0].key_page_off + g_mod[0].key_idx[KEY_TPOFF] * 8);
 +    if (want != g_tpoff) die("key page TPOFF is %lu but %lu was measured", (unsigned long)want, (unsigned long)g_tpoff);
 +    uint64_t off = *(uint64_t *)(g_mod[0].base + g_mod[0].key_page_off + g_mod[0].key_idx[KEY_K18] * 8);
@@ -105,7 +106,7 @@
  
  static void build_symhash(module_t *m);
  static void parse_dynamic(module_t *m) {
-@@ -557,9 +639,15 @@
+@@ -557,9 +640,15 @@
      char path[1024]; snprintf(path, sizeof path, "%s/%s.fixups.tsv", dir, m->name);
      FILE *f = fopen(path, "r");
      if (!f) die("open %s", path);
@@ -122,17 +123,17 @@
          if (sscanf(line, "# %47s %lx", key, &v) != 2) die("%s: the output comes from an old rewriter; rewrite the modules again with dm/tools/patch_nso.py", path);
          if (!strcmp(key, "ARCH")) m->is_arm32 = (v == 0x32 || v == 32);
          else if (!strcmp(key, "TR_CODE_SIZE")) m->tr_code_size = (uint32_t)v;
-@@ -639,6 +727,9 @@
+@@ -639,6 +728,9 @@
          }
      }
      fclose(f);
 +#if defined(DM_OHOS)
-+    if (strcmp(target, "ohos")) die("%s: the module was rewritten for %s, this host runs on ohos: rewrite it with DM_TARGET=ohos dm/tools/patch_nso.py", path, target);
++    if (!m->is_arm32 && strcmp(target, "ohos")) die("%s: the module was rewritten for %s, this host runs on ohos: rewrite it with DM_TARGET=ohos dm/tools/patch_nso.py", path, target);
 +#endif
      if (m->is_arm32) {
          if (!m->text_end || !m->image_size || !m->file_image_len || !m->tr_code_size)
              die("%s: incomplete 32-bit translator layout header", path);
-@@ -733,6 +824,9 @@
+@@ -733,6 +825,9 @@
      uint64_t *page = (uint64_t *)(m->base + m->key_page_off);
      memset(page, 0, m->key_page_size);
      for (unsigned i = 0; i < KEY_N; i++) page[m->key_idx[i]] = (uint64_t)key_value(i) * 8;

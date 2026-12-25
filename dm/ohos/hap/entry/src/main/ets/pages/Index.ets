@@ -1975,8 +1975,9 @@ struct Index {
     dmhost.log('startOnce: stageData -> ' + staged);
     let hasGame: boolean = false;
     try {
-      // the packed layout mirrors the Android pack: mods/ (the rewritten modules) and RomFS/ beside env.txt and shaders.dmsv
-      hasGame = staged !== 'fail' && fs.accessSync(root + '/mods/main.patched.bin') && fs.accessSync(root + '/RomFS');
+      // the packed layout mirrors the Android pack: mods/ (the rewritten AArch64 or translated ARM32 modules) and RomFS/ beside env.txt and shaders.dmsv
+      const hasMain: boolean = fs.accessSync(root + '/mods/main.patched.bin') || fs.accessSync(root + '/mods/main.tr.bin');
+      hasGame = staged !== 'fail' && hasMain && fs.accessSync(root + '/RomFS');
     } catch (e) {
       hasGame = false;
     }
