@@ -1,6 +1,6 @@
 --- a/host/hle_arm32.c
 +++ b/host/hle_arm32.c
-@@ -82,7 +82,7 @@
+@@ -84,7 +84,7 @@
      *(uint32_t *)(tlr + 0x1FC) = tlr32 + 0x200u;
      *(uint32_t *)(tlr + 0x1F8) = tlr32 + 0x200u; // harmless backup
      // Copy current thread handle if already initialized in host TLR, and point g_keytlr to 32-bit TLR
@@ -9,7 +9,7 @@
      if (host_tlr && *(uint32_t *)(host_tlr + 0x110)) {
          *(uint32_t *)(tlr + 0x110) = *(uint32_t *)(host_tlr + 0x110);
      } else {
-@@ -92,10 +92,11 @@
+@@ -94,10 +94,11 @@
          *(uint32_t *)(tlr + 0x110) = atomic_fetch_add(&g_aux_tid, 1u);
      }
      // Host-created helpers keep the inline ThreadType instead of entering the SDK thread startup.

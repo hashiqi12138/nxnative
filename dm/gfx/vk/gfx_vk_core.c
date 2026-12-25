@@ -733,6 +733,9 @@ static VkDeviceMemory g_gmem_mem, g_gmem_log_mem;
 static VkDeviceSize g_gmem_buf_sz;
 static uint64_t g_gmem_built_ver;
 static uint8_t g_gmem_host_tbl[DMSH_GMEM_MAP_ENTRIES * DMSH_GMEM_MAP_ENTRY];
+#ifndef DMSH_GMEM_RADIX_WORD
+#define DMSH_GMEM_RADIX_WORD DMSH_GMEM_HDR_WORD
+#endif
 static uint32_t vk_gmem_radix_alloc(uint32_t **rad, size_t *len, size_t *cap) {
     if (*len + 512 > *cap) {
         *cap = *cap ? *cap * 2 : 4096;
