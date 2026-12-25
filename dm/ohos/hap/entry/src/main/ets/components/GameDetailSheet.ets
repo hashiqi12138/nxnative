@@ -198,20 +198,6 @@ export struct GameDetailSheet {
       .width('100%')
 
       Row({ space: Space.s2 }) {
-        Button(this.cheatCount > 0 ? `导入金手指 (${this.cheatCount})` : '导入金手指 (.txt)')
-          .fontSize(Font.caption)
-          .fontColor(Semantic.accent)
-          .backgroundColor(Semantic.accentSoft)
-          .border({ width: 1, color: Semantic.accent, radius: Radius.md })
-          .borderRadius(Radius.md)
-          .height(36)
-          .width('100%')
-          .enabled(!this.saveBusy && !this.verifying)
-          .onClick(() => this.onImportCheat())
-      }
-      .width('100%')
-
-      Row({ space: Space.s2 }) {
         Button(this.verifying ? '校验中…' : '校验数据')
           .fontSize(Font.caption)
           .fontColor(TextToken.primary)
@@ -424,6 +410,37 @@ export struct GameDetailSheet {
       .borderRadius(Radius.md)
       .border({ width: 1, color: Control.cardBorder })
 
+      // Cheats import card (Atmosphère .txt)
+      Row({ space: Space.s3 }) {
+        Column({ space: 2 }) {
+          Text('金手指 (Atmosphère)')
+            .fontSize(Font.caption)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(TextToken.primary)
+          Text(this.cheatCount > 0 ? `已导入 ${this.cheatCount} 个 .txt 文件（进游戏后可随时开关）` : '导入 .txt 后进游戏在快捷菜单启用')
+            .fontSize(Font.micro)
+            .fontColor(this.cheatCount > 0 ? Semantic.success : TextToken.tertiary)
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        Button(this.cheatCount > 0 ? `导入 (${this.cheatCount})` : '导入 .txt')
+          .fontSize(Font.caption)
+          .fontColor(Semantic.accent)
+          .backgroundColor(Semantic.accentSoft)
+          .border({ width: 1, color: Semantic.accent, radius: Radius.sm })
+          .borderRadius(Radius.sm)
+          .height(30)
+          .padding({ left: 10, right: 10 })
+          .enabled(!this.saveBusy && !this.verifying)
+          .onClick(() => this.onImportCheat())
+      }
+      .width('100%')
+      .padding(Space.s3)
+      .backgroundColor(Control.cardBgMuted)
+      .borderRadius(Radius.md)
+      .border({ width: 1, color: Control.cardBorder })
+
       Text('存档独立存放，删除游戏数据不会影响存档。')
         .fontSize(Font.micro)
         .fontColor(TextToken.tertiary)
@@ -460,6 +477,7 @@ export struct GameDetailSheet {
               .borderRadius(Radius.full)
               .width(32)
               .height(32)
+              .padding(0)
               .onClick(() => this.onClose())
               .accessibilityText('关闭')
           }
@@ -467,16 +485,19 @@ export struct GameDetailSheet {
 
           if (this.landscape) {
             Row({ space: Space.s4 }) {
-              Column() {
+              Scroll() {
                 this.leftIdentityAndActions(this.game as GameEntry)
               }
               .width('44%')
-              .alignItems(HorizontalAlign.Start)
+              .height('100%')
+              .scrollBar(BarState.Off)
+              .align(Alignment.TopStart)
 
               Scroll() {
                 this.rightTelemetryAndFacts(this.game as GameEntry)
               }
               .layoutWeight(1)
+              .height('100%')
               .scrollBar(BarState.Auto)
               .align(Alignment.TopStart)
             }
