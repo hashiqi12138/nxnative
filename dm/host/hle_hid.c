@@ -791,7 +791,16 @@ void dm_rec_stop(void) {
     LOG("DM_REC: stopped by the player");
 }
 void dm_rec_resume(void) {
-    if (!g_rec_file || atomic_load(&g_rec_on)) return;
+    if (atomic_load(&g_rec_on)) return;
+    if (!g_rec_file) {
+        const char *e = getenv("DM_REC");
+        if (!e || !*e) e = getenv("DM_REC_PATH");
+        if (!e || !*e || !rec_open(e)) return;
+        pthread_t th; if (!pthread_create(&th, NULL, rec_main, NULL)) pthread_detach(th);
+        atexit(dm_rec_finish);
+        LOG("DM_REC: started by the player -> %s", e);
+        return;
+    }
     atomic_store(&g_rec_on, 1);
     LOG("DM_REC: resumed by the player");
 }

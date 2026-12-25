@@ -172,7 +172,7 @@ struct Index {
   @State exiting: boolean = false;
   @State quickMenuOpen: boolean = false;
   @State reportSheetOpen: boolean = false;
-  @State recording: boolean = true;
+  @State recording: boolean = false;
   @State padVisible: boolean = true;
   @State audioVolume: number = 100;
   @State audioMuted: boolean = false;

@@ -180,15 +180,15 @@ void dm_ohos_game_start(const char *root, const char *save, const char *temp) {
     // sandbox (SELinux allows overwriting an existing one only), so create it here; an empty file costs
     // nothing and lets `hdc file send` deliver a runtime command such as "dump" or "env ...".
     { const char *ctl = getenv("DM_CTL"); if (ctl && *ctl) { FILE *f = fopen(ctl, "a"); if (f) fclose(f); } }
-    // Input recording is on by default (env.txt may override it: DM_REC= disables): player 1's physical
-    // input lands beside the pack as DM_KEYS steps, so a crash report can be replayed frame for frame
-    // even though seconds from host start drift. A replay.keys the PC placed is used for this launch
+    // Input recording is off by default to avoid background flush thread & per-frame overhead during
+    // normal play; env.txt may opt in via DM_REC=<path>, or the player can start it on demand from the
+    // in-game menu (which lazily opens DM_REC_PATH). A replay.keys the PC placed is used for this launch
     // only, then renamed: the next launch is a normal run, not the same recording again.
     {
         char rec[1200], rep[1200], used[1240], active[1240], arg[1300];
         struct stat st;
         snprintf(rec, sizeof rec, "%s/input.keys", root);
-        setenv("DM_REC", rec, 0);
+        setenv("DM_REC_PATH", rec, 0);
         snprintf(rep, sizeof rep, "%s/replay.keys", root);
         snprintf(active, sizeof active, "%s/replay.keys.active", root);
         unlink(active);   // stale from a run that crashed before it could clean up
