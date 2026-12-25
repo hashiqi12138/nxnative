@@ -1456,8 +1456,21 @@ static uint64_t c2_handle(int st, int off) {   // the driver's handle table c2, 
     return 0;
 }
 static uint32_t ubo_word(int st, int reg, int off) {
-    const p_bind_buf *u = reg >= 0 && reg < 16 ? &S.ubo[st][reg] : NULL; uint32_t v = 0;
-    if (u && u->addr && off >= 0 && (uint64_t)off + 4 <= (u->size ? u->size : 4) && vk_pool_of(u->addr + off, 4)) vk_ubd_read(u->addr + off, 4, (uint8_t *)&v);   // with the deferred updates
+    const p_bind_buf *u = reg >= 0 && reg < 16 ? &S.ubo[st][reg] : NULL;
+    if (!u || !u->addr || off < 0 || (uint64_t)off + 4 > (u->size ? u->size : 4)) return 0;
+    uint64_t a = u->addr + (uint64_t)off;
+#if defined(DM_OHOS)
+    extern uint64_t g_ubd_gen;
+    enum { UWC = 128 };
+    static struct { uint64_t a, ugen, epoch; uint32_t v; } uwc[UWC];
+    unsigned k = (unsigned)((a >> 2) * 2654435761u) & (UWC - 1);
+    if (uwc[k].a == a && uwc[k].ugen == g_ubd_gen && uwc[k].epoch == g_set_epoch) return uwc[k].v;
+#endif
+    uint32_t v = 0;
+    if (vk_pool_of(a, 4)) vk_ubd_read(a, 4, (uint8_t *)&v);   // with the deferred updates
+#if defined(DM_OHOS)
+    uwc[k].a = a; uwc[k].ugen = g_ubd_gen; uwc[k].epoch = g_set_epoch; uwc[k].v = v;
+#endif
     return v;
 }
 extern int dm_sdk_ounce(void);
@@ -2523,6 +2536,22 @@ static void fb_check_self_sample(void) {
             if (!im) continue;
             for (int c = 0; c < S.ncol; c++) {
                 if (P_att[c].oim == im && P_ca[c].imageView && P_ca[c].loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR) {
+                    // Check exact subresource overlap (mip level + array layer): sampling mip L-1 while
+                    // rendering mip L of the same VkImage (e.g. MK8D 480x272 bloom pyramid) is disjoint in Vulkan
+                    // and must not trigger 7 redundant full-mip-chain snapshot copies per frame.
+                    const view_t *sv = NULL; const tex_t *st = NULL;
+                    if (vk_tex_by_id(tid, &sv, &st) && sv) {
+                        const view_t *cv = S.rt_has_cview[c] ? &S.rt_cview[c] : NULL;
+                        uint32_t rt_lv = (cv && cv->set_levels && cv->base_level < im->levels) ? cv->base_level : 0;
+                        uint32_t rt_ly = (cv && cv->set_layers && cv->min_layer < im->layers) ? cv->min_layer : 0;
+                        uint32_t rt_nly = P_att[c].layers ? P_att[c].layers : 1;
+                        uint32_t sv_lv = (sv->set_levels && sv->base_level < im->levels) ? sv->base_level : 0;
+                        uint32_t sv_nlv = (sv->set_levels && sv->nlevels) ? sv->nlevels : (im->levels > sv_lv ? im->levels - sv_lv : 1);
+                        uint32_t sv_ly = (sv->set_layers && sv->min_layer < im->layers) ? sv->min_layer : 0;
+                        uint32_t sv_nly = (sv->set_layers && sv->nlayers) ? sv->nlayers : (im->layers > sv_ly ? im->layers - sv_ly : 1);
+                        if (!(rt_lv >= sv_lv && rt_lv < sv_lv + sv_nlv) || !(rt_ly < sv_ly + sv_nly && sv_ly < rt_ly + rt_nly))
+                            continue;
+                    }
                     int dup = 0;
                     for (int q = 0; q < nhits; q++) if (hits[q] == im) dup = 1;
                     if (!dup && nhits < 8) hits[nhits++] = im;
@@ -2828,6 +2857,27 @@ static int quad_indices(uint32_t count, const uint8_t *src, int itype, int32_t f
     }
     return (int)(nq * 6);
 }
+// quad strips (NVN primitive 8): expand pairs (A,B),(C,D) -> (A,B,D),(A,D,C) (upstream aa25ab150:
+// preserves A-D diagonal, CCW winding, A first for flat shading, and respects primitive restart).
+static int quad_strip_indices(uint32_t count, const uint8_t *src, int itype, uint32_t first, int restart_on, VkBuffer *buf, VkDeviceSize *off) {
+    if (count < 4) return 0;
+    uint32_t max_q = (count - 2) / 2;
+    uint32_t *d = vk_scratch((VkDeviceSize)max_q * 6 * 4, 4, buf, off);
+    uint32_t restart = itype == 0 ? 0xffu : itype == 1 ? 0xffffu : 0xffffffffu;
+    uint32_t q[4] = {0, 0, 0, 0}; int run = 0; uint32_t out = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t v = !src ? first + i : itype == 0 ? src[i] : itype == 1 ? ((const uint16_t *)src)[i] : ((const uint32_t *)src)[i];
+        if (src && restart_on && v == restart) { run = 0; continue; }
+        q[run++] = v;
+        if (run == 4) {
+            d[out++] = q[0]; d[out++] = q[1]; d[out++] = q[3];
+            d[out++] = q[0]; d[out++] = q[3]; d[out++] = q[2];
+            q[0] = q[2]; q[1] = q[3];
+            run = 2;
+        }
+    }
+    return (int)out;
+}
 // ---------------- transform feedback ----------------
 // NVN's capture state (OP_TF_BIND / OP_TF_STATE). Each capturing draw (feedback on, a vertex shader translated with Xfb: shader_vk.py xfb_layout) is a Vulkan capture of its own:
 // the buffers bound at the bytes written so far, Begin, the draw, End. So no pipeline is bound and no pass ends while a capture is active, and no counter buffer is read back:
@@ -2965,7 +3015,8 @@ static void draw(const p_draw *d) {
     int prim = d->prim;
     // before prepare_draw, whose driver segment carries it (c0 + 0x644): set after it, each draw's segment had the draw before's. An indirect draw's is in GPU memory: 0
     g_draw_binst = d->ind ? 0 : (uint32_t)d->base_instance;
-    if (!prepare_draw(prim == 7 ? 4 : prim, prim == 7)) return;
+    int exp_qs = (prim == 8 && !d->ind);
+    if (!prepare_draw((prim == 7 || exp_qs) ? 4 : prim, prim == 7 || exp_qs)) return;
     VkCommandBuffer cb = vk_cmd();
     int g_ok = draw_allowed(); if (g_ok == 2 || (g_tracing && g_x_tracepass >= 0)) trace_draw("draw", d->prim, (uint32_t)d->count, (uint32_t)d->instances, -1);
     if (g_tracing && g_x_tracepass >= 0 && !d->ind && S.vbuf[0].address) {   // the first vertices stream 0 gives the draw (with the deferred updates), every word as a float
@@ -2990,6 +3041,15 @@ static void draw(const p_draw *d) {
         if (g_tf_on && S.sh[0] && S.sh[0]->xfb) VKRED_ONCE(85, "quads under transform feedback: not captured");
         VkBuffer qb = quad_index_buffer(&nq);
         bc_index(cb, qb, 0, VK_INDEX_TYPE_UINT32); if (!(dbg_draw() & 1) && g_ok) vkCmdDrawIndexed(cb, nq * 6, inst, 0, g_var_now == 4 ? 0 : d->first, (uint32_t)d->base_instance); return; }
+    if (exp_qs) {
+        VkBuffer qb; VkDeviceSize qo;
+        int n = quad_strip_indices((uint32_t)d->count, NULL, 2, (uint32_t)(g_var_now == 4 ? 0 : d->first), 0, &qb, &qo);
+        if (!n) return;
+        vbuf_bound(cb, (uint32_t)d->first, (uint32_t)d->count, (uint32_t)d->base_instance, inst);
+        bc_index(cb, qb, qo, VK_INDEX_TYPE_UINT32);
+        if (!(dbg_draw() & 1) && g_ok) vkCmdDrawIndexed(cb, (uint32_t)n, inst, 0, 0, (uint32_t)d->base_instance);
+        return;
+    }
     if (prim == 2) VKRED_ONCE(54, "line loops drawn as line strips");
     vbuf_bound(cb, (uint32_t)d->first, (uint32_t)d->count, (uint32_t)d->base_instance, inst);
     if (!(dbg_draw() & 1) && g_ok) { int xf = xfb_begin(cb); vkCmdDraw(cb, (uint32_t)d->count, inst, (uint32_t)d->first, (uint32_t)d->base_instance); if (xf) xfb_end(cb, prim, (uint32_t)d->count, inst); }
@@ -2999,7 +3059,8 @@ static void draw_idx(const p_draw_idx *d) {
     if (d->mdi_cnt) VKRED_ONCE(55, "multi-draw indirect (indexed) with a count: drawn once");
     int prim = d->prim;
     g_draw_binst = d->ind ? 0 : (uint32_t)d->base_instance;   // before prepare_draw (see draw)
-    if (!prepare_draw(prim == 7 ? 4 : prim, 1)) return;
+    int exp_qs = (prim == 8 && !d->ind);
+    if (!prepare_draw((prim == 7 || exp_qs) ? 4 : prim, 1)) return;
     VkCommandBuffer cb = vk_cmd();
     int g_ok = draw_allowed(); if (g_ok == 2 || (g_tracing && g_x_tracepass >= 0)) trace_draw("indexed draw", d->prim, (uint32_t)d->count, (uint32_t)d->instances, d->itype);
     if (g_var_now == 11) g_ok = 0;
@@ -3028,6 +3089,8 @@ static void draw_idx(const p_draw_idx *d) {
         VKLOG("unusual indexed draw: itype %d count %u instances %u indirect %#llx prim %d base vertex %d", d->itype, (unsigned)d->count, inst, (unsigned long long)d->ind, d->prim, d->base_vertex); } }
     if (d->ind) { VkBuffer b; VkDeviceSize o; bc_index(cb, ib, io, it); if (vk_buf_at(d->ind, 20, &b, &o)) if (!(dbg_draw() & 1) && g_ok) vkCmdDrawIndexedIndirect(cb, b, o, 1, 20); return; }
     if (prim == 7) { VkBuffer b; VkDeviceSize o; int n = quad_indices((uint32_t)d->count, (const uint8_t *)(uintptr_t)d->ibuf, d->itype, 0, &b, &o); if (!n) return;
+        bc_index(cb, b, o, VK_INDEX_TYPE_UINT32); if (!(dbg_draw() & 1) && g_ok) vkCmdDrawIndexed(cb, (uint32_t)n, inst, 0, d->base_vertex, (uint32_t)d->base_instance); return; }
+    if (exp_qs) { VkBuffer b; VkDeviceSize o; int n = quad_strip_indices((uint32_t)d->count, (const uint8_t *)(uintptr_t)d->ibuf, d->itype, 0, S.prim_restart, &b, &o); if (!n) return;
         bc_index(cb, b, o, VK_INDEX_TYPE_UINT32); if (!(dbg_draw() & 1) && g_ok) vkCmdDrawIndexed(cb, (uint32_t)n, inst, 0, d->base_vertex, (uint32_t)d->base_instance); return; }
     if (io % isz) { VKRED_ONCE(57, "index buffer offset not aligned to its index size"); return; }
     bc_index(cb, ib, io, it);
