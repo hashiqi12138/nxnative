@@ -86,13 +86,13 @@ for sh in sorted((DM / 'gfx/vk/shaders').glob('*.*')):
     hdr.write_text(f'// generated from dm/gfx/vk/shaders/{sh.name} by build_ohos.py (glslc)\nstatic const uint32_t {sh.stem}_{sh.suffix[1:]}_spv[] = {{{words}}};\n')
 
 def srcs(*globs): return [p for g in globs for p in sorted(DM.glob(g))]
-HOST = [p for p in srcs('host/*.c') if p.name not in ('hle_movie_avc.c', 'hle_cheats.c', 'hle_movie_av1.c')]   # OHOS stubs in dm/ohos: movie_avc_ohos.c, cheats_stub_ohos.c, movie_av1_stub_ohos.c
+HOST = [p for p in srcs('host/*.c') if p.name not in ('hle_movie_avc.c', 'hle_movie_av1.c')]   # OHOS stubs in dm/ohos: movie_avc_ohos.c, movie_av1_stub_ohos.c; hle_cheats.c runs natively on OHOS
 GFX = srcs('gfx/*.c', 'gfx/nvn/*.c', 'gfx/tex/*.c')
 # the platform-neutral Vulkan replay backend (dm/gfx/vk); only its present/window file is OHOS-specific (dm/ohos/gfx_vk_present_ohos.c)
 VKB = srcs('gfx/vk/gfx_common.c', 'gfx/vk/gfx_vk_core.c', 'gfx/vk/gfx_vk_exec.c', 'gfx/vk/gfx_vk_shader.c', 'gfx/vk/gfx_vk_tex.c')
 if a.gfx == 'null': VKB = srcs('gfx/vk/gfx_common.c', 'gfx/vk/gfx_null.c')
 COMPAT = srcs('compat/*.c')
-PORT = srcs('ohos/*.c')
+PORT = [p for p in srcs('ohos/*.c') if p.name != 'cheats_stub_ohos.c']
 if a.gfx != 'vk': PORT = [p for p in PORT if p.name != 'gfx_vk_present_ohos.c']
 ASM = srcs('host/entry.S', 'host/arm32_entry.S', 'gfx/nvn/nvn_entry.S', 'gfx/nvn/nvn_thunks.S')
 VPX = srcs('third_party/libvpx/**/*.c')   # VP9, for the movie decoder (hle_movie.c); its own config headers, warnings off

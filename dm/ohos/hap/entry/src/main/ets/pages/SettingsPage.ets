@@ -19,6 +19,7 @@ import { humanSize, gamesSize, cacheSize, clearCache, listGameNames, GameEntry }
 import { listSaves, restoreBackup, SaveEntry } from './SaveData';
 import { runSaveSelfTest, SelfTestResult } from './SaveSelfTest';
 import { listInputDevices, DeviceRow, PAD_KEY_CANDIDATES, PadKeyMap } from './ControllerProbe';
+import { loadControllerConfig, listManagedDevices, countGamepads, ControllerConfig } from '../common/ControllerManager';
 import { preferences } from '@kit.ArkData';
 import { PREF_SOURCE, normalizeSource } from './RemoteLibrary';
 import {
@@ -104,12 +105,32 @@ export struct SettingsPage {
   @State localReports: LocalReportEntry[] = [];
   @State changelog: ChangelogRelease[] = [];
   @State changelogOpen: boolean = false;
+  @State connectedPadCount: number = 0;
+  @State padFaceLayout: string = 'nintendo';
   private toastTimer: number = -1;
   private prefs: preferences.Preferences | null = null;
 
   aboutToAppear(): void {
     this.loadPrefs();
     this.measure();
+    this.refreshControllerSummary();
+  }
+
+  onPageShow(): void {
+    this.refreshControllerSummary();
+  }
+
+  private async refreshControllerSummary(): Promise<void> {
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.Context | undefined;
+      if (!ctx) return;
+      const cfg: ControllerConfig = await loadControllerConfig(ctx);
+      this.padFaceLayout = cfg.faceLayout;
+      const devs = await listManagedDevices(cfg);
+      this.connectedPadCount = countGamepads(devs, false);
+    } catch (_e) {
+      // ignore
+    }
   }
 
   private async loadPrefs(): Promise<void> {
@@ -777,18 +798,25 @@ export struct SettingsPage {
 
           Row() {
             Column({ space: 2 }) {
-              Text('外接手柄检测').fontSize(Font.label).fontColor(TextToken.primary)
-              Text('扫描已配对的蓝牙 / USB 手柄输入设备').fontSize(Font.caption).fontColor(TextToken.tertiary)
+              Text('手柄管理').fontSize(Font.label).fontColor(TextToken.primary)
+              Text(this.connectedPadCount > 0
+                ? `已连接 ${this.connectedPadCount} 个手柄 · ${this.padFaceLayout === 'xbox' ? 'Xbox 互换布局' : '任天堂标准布局'}`
+                : `未连接外接手柄 · 槽位分配 / 布局切换 / 改键 / 测试`)
+                .fontSize(Font.caption)
+                .fontColor(this.connectedPadCount > 0 ? Semantic.success : TextToken.tertiary)
             }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-            Button('立即检测')
-              .fontSize(Font.caption)
-              .fontColor(TextToken.primary)
-              .backgroundColor(Bg.card)
-              .border({ width: 1, color: Semantic.borderSubtle, radius: Radius.full })
-              .borderRadius(Radius.full)
-              .height(34)
+            Button('管理 →')
+              .fontSize(Font.label)
+              .fontColor(TextToken.inverse)
+              .backgroundColor(Semantic.accent)
+              .borderRadius(Radius.md)
+              .height(Size.buttonMd)
               .padding({ left: Space.s4, right: Space.s4 })
-              .onClick(() => this.listDevices())
+              .onClick(() => {
+                router.pushUrl({ url: 'pages/ControllerPage' }).catch(() => {
+                  this.showToast('无法打开手柄管理页面');
+                });
+              })
           }
           .width('100%')
           .padding({ top: Space.s2, bottom: Space.s2 })

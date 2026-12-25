@@ -54,6 +54,8 @@ static napi_value js_surface_lost(napi_env env, napi_callback_info info) {
 
 static char g_root[1024], g_save[1024], g_temp[1024];
 static _Atomic int g_game_started;   // dm_main runs the guest once per process: a second start would run two guests on one window
+static _Atomic uint32_t g_pending_pad_players;
+static _Atomic int g_have_pending_pad_players;
 static void *start_trampoline(void *unused) { (void)unused; dm_ohos_game_start(g_root, g_save, g_temp); return NULL; }
 // startGame(root: string, save: string, temp: string): the sandbox's files dir, save dir and temp dir; returns at once
 static napi_value js_start(napi_env env, napi_callback_info info) {
@@ -150,6 +152,44 @@ static napi_value js_set_pad(napi_env env, napi_callback_info info) {
     if (argc >= 4) napi_get_value_int64(env, argv[3], &rx);
     if (argc >= 5) napi_get_value_int64(env, argv[4], &ry);
     dm_input_set((uint64_t)buttons, (int32_t)lx, (int32_t)ly, (int32_t)rx, (int32_t)ry);
+    return undef;
+}
+
+// setPadPlayer(player: number, buttons: number, lx: number, ly: number, rx: number, ry: number):
+// physical controller state for player 0..DM_PLAYERS-1 (Player 1..8). Stored separately from touch/keyboard
+// input in hle_hid.c (lock-free atomics), so virtual pad and physical controllers merge cleanly for P1
+// while additional controllers drive P2..P8 natively.
+static napi_value js_set_pad_player(napi_env env, napi_callback_info info) {
+    napi_value argv[6] = {0}; size_t argc = 6; napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    napi_value undef; napi_get_undefined(env, &undef);
+    if (!atomic_load(&g_game_started)) return undef;
+    int64_t player = 0, buttons = 0, lx = 0, ly = 0, rx = 0, ry = 0;
+    if (argc >= 1) napi_get_value_int64(env, argv[0], &player);
+    if (argc >= 2) napi_get_value_int64(env, argv[1], &buttons);
+    if (argc >= 3) napi_get_value_int64(env, argv[2], &lx);
+    if (argc >= 4) napi_get_value_int64(env, argv[3], &ly);
+    if (argc >= 5) napi_get_value_int64(env, argv[4], &rx);
+    if (argc >= 6) napi_get_value_int64(env, argv[5], &ry);
+    if (player >= 0 && player < DM_PLAYERS)
+        dm_pad_set_player((int)player, (uint64_t)buttons, (int32_t)lx, (int32_t)ly, (int32_t)rx, (int32_t)ry);
+    return undef;
+}
+
+// setPadPlayers(mask: number): bitmask of connected physical controllers (bit p => Player p+1).
+// Guarded by g_game_started + dm_guest_frame() > 0 because dm_pad_players() touches runtime game profile
+// state that is only loaded after startGame() -> host_preload() completes on the game thread.
+uint64_t dm_guest_frame(void);
+static napi_value js_set_pad_players(napi_env env, napi_callback_info info) {
+    napi_value argv[1] = {0}; size_t argc = 1; napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    napi_value undef; napi_get_undefined(env, &undef);
+    int64_t mask = 0;
+    if (argc >= 1) napi_get_value_int64(env, argv[0], &mask);
+    if (!atomic_load(&g_game_started) || dm_guest_frame() == 0) {
+        atomic_store(&g_pending_pad_players, (uint32_t)mask);
+        atomic_store(&g_have_pending_pad_players, 1);
+        return undef;
+    }
+    dm_pad_players((uint32_t)mask);
     return undef;
 }
 
@@ -262,6 +302,152 @@ static napi_value js_get_fps(napi_env env, napi_callback_info info) {
     return obj;
 }
 
+// ---- Atmosphère Cheat VM bridge (hle_cheats.c) ----
+int dm_cheats_found(void);
+int dm_cheats_ncheats(void);
+int dm_cheats_nothers(void);
+int dm_cheats_master(void);
+int dm_cheats_safe(void);
+void dm_cheats_master_set(int on);
+void dm_cheats_safe_restore(void);
+void dm_cheats_reload(void);
+void dm_cheat_toggle(int i);
+int dm_cheat_kind_at(int i);
+int dm_cheat_flags_at(int i);
+int dm_cheat_on_at(int i);
+int dm_cheat_pair_at(int i);
+int dm_cheat_value_get(int i, char *out, size_t cap);
+int dm_cheat_value_set(int i, const char *text);
+const char *dm_cheats_build(void);
+const char *dm_cheats_version(void);
+const char *dm_cheats_dir_path(void);
+const char *dm_cheats_report(void);
+const char *dm_cheats_other(int i);
+const char *dm_cheats_other_version(int i);
+const char *dm_cheat_name_at(int i);
+const char *dm_cheat_why_at(int i);
+const char *dm_cheat_section_at(int i);
+const char *dm_cheat_note_at(int i);
+const char *dm_cheat_value_bounds(int i);
+
+static void set_str_prop(napi_env env, napi_value obj, const char *k, const char *s) {
+    napi_value v = NULL;
+    napi_create_string_utf8(env, s ? s : "", NAPI_AUTO_LENGTH, &v);
+    if (v) napi_set_named_property(env, obj, k, v);
+}
+static void set_bool_prop(napi_env env, napi_value obj, const char *k, int b) {
+    napi_value v = NULL;
+    napi_get_boolean(env, b != 0, &v);
+    if (v) napi_set_named_property(env, obj, k, v);
+}
+static void set_num_prop(napi_env env, napi_value obj, const char *k, double n) {
+    napi_value v = NULL;
+    napi_create_double(env, n, &v);
+    if (v) napi_set_named_property(env, obj, k, v);
+}
+
+static napi_value js_get_cheats_state(napi_env env, napi_callback_info info) {
+    (void)info;
+    napi_value obj = NULL;
+    if (napi_create_object(env, &obj) != napi_ok) { napi_value u; napi_get_undefined(env, &u); return u; }
+    if (!atomic_load(&g_game_started)) {
+        set_bool_prop(env, obj, "found", 0);
+        set_str_prop(env, obj, "buildId", "");
+        set_str_prop(env, obj, "version", "");
+        set_str_prop(env, obj, "dirPath", "");
+        set_bool_prop(env, obj, "master", 1);
+        set_bool_prop(env, obj, "safeMode", 0);
+        set_str_prop(env, obj, "report", "");
+        napi_value empty1 = NULL, empty2 = NULL;
+        if (napi_create_array_with_length(env, 0, &empty1) == napi_ok && empty1) napi_set_named_property(env, obj, "cheats", empty1);
+        if (napi_create_array_with_length(env, 0, &empty2) == napi_ok && empty2) napi_set_named_property(env, obj, "others", empty2);
+        return obj;
+    }
+    set_bool_prop(env, obj, "found", dm_cheats_found());
+    set_str_prop(env, obj, "buildId", dm_cheats_build());
+    set_str_prop(env, obj, "version", dm_cheats_version());
+    set_str_prop(env, obj, "dirPath", dm_cheats_dir_path());
+    set_bool_prop(env, obj, "master", dm_cheats_master());
+    set_bool_prop(env, obj, "safeMode", dm_cheats_safe());
+    set_str_prop(env, obj, "report", dm_cheats_report());
+
+    napi_value arr = NULL;
+    int n = dm_cheats_ncheats();
+    if (napi_create_array_with_length(env, (size_t)(n > 0 ? n : 0), &arr) == napi_ok && arr) {
+        for (int i = 0; i < n; i++) {
+            napi_value row = NULL;
+            if (napi_create_object(env, &row) != napi_ok || !row) continue;
+            char valbuf[128] = {0};
+            int has_val = dm_cheat_value_get(i, valbuf, sizeof valbuf) > 0;
+            set_num_prop(env, row, "index", (double)i);
+            set_str_prop(env, row, "name", dm_cheat_name_at(i));
+            set_str_prop(env, row, "section", dm_cheat_section_at(i));
+            set_str_prop(env, row, "note", dm_cheat_note_at(i));
+            set_str_prop(env, row, "why", dm_cheat_why_at(i));
+            set_num_prop(env, row, "kind", (double)dm_cheat_kind_at(i));
+            set_num_prop(env, row, "flags", (double)dm_cheat_flags_at(i));
+            set_bool_prop(env, row, "on", dm_cheat_on_at(i));
+            set_num_prop(env, row, "pair", (double)dm_cheat_pair_at(i));
+            set_bool_prop(env, row, "hasValue", has_val);
+            set_str_prop(env, row, "value", valbuf);
+            set_str_prop(env, row, "bounds", dm_cheat_value_bounds(i));
+            napi_set_element(env, arr, (uint32_t)i, row);
+        }
+        napi_set_named_property(env, obj, "cheats", arr);
+    }
+
+    napi_value others = NULL;
+    int no = dm_cheats_nothers();
+    if (napi_create_array_with_length(env, (size_t)(no > 0 ? no : 0), &others) == napi_ok && others) {
+        for (int i = 0; i < no; i++) {
+            napi_value row = NULL;
+            if (napi_create_object(env, &row) != napi_ok || !row) continue;
+            set_str_prop(env, row, "file", dm_cheats_other(i));
+            set_str_prop(env, row, "version", dm_cheats_other_version(i));
+            napi_set_element(env, others, (uint32_t)i, row);
+        }
+        napi_set_named_property(env, obj, "others", others);
+    }
+    return obj;
+}
+
+static napi_value js_toggle_cheat(napi_env env, napi_callback_info info) {
+    napi_value argv[1] = {0}; size_t argc = 1; napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    napi_value undef; napi_get_undefined(env, &undef);
+    if (atomic_load(&g_game_started) && argc >= 1) dm_cheat_toggle((int)arg_num(env, argv[0]));
+    return undef;
+}
+static napi_value js_set_cheats_master(napi_env env, napi_callback_info info) {
+    napi_value argv[1] = {0}; size_t argc = 1; napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    napi_value undef; napi_get_undefined(env, &undef);
+    bool on = false;
+    if (atomic_load(&g_game_started) && argc >= 1 && argv[0]) {
+        napi_get_value_bool(env, argv[0], &on);
+        dm_cheats_master_set(on ? 1 : 0);
+    }
+    return undef;
+}
+static napi_value js_reload_cheats(napi_env env, napi_callback_info info) {
+    (void)info; napi_value undef; napi_get_undefined(env, &undef);
+    if (atomic_load(&g_game_started)) dm_cheats_reload();
+    return undef;
+}
+static napi_value js_restore_cheats_safe(napi_env env, napi_callback_info info) {
+    (void)info; napi_value undef; napi_get_undefined(env, &undef);
+    if (atomic_load(&g_game_started)) dm_cheats_safe_restore();
+    return undef;
+}
+static napi_value js_set_cheat_value(napi_env env, napi_callback_info info) {
+    napi_value argv[2] = {0}; size_t argc = 2; napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    napi_value out; int ok = 0;
+    char text[128] = {0};
+    if (atomic_load(&g_game_started) && argc >= 2 && !arg_str(env, argv[1], text, sizeof text)) {
+        ok = dm_cheat_value_set((int)arg_num(env, argv[0]), text) == 0;
+    }
+    napi_get_boolean(env, ok != 0, &out);
+    return out;
+}
+
 void dm_ohos_logv(const char *fmt, ...);   // ohos_log.c: hilog with a domain and tag that survive the console's log export
 static void logi(const char *m, ...) {
     va_list ap; va_start(ap, m); char b[1024]; vsnprintf(b, sizeof b, m, ap); va_end(ap);
@@ -272,13 +458,17 @@ EXTERN_C_START
 static napi_value dmhost_init(napi_env env, napi_value exports) {
     struct { const char *name; napi_callback fn; } fns[] = {
         {"setSurfaceId", js_set_surface}, {"surfaceLost", js_surface_lost}, {"startGame", js_start},
-        {"startDemo", js_demo}, {"stopDemo", js_demo_stop}, {"stopGame", js_stop}, {"prepareExit", js_prepare_exit}, {"setPad", js_set_pad}, {"log", js_log},
+        {"startDemo", js_demo}, {"stopDemo", js_demo_stop}, {"stopGame", js_stop}, {"prepareExit", js_prepare_exit},
+        {"setPad", js_set_pad}, {"setPadPlayer", js_set_pad_player}, {"setPadPlayers", js_set_pad_players}, {"log", js_log},
         {"getFps", js_get_fps}, {"setAudioVolume", js_set_audio_volume}, {"setAudioMuted", js_set_audio_muted},
         {"setOpMode", js_set_op_mode},
         {"flushInput", js_flush_input}, {"recording", js_recording},
         {"dumpFrames", js_dump_frames}, {"frameNumber", js_frame_number},
         {"getDiagStats", js_get_diag_stats}, {"getRecentLogs", js_get_recent_logs},
         {"getBuildInfo", js_get_build_info}, {"dumpState", js_dump_state},
+        {"getCheatsState", js_get_cheats_state}, {"toggleCheat", js_toggle_cheat},
+        {"setCheatsMaster", js_set_cheats_master}, {"reloadCheats", js_reload_cheats},
+        {"restoreCheatsSafe", js_restore_cheats_safe}, {"setCheatValue", js_set_cheat_value},
     };
     for (size_t i = 0; i < sizeof fns / sizeof fns[0]; i++) {
         napi_value fn = NULL;

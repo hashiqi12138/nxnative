@@ -24,6 +24,10 @@ export struct InGameDrawer {
   @Prop hudRightCorner: boolean = true;
   @Prop aspectMode: string = 'stretch';
   @Prop recording: boolean = true;
+  @Prop connectedPads: number = 0;
+  @Prop faceLayout: string = 'nintendo';
+  @Prop autoHideVirtualPad: string = 'dim';
+  @Prop cheatsBadge: string = '未加载';
 
   onClose: () => void = () => {};
   onVolumeDelta: (delta: number) => void = (_d: number) => {};
@@ -38,7 +42,10 @@ export struct InGameDrawer {
   onSetHudMode: (mode: number) => void = (_m: number) => {};
   onSetHudCorner: (right: boolean) => void = (_r: boolean) => {};
   onSetAspectMode: (mode: string) => void = (_m: string) => {};
+  onSetFaceLayout: (mode: string) => void = (_m: string) => {};
+  onSetAutoHidePad: (mode: string) => void = (_m: string) => {};
   onToggleRecording: () => void = () => {};
+  onOpenCheats: () => void = () => {};
   onOpenReport: () => void = () => {};
   onRequestExit: () => void = () => {};
 
@@ -171,6 +178,28 @@ export struct InGameDrawer {
             }
             .width('100%')
 
+            // Cheats Manager Button
+            Button() {
+              Row({ space: Space.s2 }) {
+                Text('金手指管理')
+                  .fontSize(Font.label)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(TextToken.primary)
+                Blank()
+                Text(this.cheatsBadge)
+                  .fontSize(Font.caption)
+                  .fontColor(Semantic.accent)
+              }
+              .width('100%')
+              .padding({ left: Space.s3, right: Space.s3 })
+            }
+            .width('100%')
+            .height(38)
+            .backgroundColor(Bg.card)
+            .border({ width: 1, color: Surface.hairlineTop, radius: Radius.md })
+            .borderRadius(Radius.md)
+            .onClick(() => this.onOpenCheats())
+
             // Prominent Report Button (high discoverability)
             Button('故障上报（存档 + 日志）')
               .width('100%')
@@ -227,6 +256,66 @@ export struct InGameDrawer {
                   .fontSize(Font.body).fontColor(TextToken.primary)
                   .backgroundColor(Bg.elevated).borderRadius(Radius.sm).width(40).height(32).padding(0)
                   .onClick(() => this.onVolumeDelta(10))
+              }
+              .width('100%')
+            }
+            .width('100%')
+            .padding(Space.s3)
+            .backgroundColor(Bg.card)
+            .borderRadius(Radius.md)
+            .border({ width: 1, color: Surface.hairlineSoft })
+
+            // Physical Controller Quick Card
+            Column({ space: Space.s2 }) {
+              Row({ space: 6 }) {
+                Circle({ width: 7, height: 7 })
+                  .fill(this.connectedPads > 0 ? Semantic.success : TextToken.tertiary)
+                Text('外接手柄')
+                  .fontSize(Font.caption)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor(TextToken.primary)
+                Blank()
+                Text(this.connectedPads > 0 ? `已连接 ${this.connectedPads} 个` : '未连接')
+                  .fontSize(Font.caption)
+                  .fontColor(this.connectedPads > 0 ? Semantic.success : TextToken.tertiary)
+              }
+              .width('100%')
+
+              Row({ space: Space.s2 }) {
+                Button('任天堂布局')
+                  .layoutWeight(1).height(30).fontSize(Font.caption)
+                  .fontColor(this.faceLayout === 'nintendo' ? TextToken.inverse : TextToken.secondary)
+                  .backgroundColor(this.faceLayout === 'nintendo' ? Semantic.accent : Bg.elevated)
+                  .borderRadius(Radius.sm)
+                  .onClick(() => this.onSetFaceLayout('nintendo'))
+                Button('Xbox 互换')
+                  .layoutWeight(1).height(30).fontSize(Font.caption)
+                  .fontColor(this.faceLayout === 'xbox' ? TextToken.inverse : TextToken.secondary)
+                  .backgroundColor(this.faceLayout === 'xbox' ? Semantic.coral : Bg.elevated)
+                  .borderRadius(Radius.sm)
+                  .onClick(() => this.onSetFaceLayout('xbox'))
+              }
+              .width('100%')
+
+              Row({ space: Space.s2 }) {
+                Button('淡出触控')
+                  .layoutWeight(1).height(28).fontSize(Font.micro)
+                  .fontColor(this.autoHideVirtualPad === 'dim' ? TextToken.inverse : TextToken.secondary)
+                  .backgroundColor(this.autoHideVirtualPad === 'dim' ? Semantic.accent : Bg.elevated)
+                  .borderRadius(Radius.sm)
+                  .onClick(() => this.onSetAutoHidePad('dim'))
+                Button('隐藏触控')
+                  .layoutWeight(1).height(28).fontSize(Font.micro)
+                  .fontColor(this.autoHideVirtualPad === 'hide' ? TextToken.inverse : TextToken.secondary)
+                  .backgroundColor(this.autoHideVirtualPad === 'hide' ? Semantic.accent : Bg.elevated)
+                  .borderRadius(Radius.sm)
+                  .onClick(() => this.onSetAutoHidePad('hide'))
+                Button('常显触控')
+                  .layoutWeight(1).height(28).fontSize(Font.micro)
+                  .fontColor(this.autoHideVirtualPad === 'keep' ? TextToken.inverse : TextToken.secondary)
+                  .backgroundColor(this.autoHideVirtualPad === 'keep' ? Semantic.accent : Bg.elevated)
+                  .borderRadius(Radius.sm)
+                  .onClick(() => this.onSetAutoHidePad('keep'))
               }
               .width('100%')
             }

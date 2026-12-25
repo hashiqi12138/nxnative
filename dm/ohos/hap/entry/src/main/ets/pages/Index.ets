@@ -26,8 +26,25 @@ import { InGameDrawer } from '../components/InGameDrawer';
 import { PadEditBar } from '../components/PadEditBar';
 import { DiagHud } from '../components/DiagHud';
 import { ReportSheet } from '../components/ReportSheet';
+import { CheatsSheet, readCheatsSnapshot, cheatsSummaryBadge } from '../components/CheatsSheet';
 import { exitToLibrary as runExitToLibrary } from '../common/ExitFlow';
 import { padBitFor, PAD_KEY_MODE } from './ControllerProbe';
+import {
+  ControllerConfig,
+  FaceLayoutMode,
+  AutoHidePadMode,
+  defaultControllerConfig,
+  cloneControllerConfig,
+  loadControllerConfig,
+  saveControllerConfig,
+  resolvePadButtonBit,
+  isMenuKeyCode,
+  scalePhysicalAxis,
+  listManagedDevices,
+  computePlayersMask,
+  buildDeviceSlotMap,
+  countGamepads
+} from '../common/ControllerManager';
 import { inputDevice } from '@kit.InputKit';
 import { Bg, Surface, Text as TextToken, Semantic, Space, Font, Radius, Size, Z } from '../theme/Tokens';
 import { vibrator } from '@kit.SensorServiceKit';
@@ -97,6 +114,15 @@ interface SavedZone {
   cy: number;
   r: number;
 }
+interface PhysSlotState {
+  buttons: number;
+  hatBits: number;
+  trigBits: number;
+  lx: number;
+  ly: number;
+  rx: number;
+  ry: number;
+}
 
 @Entry
 @Component
@@ -126,13 +152,18 @@ struct Index {
   private fingerButtons: Map<number, number> = new Map();
   private lsOwner: number = -1;
   private rsOwner: number = -1;
-  private keyBits: number = 0;   // keyboard + physical gamepad button bits; pushPad ORs with touch/hat/triggers
-  private physLx: number = 0;
-  private physLy: number = 0;
-  private physRx: number = 0;
-  private physRy: number = 0;
-  private physHatBits: number = 0;
-  private physTrigBits: number = 0;
+  private keyBits: number = 0;   // keyboard button bits (feeds player 1 via setPad)
+  private physSlots: PhysSlotState[] = [
+    { buttons: 0, hatBits: 0, trigBits: 0, lx: 0, ly: 0, rx: 0, ry: 0 },
+    { buttons: 0, hatBits: 0, trigBits: 0, lx: 0, ly: 0, rx: 0, ry: 0 },
+    { buttons: 0, hatBits: 0, trigBits: 0, lx: 0, ly: 0, rx: 0, ry: 0 },
+    { buttons: 0, hatBits: 0, trigBits: 0, lx: 0, ly: 0, rx: 0, ry: 0 }
+  ];
+  private ctrlCfg: ControllerConfig = defaultControllerConfig();
+  private deviceSlotMap: Map<number, number> = new Map<number, number>();
+  @State connectedPads: number = 0;
+  @State ctrlFaceLayout: string = 'nintendo';
+  @State ctrlAutoHidePad: string = 'dim';
   private axisProbeSeen: Set<number> = new Set<number>();
   private padDeviceChangeCb?: Callback<inputDevice.DeviceListener>;
   // The overlay draws the pad on a Canvas above the surface. CanvasRenderingContext2D/RenderingContextSettings are global declarations.
@@ -172,6 +203,8 @@ struct Index {
   @State exiting: boolean = false;
   @State quickMenuOpen: boolean = false;
   @State reportSheetOpen: boolean = false;
+  @State cheatsSheetOpen: boolean = false;
+  @State cheatsBadge: string = '未加载';
   @State recording: boolean = false;
   @State padVisible: boolean = true;
   @State audioVolume: number = 100;
@@ -287,6 +320,10 @@ struct Index {
       this.exitEditMode(true);
       return true;
     }
+    if (this.cheatsSheetOpen) {
+      this.cheatsSheetOpen = false;
+      return true;
+    }
     if (this.reportSheetOpen) {
       this.reportSheetOpen = false;
       return true;
@@ -339,6 +376,7 @@ struct Index {
     this.confirmExit = false;
     this.quickMenuOpen = false;
     this.reportSheetOpen = false;
+    this.cheatsSheetOpen = false;
     if (this.fpsTimer >= 0) { clearInterval(this.fpsTimer); this.fpsTimer = -1; }
     if (this.dumpTimer >= 0) { clearInterval(this.dumpTimer); this.dumpTimer = -1; }
     if (this.idleTimer >= 0) { clearTimeout(this.idleTimer); this.idleTimer = -1; }
@@ -507,8 +545,12 @@ struct Index {
   private effectiveOpacity(): number {
     if (this.editMode) return Math.max(0.85, this.padOpacity);
     let op: number = this.padOpacity;
-    if (this.physicalPadDim) op *= 0.16;
-    else if (this.idleDim) op *= 0.62;
+    if (this.physicalPadDim) {
+      if (this.ctrlCfg.autoHideVirtualPad === 'hide') return 0;
+      if (this.ctrlCfg.autoHideVirtualPad === 'dim') op *= 0.16;
+    } else if (this.idleDim) {
+      op *= 0.62;
+    }
     return Math.max(0.08, Math.min(1.0, op));
   }
 
@@ -776,23 +818,70 @@ struct Index {
    */
   private clearPhysicalPadState(push: boolean): void {
     this.keyBits = 0;
-    this.physLx = 0;
-    this.physLy = 0;
-    this.physRx = 0;
-    this.physRy = 0;
-    this.physHatBits = 0;
-    this.physTrigBits = 0;
+    for (let s = 0; s < this.physSlots.length; s++) {
+      const st: PhysSlotState = this.physSlots[s];
+      st.buttons = 0;
+      st.hatBits = 0;
+      st.trigBits = 0;
+      st.lx = 0;
+      st.ly = 0;
+      st.rx = 0;
+      st.ry = 0;
+      if (push) dmhost.setPadPlayer(s, 0, 0, 0, 0, 0);
+    }
     if (push) this.pushPad();
   }
 
+  private pushPhysSlot(slot: number): void {
+    if (slot < 0 || slot >= this.physSlots.length) return;
+    const st: PhysSlotState = this.physSlots[slot];
+    const btns: number = st.buttons | st.hatBits | st.trigBits;
+    dmhost.setPadPlayer(slot, btns, st.lx, st.ly, st.rx, st.ry);
+    if (slot === 0) this.drawPad();
+  }
+
   private pushPad(): void {
-    const buttons: number = this.padButtons | this.keyBits | this.physHatBits | this.physTrigBits;
-    const lx: number = Math.abs(this.physLx) >= Math.abs(this.lx) ? this.physLx : this.lx;
-    const ly: number = Math.abs(this.physLy) >= Math.abs(this.ly) ? this.physLy : this.ly;
-    const rx: number = Math.abs(this.physRx) >= Math.abs(this.rx) ? this.physRx : this.rx;
-    const ry: number = Math.abs(this.physRy) >= Math.abs(this.ry) ? this.physRy : this.ry;
-    dmhost.setPad(buttons, lx, ly, rx, ry);
+    const buttons: number = this.padButtons | this.keyBits;
+    dmhost.setPad(buttons, this.lx, this.ly, this.rx, this.ry);
     this.drawPad();
+  }
+
+  private resolveSlotForDevice(deviceId: number): number {
+    const mapped: number | undefined = this.deviceSlotMap.get(deviceId);
+    if (mapped !== undefined) return mapped; // 0..3 or -1 (explicitly disabled)
+    return 0; // fallback to P1 for unassigned/synthetic gamepads
+  }
+
+  private async refreshControllerState(): Promise<void> {
+    try {
+      const ctx = this.getUIContext().getHostContext() as common.Context | undefined;
+      if (!ctx) return;
+      const loaded: ControllerConfig = await loadControllerConfig(ctx);
+      this.ctrlCfg = loaded;
+      this.ctrlFaceLayout = loaded.faceLayout;
+      this.ctrlAutoHidePad = loaded.autoHideVirtualPad;
+      const devs = await listManagedDevices(loaded);
+      this.deviceSlotMap = buildDeviceSlotMap(devs);
+      this.connectedPads = countGamepads(devs, true);
+      const mask: number = computePlayersMask(devs);
+      if (this.isGame) dmhost.setPadPlayers(mask);
+      dmhost.log(`controllers: ${this.connectedPads} active pad(s), mask=0x${mask.toString(16)}, layout=${loaded.faceLayout}`);
+    } catch (_e) {
+      // keep defaults
+    }
+  }
+
+  private updateControllerQuickPref(faceLayout?: FaceLayoutMode, autoHide?: AutoHidePadMode): void {
+    const next: ControllerConfig = cloneControllerConfig(this.ctrlCfg);
+    if (faceLayout !== undefined) next.faceLayout = faceLayout;
+    if (autoHide !== undefined) next.autoHideVirtualPad = autoHide;
+    this.ctrlCfg = next;
+    this.ctrlFaceLayout = next.faceLayout;
+    this.ctrlAutoHidePad = next.autoHideVirtualPad;
+    if (next.autoHideVirtualPad === 'keep') this.physicalPadDim = false;
+    this.drawPad();
+    const ctx = this.getUIContext().getHostContext() as common.Context | undefined;
+    if (ctx) saveControllerConfig(ctx, next);
   }
 
   // ---- P3.1 frame-rate readout -----------------------------------------------------------------------------------
@@ -908,6 +997,7 @@ struct Index {
 
   aboutToAppear(): void {
     this.loadAppAudioPrefs();
+    this.refreshControllerState();
     this.dumpTimer = setInterval(() => this.pollFrameRequest(), 1000);
     try {
       this.padDeviceChangeCb = (ev: inputDevice.DeviceListener) => {
@@ -916,6 +1006,7 @@ struct Index {
           this.physicalPadDim = false;
           this.drawPad();
         }
+        this.refreshControllerState();
         dmhost.log(`input device ${ev.type}: id=${ev.deviceId}`);
       };
       inputDevice.on('change', this.padDeviceChangeCb);
@@ -1084,6 +1175,7 @@ struct Index {
     c.clearRect(0, 0, w, h);
     if (!this.padVisible && !this.editMode) return;
     const op: number = this.effectiveOpacity();
+    if (op <= 0) return;
 
     // Edit-mode symmetry guides
     if (this.editMode) {
@@ -1282,21 +1374,22 @@ struct Index {
       this.pushPad();
       return;
     }
-    // P2.4: a physical gamepad arrives as ordinary key codes, so it feeds the same pad state the virtual one
-    // does. OHOS puts its buttons at 2301..2315 and the d-pad at 2012..2015 (measured on the device: Select and
-    // Start logged 2311 and 2312); padBitFor maps them to the Switch bits dm_input.h expects.
-    if (key === PAD_KEY_MODE) {
+    // Physical gamepad buttons: honor user layout (Nintendo/Xbox), custom remapping, and multi-player slot.
+    if (isMenuKeyCode(key, this.ctrlCfg) || key === PAD_KEY_MODE) {
       if (down && this.isGame) this.quickMenuOpen = !this.quickMenuOpen;
       return;
     }
-    const padBit: number = padBitFor(key);
+    const padBit: number = resolvePadButtonBit(key, this.ctrlCfg) || padBitFor(key);
     if (padBit !== 0) {
-      if (!this.physicalPadDim && down) {
+      const slot: number = this.resolveSlotForDevice(event.deviceId);
+      if (slot < 0) return; // explicitly disabled in Controller Management
+      if (slot === 0 && !this.physicalPadDim && down && this.ctrlCfg.autoHideVirtualPad !== 'keep') {
         this.physicalPadDim = true;
       }
-      this.keyBits = down ? (this.keyBits | padBit) : (this.keyBits & ~padBit);
-      this.pushPad();
-      if (down) dmhost.log(`pad key: code=${key} bit=${padBit}`);
+      const st: PhysSlotState = this.physSlots[slot];
+      st.buttons = down ? (st.buttons | padBit) : (st.buttons & ~padBit);
+      this.pushPhysSlot(slot);
+      if (down) dmhost.log(`pad key: slot=P${slot + 1} code=${key} bit=${padBit}`);
       return;
     }
     if (down) {
@@ -1305,16 +1398,13 @@ struct Index {
     }
   }
 
-  private axisToStick(val: number): number {
-    const dz: number = Math.max(0.08, this.stickDeadzone);
-    const av: number = Math.abs(val);
-    if (av <= dz) return 0;
-    const scaled: number = Math.min(1.0, (av - dz) / Math.max(0.1, 1.0 - dz));
-    return Math.round((val < 0 ? -scaled : scaled) * DM_STICK_MAX);
-  }
-
   private onFocusAxis(event: FocusAxisEvent): void {
     if (this.editMode) return;
+    // FocusAxisEvent targets the focused view; route to P1 (slot 0) unless explicitly disabled
+    const slot: number = 0;
+    const st: PhysSlotState = this.physSlots[slot];
+    const dz: number = this.ctrlCfg.physDeadzone;
+    const trig: number = this.ctrlCfg.triggerThreshold;
     let active: boolean = false;
     event.axisMap.forEach((val: number, axis: AxisModel) => {
       if (!this.axisProbeSeen.has(axis)) {
@@ -1323,45 +1413,47 @@ struct Index {
       }
       switch (axis) {
         case AxisModel.ABS_X:
-          this.physLx = this.axisToStick(val);
-          if (this.physLx !== 0) active = true;
+          st.lx = scalePhysicalAxis(val, dz, this.ctrlCfg.invertLx);
+          if (st.lx !== 0) active = true;
           break;
         case AxisModel.ABS_Y:
-          this.physLy = this.axisToStick(-val);   // evdev up is -1, Switch up is +32767
-          if (this.physLy !== 0) active = true;
+          st.ly = scalePhysicalAxis(-val, dz, this.ctrlCfg.invertLy);   // evdev up is -1, Switch up is +32767
+          if (st.ly !== 0) active = true;
           break;
         case AxisModel.ABS_Z:
-          this.physRx = this.axisToStick(val);
-          if (this.physRx !== 0) active = true;
+          st.rx = scalePhysicalAxis(val, dz, this.ctrlCfg.invertRx);
+          if (st.rx !== 0) active = true;
           break;
         case AxisModel.ABS_RZ:
-          this.physRy = this.axisToStick(-val);
-          if (this.physRy !== 0) active = true;
+          st.ry = scalePhysicalAxis(-val, dz, this.ctrlCfg.invertRy);
+          if (st.ry !== 0) active = true;
           break;
         case AxisModel.ABS_HAT0X:
-          this.physHatBits &= ~(DM_BTN_LEFT | DM_BTN_RIGHT);
-          if (val < -0.5) { this.physHatBits |= DM_BTN_LEFT; active = true; }
-          else if (val > 0.5) { this.physHatBits |= DM_BTN_RIGHT; active = true; }
+          st.hatBits &= ~(DM_BTN_LEFT | DM_BTN_RIGHT);
+          if (val < -0.5) { st.hatBits |= DM_BTN_LEFT; active = true; }
+          else if (val > 0.5) { st.hatBits |= DM_BTN_RIGHT; active = true; }
           break;
         case AxisModel.ABS_HAT0Y:
-          this.physHatBits &= ~(DM_BTN_UP | DM_BTN_DOWN);
-          if (val < -0.5) { this.physHatBits |= DM_BTN_UP; active = true; }
-          else if (val > 0.5) { this.physHatBits |= DM_BTN_DOWN; active = true; }
+          st.hatBits &= ~(DM_BTN_UP | DM_BTN_DOWN);
+          if (val < -0.5) { st.hatBits |= DM_BTN_UP; active = true; }
+          else if (val > 0.5) { st.hatBits |= DM_BTN_DOWN; active = true; }
           break;
         case AxisModel.ABS_BRAKE:
-          if (val > 0.25) { this.physTrigBits |= DM_BTN_ZL; active = true; }
-          else { this.physTrigBits &= ~DM_BTN_ZL; }
+          if (val > trig) { st.trigBits |= DM_BTN_ZL; active = true; }
+          else { st.trigBits &= ~DM_BTN_ZL; }
           break;
         case AxisModel.ABS_GAS:
-          if (val > 0.25) { this.physTrigBits |= DM_BTN_ZR; active = true; }
-          else { this.physTrigBits &= ~DM_BTN_ZR; }
+          if (val > trig) { st.trigBits |= DM_BTN_ZR; active = true; }
+          else { st.trigBits &= ~DM_BTN_ZR; }
           break;
         default:
           break;
       }
     });
-    if (active && !this.physicalPadDim) this.physicalPadDim = true;
-    this.pushPad();
+    if (active && !this.physicalPadDim && this.ctrlCfg.autoHideVirtualPad !== 'keep') {
+      this.physicalPadDim = true;
+    }
+    this.pushPhysSlot(slot);
   }
 
   // rmdir() answers 13900032 (Directory not empty) for a folder that has content --it is not recursive --so the old data set is walked and removed
@@ -2134,6 +2226,10 @@ struct Index {
         hudRightCorner: this.hudRightCorner,
         aspectMode: this.aspectMode,
         recording: this.recording,
+        connectedPads: this.connectedPads,
+        faceLayout: this.ctrlFaceLayout,
+        autoHideVirtualPad: this.ctrlAutoHidePad,
+        cheatsBadge: this.cheatsBadge,
         onClose: () => { this.quickMenuOpen = false; },
         onVolumeDelta: (d: number) => {
           this.audioVolume = Math.min(100, Math.max(0, this.audioVolume + d));
@@ -2186,7 +2282,21 @@ struct Index {
         onSetAspectMode: (mode: string) => {
           this.setAspectMode(mode);
         },
+        onSetFaceLayout: (mode: string) => {
+          if (mode === 'nintendo' || mode === 'xbox') {
+            this.updateControllerQuickPref(mode as FaceLayoutMode, undefined);
+          }
+        },
+        onSetAutoHidePad: (mode: string) => {
+          if (mode === 'dim' || mode === 'hide' || mode === 'keep') {
+            this.updateControllerQuickPref(undefined, mode as AutoHidePadMode);
+          }
+        },
         onToggleRecording: () => { this.toggleRecording(); },
+        onOpenCheats: () => {
+          this.quickMenuOpen = false;
+          this.cheatsSheetOpen = true;
+        },
         onOpenReport: () => {
           this.quickMenuOpen = false;
           this.reportSheetOpen = true;
@@ -2194,6 +2304,17 @@ struct Index {
         onRequestExit: () => {
           this.quickMenuOpen = false;
           this.confirmExit = true;
+        }
+      })
+
+      // In-game Atmosphère Cheat VM overlay
+      CheatsSheet({
+        visible: this.cheatsSheetOpen,
+        gameRoot: this.rootChosen,
+        gameTitle: this.activeGameName(),
+        onClose: () => { this.cheatsSheetOpen = false; },
+        onStateChanged: () => {
+          this.cheatsBadge = cheatsSummaryBadge(readCheatsSnapshot());
         }
       })
 

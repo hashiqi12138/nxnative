@@ -31,6 +31,7 @@ import { RemotePacksSection } from '../components/RemotePacksSection';
 import { RemoteDownloads } from '../components/RemoteDownloads';
 import { CrashRecoveryCard } from '../components/CrashRecoveryCard';
 import { ReportSheet } from '../components/ReportSheet';
+import { listCheatFiles, importCheatWithPicker } from '../common/CheatFiles';
 import { OnboardingWizard } from '../components/OnboardingWizard';
 import { badgesFor } from '../components/GameBadges';
 
@@ -87,6 +88,7 @@ struct LibraryPage {
   // ---- Saves ----
   @State saveBusy: boolean = false;
   @State saveNote: string = '';
+  @State detailCheatCount: number = 0;
   private pendingSaveUri: string = '';
   private pendingSaveTitle: string = '';
 
@@ -429,10 +431,31 @@ struct LibraryPage {
     dmhost.log(`library: openDetail ${g.titleId} (${g.name})`);
     this.detailGame = g;
     this.detailVersion = gameVersion(g.root);
+    this.detailCheatCount = listCheatFiles(g.root).length;
     this.detailVerifyNote = '';
     this.detailVerifyOk = true;
     this.detailVerifying = false;
     this.detailVisible = true;
+  }
+
+  private async importCheatForDetail(): Promise<void> {
+    const g: GameEntry | null = this.detailGame;
+    if (g === null || this.saveBusy) return;
+    const ctx = this.getUIContext().getHostContext() as common.Context | undefined;
+    if (!ctx) return;
+    this.saveBusy = true;
+    try {
+      const saved: string = await importCheatWithPicker(ctx, g.root, '');
+      if (saved.length > 0) {
+        this.detailCheatCount = listCheatFiles(g.root).length;
+        this.saveNote = `已导入金手指：${saved}（进游戏后在快捷菜单启用）`;
+        this.showToast(`已导入金手指 ${saved}`);
+      }
+    } catch (e) {
+      this.saveNote = '导入金手指失败：' + (e instanceof Error ? e.message : JSON.stringify(e));
+    } finally {
+      this.saveBusy = false;
+    }
   }
 
   private openDetailByTitle(titleId: string): void {
@@ -928,8 +951,10 @@ struct LibraryPage {
         landscape: this.landscape,
         saveBusy: this.saveBusy,
         saveNote: this.saveNote,
+        cheatCount: this.detailCheatCount,
         onExportSave: () => this.exportSave(),
         onImportSave: () => this.importSave(),
+        onImportCheat: () => this.importCheatForDetail(),
         onLaunch: () => {
           const g: GameEntry | null = this.detailGame;
           if (g === null) return;

@@ -71,6 +71,14 @@ kern_return_t vm_read_overwrite(task_t task, vm_address_t addr, vm_size_t size, 
     if (outsize) *outsize = (vm_size_t)n;
     return (vm_size_t)n == size ? KERN_SUCCESS : KERN_INVALID_ADDRESS;
 }
+// Safe guest memory write used by hle_cheats.c: fails with KERN_INVALID_ADDRESS instead of SIGSEGV on unmapped/read-only pages.
+kern_return_t vm_write(task_t task, vm_address_t addr, vm_offset_t data, mach_msg_type_number_t count) {
+    (void)task;
+    struct iovec l = {(void *)data, (size_t)count}, r = {(void *)addr, (size_t)count};
+    ssize_t n = process_vm_writev(getpid(), &l, 1, &r, 1, 0);
+    if (n < 0) return KERN_INVALID_ADDRESS;
+    return (mach_msg_type_number_t)n == count ? KERN_SUCCESS : KERN_INVALID_ADDRESS;
+}
 kern_return_t vm_allocate(task_t task, vm_address_t *addr, vm_size_t size, int flags) {
     (void)task;
     void *hint = (flags & VM_FLAGS_ANYWHERE) ? NULL : (void *)*addr;

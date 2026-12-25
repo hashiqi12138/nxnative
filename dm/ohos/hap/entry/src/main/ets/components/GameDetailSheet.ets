@@ -32,8 +32,10 @@ export struct GameDetailSheet {
   onRebuild: () => void = () => {};
   onExportSave: () => void = () => {};
   onImportSave: () => void = () => {};
+  onImportCheat: () => void = () => {};
   @Prop saveBusy: boolean = false;
   @Prop saveNote: string = '';
+  @Prop cheatCount: number = 0;
 
   @State private coverFailed: boolean = false;
   @State private showAdvanced: boolean = false;
@@ -192,6 +194,20 @@ export struct GameDetailSheet {
           .layoutWeight(1)
           .enabled(!this.saveBusy && !this.verifying)
           .onClick(() => this.onImportSave())
+      }
+      .width('100%')
+
+      Row({ space: Space.s2 }) {
+        Button(this.cheatCount > 0 ? `导入金手指 (${this.cheatCount})` : '导入金手指 (.txt)')
+          .fontSize(Font.caption)
+          .fontColor(Semantic.accent)
+          .backgroundColor(Semantic.accentSoft)
+          .border({ width: 1, color: Semantic.accent, radius: Radius.md })
+          .borderRadius(Radius.md)
+          .height(36)
+          .width('100%')
+          .enabled(!this.saveBusy && !this.verifying)
+          .onClick(() => this.onImportCheat())
       }
       .width('100%')
 

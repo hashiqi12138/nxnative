@@ -60,6 +60,7 @@ typedef struct dispatch_source {
     void *ctx;
     uint64_t start_ns, interval_ns;
     int started;
+    int cancelled;
 } *dispatch_source_t;
 static inline void dispatch_sleep_ns(uint64_t ns) {
     struct timespec ts = {(time_t)(ns / NSEC_PER_SEC), (long)(ns % NSEC_PER_SEC)};
@@ -71,12 +72,14 @@ static inline void *dispatch_timer_th(void *p) {
     uint64_t now_ns = (uint64_t)now.tv_sec * NSEC_PER_SEC + (uint64_t)now.tv_nsec;
     if (s->start_ns > now_ns) dispatch_sleep_ns(s->start_ns - now_ns);
     for (;;) {
+        if (__atomic_load_n(&s->cancelled, __ATOMIC_ACQUIRE)) break;
         if (s->fn) s->fn(s->ctx);
-        if (!s->interval_ns) break;
+        if (!s->interval_ns || __atomic_load_n(&s->cancelled, __ATOMIC_ACQUIRE)) break;
         dispatch_sleep_ns(s->interval_ns);
     }
     return NULL;
 }
+static inline void dispatch_source_cancel(dispatch_source_t s) { if (s) __atomic_store_n(&s->cancelled, 1, __ATOMIC_RELEASE); }
 static inline dispatch_source_t dispatch_source_create(const char *type, uintptr_t handle, uintptr_t mask, dispatch_queue_t q) {
     (void)type; (void)handle; (void)mask; (void)q;
     return calloc(1, sizeof(struct dispatch_source));

@@ -187,13 +187,14 @@ def test_the_optimisation_level_is_passed_through(env, monkeypatch):
 # ---- which sources are compiled ----
 
 def test_the_movie_and_cheat_sources_are_replaced_by_ohos_stubs(env, monkeypatch):
-    """dm/ohos has its own movie_avc / cheats / movie_av1; compiling both would duplicate the symbols."""
+    """dm/ohos replaces movie_avc/movie_av1 with OHOS stubs, while hle_cheats.c compiles natively (not cheats_stub_ohos.c)."""
     tmp, _sdk, out, comp = env
     run_build(monkeypatch, ['--game', 'T', '--out', str(out), '--only-compile'])
     compiled = [c[c.index('-c') + 1] for c in comp.calls if '-c' in c]
     names = [pathlib.Path(p).name for p in compiled]
     assert 'hle_movie_avc.c' not in names
-    assert 'hle_cheats.c' not in names
+    assert 'hle_cheats.c' in names
+    assert 'cheats_stub_ohos.c' not in names
     assert 'hle_movie_av1.c' not in names
     assert 'movie_avc_ohos.c' in names or 'movie_avc_stub_ohos.c' in names
 
