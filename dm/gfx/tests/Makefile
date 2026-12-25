@@ -259,7 +259,7 @@ t_builtin: t_builtin.m ../nvn/nvn_builtin.h ../nvn/host_msl.m $(MSL_H)
 	clang -O1 -g -Wall -I$(dir $(MSL_H)) -fobjc-arc -o $@ t_builtin.m ../nvn/host_msl.m -framework Metal -framework Foundation
 t_vin: t_vin.m
 	clang -O1 -g -Wall -fobjc-arc -o $@ t_vin.m -framework Metal -framework Foundation
-t_tbuf2d: t_tbuf2d.m ../nvn/nvn_tex.c ../nvn/nvn_tex.h
+t_tbuf2d: t_tbuf2d.m ../nvn/nvn_tex.c ../nvn/nvn_tex.h ../nvn/nvn_rows.h
 	clang -O1 -g -Wall -fobjc-arc -o $@ t_tbuf2d.m ../nvn/nvn_tex.c -framework Metal -framework Foundation
 t_tbuf_align: t_tbuf_align.m
 	clang -O1 -g -Wall -fobjc-arc -o $@ t_tbuf_align.m -framework Metal -framework Foundation
@@ -674,6 +674,13 @@ check_t_copy_missing: t_copy_missing
 	MTL_DEBUG_LAYER=1 ./t_copy_missing 1
 	MTL_DEBUG_LAYER=1 ./t_copy_missing 2
 	MTL_DEBUG_LAYER=1 ./t_copy_missing 3
+t_copy_view_format: $(OBJ_DIR)/t/t_copy_view_format.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_copy_view_format
+check_t_copy_view_format: t_copy_view_format
+	MTL_DEBUG_LAYER=1 ./t_copy_view_format 0
+	MTL_DEBUG_LAYER=1 ./t_copy_view_format 1
+	MTL_DEBUG_LAYER=1 ./t_copy_view_format 2
 t_initial_uncached: $(OBJ_DIR)/t/t_initial_uncached.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_initial_uncached: RUN_ENV = MTL_DEBUG_LAYER=1
@@ -1467,6 +1474,8 @@ t_mtlq2: $(OBJ_DIR)/t/t_mtlq2.m.o $(MTL_T_NOHLE_OBJ)
 .PHONY: check_t_mtlq2
 check_t_mtlq2: t_mtlq2
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 DM_NVN_SUB_MERGE=1 ./t_mtlq2
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 DM_NVN_SUB_MERGE=1 ./t_mtlq2
+	MTL_DEBUG_LAYER=1 DM_NVN_MTLQ2=0 DM_NVN_SUB_MERGE=1 ./t_mtlq2
 
 # Pre-Apple10 LDTRAM per-vertex mesh fallback: dmsh_pvm + per_vertex_prim + mdx.metal indirect grid on Metal 3 and Metal 4 (issues #3102, #4199)
 t_pv_mesh: t_pv_mesh.m ../tools/dmsh_pvm.py ../tools/dmsh_rewrite.py ../msl/mdx.metal

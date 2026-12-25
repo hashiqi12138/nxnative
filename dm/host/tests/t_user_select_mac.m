@@ -4,8 +4,13 @@
 //   1. The user selector over a floating game window: the alert rises above it and to at least the modal panel level; Select returns the chosen user's slot, Cancel cancels.
 //   2. modal_alert_run over a utility panel kept above the game window (the cheats panel's questions): the alert rises above the panel too.
 //   3. Without a window to rise above, the alert keeps AppKit's level.
-//   4. Non-ASCII UTF-8 nicknames render intact rather than in the system encoding, and truncated invalid UTF-8 falls back to empty.
+//   4. The alert opens on the display its window is on, not on the one with the keyboard focus, which is where AppKit centres it. One display is enough for this: the game window's
+//      screen is a stand-in whose visible frame is a part of the real one.
+//   5. A visible game window or utility panel attaches the alert as its child window (binding it to that window's ordering group and Space), keeps FullScreenAuxiliary and level
+//      above it, recovers even if first order-in is constrained to another display when the window is already on mainScreen, and detaches cleanly on close.
+//   6. Non-ASCII UTF-8 nicknames render intact rather than in the system encoding, and truncated invalid UTF-8 falls back to empty.
 #import "../user_select_mac.h"
+#import <objc/runtime.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -13,6 +18,21 @@
 
 static int checks, fails;
 #define CHECK(c, msg) do { checks++; if (!(c)) { fails++; fprintf(stderr, "FAIL: %s (line %d)\n", msg, __LINE__); } } while (0)
+
+// A part of the real display standing in for another one, and a window on it. Plain objects with only what modal_alert_mac.h asks of the window it opens an alert over and of that
+// window's screen, so AppKit never meets them: it has the real screen for every window it knows. A real window with a stand-in screen crashed in AppKit's layout on macOS 27.
+@interface PartScreen : NSObject
+@property NSRect visibleFrame;
+@end
+@implementation PartScreen
+@end
+@interface PlacedWindow : NSObject
+@property NSWindowLevel level;
+@property (strong) PartScreen *screen;   // nil: off every screen
+@end
+@implementation PlacedWindow
+@end
+static PartScreen *part_screen(CGFloat x, CGFloat y, CGFloat w, CGFloat h) { PartScreen *s = [PartScreen new]; s.visibleFrame = NSMakeRect(x, y, w, h); return s; }
 
 typedef struct {
     NSWindow *over;
@@ -22,6 +42,10 @@ typedef struct {
     int user_count;
     _Atomic int done;
     NSWindowLevel level;      // the alert's level while it is up
+    NSRect frame;             // and its frame
+    int parent_is_over;       // whether w.parentWindow == c->over while the alert is up
+    NSWindowCollectionBehavior behavior;   // and its collectionBehavior
+    int moved;                // how often the alert moved while it was on screen
     NSInteger result;
     char title0[128], title1[128];   // popup item titles captured while the selector is up
 } modal_case;
@@ -34,6 +58,9 @@ static void *worker(void *arg) {
             (void)x;
             NSWindow *w = NSApp.modalWindow;
             c->level = w.level;
+            c->frame = w.frame;
+            c->parent_is_over = (w.parentWindow != nil && w.parentWindow == c->over);
+            c->behavior = w.collectionBehavior;
             NSView *root = w.contentView;
             if (!root) { [NSApp stopModalWithCode:NSModalResponseAbort]; return; }   // no alert window: the check on the result fails
             // the alert's buttons are the push buttons in its window: click the one with the wanted title
@@ -78,10 +105,28 @@ static void *worker(void *arg) {
 }
 
 static void run_case(modal_case *c) {
+    __block int moved = 0;
+    id obs = [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidMoveNotification object:nil queue:nil
+                                                         usingBlock:^(NSNotification *n) { moved += ((NSWindow *)n.object).visible; }];
     pthread_t th;
     pthread_create(&th, NULL, worker, c);
     [NSApp run];
     pthread_join(th, NULL);
+    [NSNotificationCenter.defaultCenter removeObserver:obs];
+    c->moved = moved;
+}
+
+// Where an alert of this size belongs on a display: centred, a quarter of the free height above it (AppKit's own place, checked against it below)
+static int placed_in(NSRect f, NSRect vf) {
+    return NSContainsRect(vf, f) && fabs(NSMidX(f) - NSMidX(vf)) <= 1 && fabs((NSMaxY(vf) - NSMaxY(f)) - (vf.size.height - f.size.height) / 4) <= 1;
+}
+
+// AppKit constrains a panel's first order-in to the display of the process's default Space, when it has one: stand in for that display with `pull_to`
+static NSRect pull_to;
+static IMP constrain_old;
+static NSRect constrain_pulled(id w, SEL sel, NSRect r, NSScreen *screen) {
+    if (!((NSWindow *)w).visible) { r.origin = pull_to.origin; return r; }
+    return ((NSRect (*)(id, SEL, NSRect, NSScreen *))constrain_old)(w, sel, r, screen);
 }
 
 static NSWindow *offscreen(Class cls, NSWindowStyleMask style) {
@@ -124,6 +169,88 @@ int main(void) {
         modal_case plain = {.over = nil, .click_button = 1, .selector = 0};
         run_case(&plain);
         CHECK(plain.level < NSModalPanelWindowLevel && plain.result == NSAlertSecondButtonReturn, "with no window to rise above, the alert keeps AppKit's level");
+
+        // The display the alert opens on
+        CHECK(NSScreen.mainScreen != nil, "a display is needed for the checks on the alert's place");
+        NSRect all = NSScreen.mainScreen.visibleFrame;
+        CGFloat half = floor(all.size.width / 2);
+        CHECK(placed_in(plain.frame, all) && !plain.moved, "with no window, the alert is where AppKit puts it");
+        PlacedWindow *there = [PlacedWindow new], *cheats = [PlacedWindow new];
+        there.level = NSFloatingWindowLevel; cheats.level = there.level + 1;
+        there.screen = part_screen(NSMaxX(all) - half, all.origin.y, half, all.size.height);
+        cheats.screen = part_screen(all.origin.x, all.origin.y, half, all.size.height);
+
+        modal_case right = {.over = (NSWindow *)there, .click_button = 0, .selector = 1};
+        run_case(&right);
+        CHECK(placed_in(right.frame, there.screen.visibleFrame), "the user selector opens on the game window's display");
+        CHECK(!right.moved, "it is at its place from the moment it is on screen");
+        CHECK(right.level >= NSModalPanelWindowLevel && right.result == 0, "it is above the game window there, and Select works");
+
+        modal_case left = {.over = (NSWindow *)cheats, .click_button = 1, .selector = 0};
+        run_case(&left);
+        CHECK(placed_in(left.frame, cheats.screen.visibleFrame) && !left.moved, "a question from the cheats panel opens on the panel's display");
+        CHECK(left.level > cheats.level && left.result == NSAlertSecondButtonReturn, "it is above the panel there, and Cancel works");
+
+        there.screen = part_screen(all.origin.x + 40, all.origin.y + 40, 200, 90);   // smaller than any alert
+        modal_case tiny = {.over = (NSWindow *)there, .click_button = 0, .selector = 1};
+        run_case(&tiny);
+        CHECK(tiny.frame.size.width > 200 && tiny.frame.size.height > 90, "the alert is larger than this display");
+        CHECK(NSMinX(tiny.frame) == all.origin.x + 40 && NSMaxY(tiny.frame) == all.origin.y + 130, "an alert larger than the display keeps its top left corner on it");
+
+        there.screen = part_screen(all.origin.x, all.origin.y, all.size.width, all.size.height);
+        modal_case same = {.over = (NSWindow *)there, .click_button = 0, .selector = 1};
+        run_case(&same);
+        there.screen = nil;
+        modal_case nowhere = {.over = (NSWindow *)there, .click_button = 0, .selector = 1};
+        run_case(&nowhere);
+        CHECK(there.screen == nil && placed_in(nowhere.frame, all), "with the window off every screen, the alert is where AppKit puts it");
+        CHECK(NSEqualRects(same.frame, nowhere.frame), "a window on the display with the focus leaves the alert where AppKit puts it");
+        CHECK(nowhere.level > there.level && same.level > there.level, "it is above the window either way");
+
+        there.screen = part_screen(NSMaxX(all) - half, all.origin.y, half, all.size.height);
+        pull_to = cheats.screen.visibleFrame;
+        Class alert_cls = [NSAlert new].window.class;
+        SEL constrain = @selector(constrainFrameRect:toScreen:);
+        Method m = class_getInstanceMethod(alert_cls, constrain);
+        CHECK(m != NULL, "the alert's window has the method the next check replaces");
+        if (m) {
+            constrain_old = method_getImplementation(m);
+            class_replaceMethod(alert_cls, constrain, (IMP)constrain_pulled, method_getTypeEncoding(m));
+            modal_case pulled = {.over = (NSWindow *)there, .click_button = 0, .selector = 1};
+            run_case(&pulled);
+            CHECK(placed_in(pulled.frame, there.screen.visibleFrame), "an alert whose first order-in AppKit pulls to another display is put back");
+
+            // A real visible game window on mainScreen: attaches as child window (so WindowServer binds it to the window's Space), keeps FullScreenAuxiliary and
+            // level above a floating game window, puts the alert back even if first order-in pulls it toward defaultSpaceForConnection, and detaches on close.
+            NSWindow *vis = [[NSWindow alloc] initWithContentRect:NSMakeRect(all.origin.x + 20, all.origin.y + 20, 320, 180)
+                                                        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
+                                                          backing:NSBackingStoreBuffered defer:NO];
+            vis.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
+            vis.level = NSFloatingWindowLevel;
+            [vis orderFront:nil];
+            pull_to = NSMakeRect(all.origin.x + 10, all.origin.y + 10, 300, 200);
+            modal_case attached = {.over = vis, .click_button = 0, .selector = 1};
+            run_case(&attached);
+            CHECK(attached.parent_is_over, "a visible game window attaches the alert as its child window");
+            CHECK((attached.behavior & NSWindowCollectionBehaviorFullScreenAuxiliary) != 0, "an attached alert keeps FullScreenAuxiliary");
+            CHECK(attached.level > vis.level && attached.level >= NSModalPanelWindowLevel, "an attached alert stays above a floating game window");
+            CHECK(placed_in(attached.frame, vis.screen.visibleFrame), "an attached alert on mainScreen still recovers from a pulled first order-in");
+            CHECK(vis.childWindows.count == 0 && attached.result == 0, "the child alert detaches cleanly after runModal");
+
+            NSPanel *vis_panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(all.origin.x + 40, all.origin.y + 40, 240, 160)
+                                                            styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskUtilityWindow
+                                                              backing:NSBackingStoreBuffered defer:NO];
+            vis_panel.floatingPanel = YES; vis_panel.level = vis.level + 1;
+            [vis_panel orderFront:nil];
+            modal_case attached_panel = {.over = vis_panel, .click_button = 1, .selector = 0};
+            run_case(&attached_panel);
+            CHECK(attached_panel.parent_is_over && attached_panel.level > vis_panel.level, "a visible utility panel attaches the alert and keeps it above the panel");
+            CHECK(vis_panel.childWindows.count == 0 && attached_panel.result == NSAlertSecondButtonReturn, "the panel child alert detaches cleanly and returns Cancel");
+            [vis_panel orderOut:nil];
+            [vis orderOut:nil];
+
+            class_replaceMethod(alert_cls, constrain, constrain_old, method_getTypeEncoding(m));
+        }
 
         // UTF-8 Japanese nickname and truncated mid-character UTF-8 fallback (PR #4292)
         const front_user utf8_users[2] = {

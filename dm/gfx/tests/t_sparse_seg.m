@@ -161,18 +161,23 @@ int main(void) { @autoreleasepool {
         CHECK("seg1 remains unmaterialized after interior direct lookup", i1_mid >= 0 && !g_pools[i1_mid].buf && !g_pools[i1_mid].res);
         os_unfair_lock_unlock(&g_mu);
         const uint32_t *gmw = (const uint32_t *)gmt;
-        uint32_t v0 = gmw[DMSH_GMEM_RADIX_WORD + ((va >> 39) & 511u)];
-        v0 = v0 ? gmw[v0 + ((va >> 30) & 511u)] : 0;
-        v0 = v0 ? gmw[v0 + ((va >> 21) & 511u)] : 0;
+        const uint32_t *hdr = gmw + DMSH_GMEM_HDR_WORD;
+        uint64_t l1_base = (uint64_t)hdr[2] | ((uint64_t)hdr[3] << 32);
+        uint64_t l1_span = (uint64_t)hdr[4] | ((uint64_t)hdr[5] << 32);
+        uint32_t l1_off = hdr[6];
+        uint64_t l2_gpu = (uint64_t)hdr[7] | ((uint64_t)hdr[8] << 32);
+        uint64_t l2_off = (l2_gpu - gm.gpuAddress) / sizeof(uint32_t);
         uint64_t a2 = va + SEG;
-        uint32_t v2 = gmw[DMSH_GMEM_RADIX_WORD + ((a2 >> 39) & 511u)];
-        v2 = v2 ? gmw[v2 + ((a2 >> 30) & 511u)] : 0;
-        v2 = v2 ? gmw[v2 + ((a2 >> 21) & 511u)] : 0;
+        uint32_t blk0 = (va - l1_base < l1_span) ? gmw[l1_off + ((va - l1_base) >> 20)] : 0u;
+        uint32_t blk2 = (a2 - l1_base < l1_span) ? gmw[l1_off + ((a2 - l1_base) >> 20)] : 0u;
+        const uint32_t *lf0 = gmw + l2_off + (((size_t)blk0 << 8) | ((va >> 12) & 255u)) * 4u;
+        const uint32_t *lf2 = gmw + l2_off + (((size_t)blk2 << 8) | ((a2 >> 12) & 255u)) * 4u;
+        unsigned e0 = blk0 ? (lf0[3] >> 16) : 0u, e2 = blk2 ? (lf2[3] >> 16) : 0u;
         uint64_t r0[2] = {0, 0}, r2[2] = {0, 0};
-        if (v0 & 0x80000000u) memcpy(r0, gmt + (size_t)(v0 & (DMSH_GMEM_MAP_ENTRIES - 1)) * DMSH_GMEM_MAP_ENTRY, sizeof r0);
-        if (v2 & 0x80000000u) memcpy(r2, gmt + (size_t)(v2 & (DMSH_GMEM_MAP_ENTRIES - 1)) * DMSH_GMEM_MAP_ENTRY, sizeof r2);
-        CHECK("4 MiB aligned segments and interior REACH_SPAN resolve directly at L2 radix leaves",
-              (v0 & 0x80000000u) && (v2 & 0x80000000u) && r0[0] <= va && va < r0[1] && r2[0] <= a2 && a2 < r2[1]);
+        if (e0) memcpy(r0, gmt + (size_t)e0 * DMSH_GMEM_MAP_ENTRY, sizeof r0);
+        if (e2) memcpy(r2, gmt + (size_t)e2 * DMSH_GMEM_MAP_ENTRY, sizeof r2);
+        CHECK("4 MiB aligned segments and interior REACH_SPAN resolve via unified L1/L2 leaves",
+              hdr[9] == 0u && e0 && e2 && r0[0] <= va && va < r0[1] && r2[0] <= a2 && a2 < r2[1]);
 
         // Unmapping seg1 invalidates overlapping REACH_SPAN while preserving seg0 and seg2
         CHECK("unmap seg1", map_req1(&virt, NULL, SEG, 0, SEG));
@@ -190,36 +195,55 @@ int main(void) { @autoreleasepool {
         munmap(p0m, SEG); munmap(p1m, SEG); munmap(p2m, SEG);
     }
 
-    // 3. Pure block-linear texture sparse segments excluded from gmem_map, late reclaim, and immediate re-admission
+    // 3. Pure block-linear texture sparse segments excluded from gmem_map only when fully covered (vrange_covers),
+    // late reclaim, partial-coverage retention (#4035), and immediate re-admission
     {
-        uint8_t *p0m = pages(SEG), *p1m = pages(SEG), *p2m = pages(SEG);
-        pool_t p0, p1, p2, virt;
+        uint8_t *p0m = pages(SEG), *p1m = pages(SEG), *p2m = pages(SEG), *p3m = pages(SEG);
+        pool_t p0, p1, p2, p3, virt;
         pool_init_sz(&p0, p0m, SEG, PHYS);
         pool_init_sz(&p1, p1m, SEG, PHYS);
         pool_init_sz(&p2, p2m, SEG, PHYS);
+        pool_init_sz(&p3, p3m, SEG, PHYS);
         pool_init_sz(&virt, NULL, 64 * MB, VIRT_GPU);
         uint64_t va = (uint64_t)h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&virt);
-        CHECK("map seg0..2 for texture filter test", map_req1(&virt, &p0, 0, 0, SEG) && map_req1(&virt, &p1, SEG, 0, SEG) && map_req1(&virt, &p2, 2 * SEG, 0, SEG));
+        CHECK("map seg0..3 for texture filter test",
+              map_req1(&virt, &p0, 0, 0, SEG) && map_req1(&virt, &p1, SEG, 0, SEG) &&
+              map_req1(&virt, &p2, 2 * SEG, 0, SEG) && map_req1(&virt, &p3, 3 * SEG, 0, SEG));
 
-        // Block-linear texture created in seg0 BEFORE gmem_map: seg0 never wired!
-        NVNtextureBuilder tb; NVNtexture t0, t1, t2;
+        // Full-segment (4 MiB = 1024x1024 RGBA8) block-linear texture in seg0 BEFORE gmem_map: seg0 never wired!
+        // Partial-segment (1 MiB = 512x512 RGBA8) block-linear texture in seg3 BEFORE gmem_map: seg3 MUST stay admitted (#4035)!
+        NVNtextureBuilder tb, tb_part; NVNtexture t0, t1, t2, t3, t1_part;
         h_nvnTextureBuilderSetDefaults(&tb);
         h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D);
-        h_nvnTextureBuilderSetWidth(&tb, 512); h_nvnTextureBuilderSetHeight(&tb, 512);
-        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
+        h_nvnTextureBuilderSetWidth(&tb, 1024); h_nvnTextureBuilderSetHeight(&tb, 1024);
+        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);   // 1024x1024 RGBA8 block-linear = exactly 4 MiB (SEG)
         h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&virt, 0);
-        CHECK("init block-linear tex in seg0", h_nvnTextureInitialize(&t0, &tb));
-        CHECK("seg0 excluded from gmem_map while empty seg1 is admitted", !in_table(va + 4096) && in_table(va + SEG + 4096));
+        CHECK("init full-segment block-linear tex in seg0", h_nvnTextureInitialize(&t0, &tb));
+        h_nvnTextureBuilderSetDefaults(&tb_part);
+        h_nvnTextureBuilderSetTarget(&tb_part, NVN_TEXTURE_TARGET_2D);
+        h_nvnTextureBuilderSetWidth(&tb_part, 512); h_nvnTextureBuilderSetHeight(&tb_part, 512);
+        h_nvnTextureBuilderSetFormat(&tb_part, NVN_FORMAT_RGBA8);   // 512x512 RGBA8 block-linear = 1 MiB (partial SEG)
+        h_nvnTextureBuilderSetStorage(&tb_part, (NVNmemoryPool *)&virt, 3 * SEG);
+        CHECK("init partial-segment block-linear tex in seg3", h_nvnTextureInitialize(&t3, &tb_part));
+        CHECK("fully-covered seg0 excluded from gmem_map while empty seg1 and partially-covered seg3 are admitted",
+              !in_table(va + 4096) && in_table(va + SEG + 4096) && in_table(va + 3 * SEG + 2 * MB));
         os_unfair_lock_lock(&g_mu);
-        int i0 = pool_peek(va), i1 = pool_peek(va + SEG);
+        int i0 = pool_peek(va), i1 = pool_peek(va + SEG), i3 = pool_peek(va + 3 * SEG);
         CHECK("seg0 never materialized or made resident", i0 >= 0 && !g_pools[i0].buf && !g_pools[i0].res && g_pools[i0].gmem_skip);
         CHECK("empty seg1 was wired by gmem_map", i1 >= 0 && g_pools[i1].buf && g_pools[i1].res);
+        CHECK("partially-covered seg3 stays wired in gmem_map", i3 >= 0 && g_pools[i3].buf && g_pools[i3].res && !g_pools[i3].gmem_skip);
         os_unfair_lock_unlock(&g_mu);
 
-        // Late texture init on already-wired seg1 reclaims its gmem_map-only buffer
+        // Late partial texture init on already-wired seg1 must NOT reclaim seg1 (#4035)
+        h_nvnTextureBuilderSetStorage(&tb_part, (NVNmemoryPool *)&virt, SEG);
+        CHECK("init partial block-linear tex in already-wired seg1", h_nvnTextureInitialize(&t1_part, &tb_part));
+        CHECK("partial texture leaves already-wired seg1 in gmem_map", in_table(va + SEG + 2 * MB));
+        h_nvnTextureFinalize(&t1_part);
+
+        // Late full-segment texture init on already-wired seg1 reclaims its gmem_map-only buffer
         h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&virt, SEG);
-        CHECK("init block-linear tex in already-wired seg1", h_nvnTextureInitialize(&t1, &tb));
-        CHECK("seg1 removed from gmem_map on late texture init", !in_table(va + SEG + 4096));
+        CHECK("init full-segment block-linear tex in already-wired seg1", h_nvnTextureInitialize(&t1, &tb));
+        CHECK("seg1 removed from gmem_map on late full-segment texture init", !in_table(va + SEG + 4096));
         os_unfair_lock_lock(&g_mu);
         i1 = pool_peek(va + SEG);
         CHECK("seg1 buffer defer-reclaimed", i1 >= 0 && !g_pools[i1].buf && !g_pools[i1].res && g_pools[i1].gmem_skip);
@@ -230,9 +254,9 @@ int main(void) { @autoreleasepool {
         CHECK("init NVNbuffer in seg0", h_nvnBufferInitialize(&b0, (const NVNbufferBuilder *)&bb));
         CHECK("NVNbuffer re-admits seg0 to gmem_map", in_table(va + 4096));
 
-        // Finalizing texture in seg2 immediately re-admits seg2 to gmem_map
+        // Finalizing full-segment texture in seg2 immediately re-admits seg2 to gmem_map
         h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&virt, 2 * SEG);
-        CHECK("init block-linear tex in seg2", h_nvnTextureInitialize(&t2, &tb));
+        CHECK("init full-segment block-linear tex in seg2", h_nvnTextureInitialize(&t2, &tb));
         CHECK("seg2 excluded from gmem_map while tex2 lives", !in_table(va + 2 * SEG + 4096));
         h_nvnTextureFinalize(&t2);
         CHECK("finalizing tex2 re-admits seg2 to gmem_map", in_table(va + 2 * SEG + 4096));
@@ -240,6 +264,7 @@ int main(void) { @autoreleasepool {
         h_nvnBufferFinalize(&b0);
         h_nvnTextureFinalize(&t0);
         h_nvnTextureFinalize(&t1);
+        h_nvnTextureFinalize(&t3);
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt);
         // Verify mtl_pool_unaddress cleaned g_addr
         os_unfair_lock_lock(&g_mu);
@@ -248,8 +273,9 @@ int main(void) { @autoreleasepool {
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p0);
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p1);
         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p2);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p3);
         mtl_drain();
-        munmap(p0m, SEG); munmap(p1m, SEG); munmap(p2m, SEG);
+        munmap(p0m, SEG); munmap(p1m, SEG); munmap(p2m, SEG); munmap(p3m, SEG);
     }
 
     // 4. Residency-budget-triggered trimming (res_budget_pressure + pkg_sweep + mem_trim)
@@ -306,6 +332,7 @@ int main(void) { @autoreleasepool {
         CHECK("budget-triggered mem_trim is rate-limited", atomic_load(&g_mp_trims) == tr1);
 
         // Escalating from 86% (bp==2 warn) to 93% (bp==3 critical) fires immediately without waiting PKG_SWEEP_DS,
+        // oscillating across 85% (86% -> 80% -> 86%) does not bypass PKG_SWEEP_DS, dropping below 75% resets hysteresis,
         // and sustained critical re-trims after BUDGET_TRIM_CRIT_DS (1 s)
         g_budget_trim_last = 0; g_budget_trim_lv = 0;
         g_tu_now += 200;
@@ -313,13 +340,27 @@ int main(void) { @autoreleasepool {
         uint64_t trw = atomic_load(&g_mp_trims);
         mtl_sub_begin(); finish();
         CHECK("86% residency budget triggers warn mem_trim", atomic_load(&g_mp_trims) == trw + 1 && g_budget_trim_lv == 2);
-        g_tu_now += 2;   // 0.2 s later (< PKG_SWEEP_DS)
+        g_tu_now += 2;   // 0.2 s later: dip to 80% (bp==1) and bounce back to 86% (bp==2) must NOT re-trim
+        atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 80ull);
+        mtl_sub_begin(); finish();
+        atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 86ull);
+        mtl_sub_begin(); finish();
+        CHECK("86%->80%->86% oscillation respects PKG_SWEEP_DS hysteresis", atomic_load(&g_mp_trims) == trw + 1 && g_budget_trim_lv == 2);
+        defer_drain(); res_commit();
         atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 93ull);
         mtl_sub_begin(); finish();
         CHECK("86%->93% escalation triggers critical mem_trim immediately", atomic_load(&g_mp_trims) == trw + 2 && g_budget_trim_lv == 3);
         g_tu_now += BUDGET_TRIM_CRIT_DS;
+        atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 93ull);
         mtl_sub_begin(); finish();
         CHECK("sustained 93% critical mem_trim re-runs after BUDGET_TRIM_CRIT_DS", atomic_load(&g_mp_trims) == trw + 3);
+        atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 70ull);
+        mtl_sub_begin(); finish();
+        CHECK("dropping below 75% resets budget trim hysteresis", g_budget_trim_lv == 0);
+        g_tu_now += 2;
+        atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 86ull);
+        mtl_sub_begin(); finish();
+        CHECK("re-entering 86% after <75% triggers warn mem_trim again", atomic_load(&g_mp_trims) == trw + 4 && g_budget_trim_lv == 2);
 
         atomic_store(&g_res_alloc_bytes, saved_res);
         mp_census_drain();
@@ -519,28 +560,35 @@ int main(void) { @autoreleasepool {
         h_nvnBufferFinalize(&b_span);
         CHECK("cross-segment NVNbuffer finalize keeps g_pool_gen unchanged", atomic_load(&g_pool_gen) == pgen1);
 
-        // Two textures in the same skipped 4 MiB segment: finalizing the first must NOT clear gmem_skip or bump g_pool_gen; finalizing the second MUST
-        NVNtextureBuilder tb; NVNtexture tx0, tx1;
+        // Full-coverage multi-texture skip test on seg2:
+        // - two contiguous 2 MiB textures (tx0 + tx1) plus a redundant overlapping 2 MiB texture (tx2) cover all 4 MiB;
+        // - finalizing redundant tx2 must NOT clear gmem_skip or bump g_pool_gen (full coverage remains);
+        // - finalizing tx0 uncovers [0, 2 MiB) and MUST immediately clear gmem_skip and bump g_pool_gen even while tx1 lives.
+        NVNtextureBuilder tb; NVNtexture tx0, tx1, tx2;
         uint8_t *p2m = pages(SEG); pool_t p2; pool_init_sz(&p2, p2m, SEG, PHYS);
         CHECK("map seg2 for multi-texture skip test", map_req1(&virt, &p2, 2 * SEG, 0, SEG));
         h_nvnTextureBuilderSetDefaults(&tb);
         h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D);
-        h_nvnTextureBuilderSetWidth(&tb, 512); h_nvnTextureBuilderSetHeight(&tb, 512);
-        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
+        h_nvnTextureBuilderSetWidth(&tb, 1024); h_nvnTextureBuilderSetHeight(&tb, 512);
+        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);   // 1024x512 RGBA8 block-linear = 2 MiB
         h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&virt, 2 * SEG);
-        CHECK("init tx0 in seg2", h_nvnTextureInitialize(&tx0, &tb));
+        CHECK("init tx0 (first 2 MiB) in seg2", h_nvnTextureInitialize(&tx0, &tb));
+        CHECK("half-covered seg2 stays in gmem_map", in_table(va + 2 * SEG + 2 * MB + 4096));
         h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&virt, 2 * SEG + 2 * MB);
-        CHECK("init tx1 in seg2", h_nvnTextureInitialize(&tx1, &tb));
-        CHECK("seg2 excluded from gmem_map with two live textures", !in_table(va + 2 * SEG + 4096));
+        CHECK("init tx1 (second 2 MiB) in seg2", h_nvnTextureInitialize(&tx1, &tb));
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&virt, 2 * SEG);
+        CHECK("init redundant overlapping tx2 in seg2", h_nvnTextureInitialize(&tx2, &tb));
+        CHECK("seg2 excluded from gmem_map when full 4 MiB covered", !in_table(va + 2 * SEG + 4096));
         uint64_t pgen_tex = atomic_load(&g_pool_gen);
         id<MTLBuffer> gm_tex = gmem_map();
-        h_nvnTextureFinalize(&tx0);
+        h_nvnTextureFinalize(&tx2);
         os_unfair_lock_lock(&g_mu);
         int i2 = pool_peek(va + 2 * SEG);
-        CHECK("finalizing non-last texture keeps seg2 gmem_skip and g_pool_gen unchanged", i2 >= 0 && g_pools[i2].gmem_skip && atomic_load(&g_pool_gen) == pgen_tex && gmem_map() == gm_tex);
+        CHECK("finalizing redundant texture keeps seg2 gmem_skip and g_pool_gen unchanged", i2 >= 0 && g_pools[i2].gmem_skip && atomic_load(&g_pool_gen) == pgen_tex && gmem_map() == gm_tex);
         os_unfair_lock_unlock(&g_mu);
+        h_nvnTextureFinalize(&tx0);
+        CHECK("finalizing texture that uncovers half of seg2 clears gmem_skip and bumps g_pool_gen", atomic_load(&g_pool_gen) != pgen_tex && in_table(va + 2 * SEG + 4096));
         h_nvnTextureFinalize(&tx1);
-        CHECK("finalizing last texture clears seg2 gmem_skip and bumps g_pool_gen", atomic_load(&g_pool_gen) != pgen_tex && in_table(va + 2 * SEG + 4096));
 
         // Direct unit checks on 4 MiB cell-indexed vrange_tab (single-cell, multi-cell, large > 256 MiB, update, find_max, drop_range, drop_pool)
         vrange_tab vt = {.map = {.klen = 8}, .cells = {.klen = 8}};

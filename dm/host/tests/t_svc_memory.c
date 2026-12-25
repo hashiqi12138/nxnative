@@ -79,6 +79,7 @@ int dm_sdk_ounce(void) {
 #endif
 }
 void guest_clock_read_wait(void) {}
+void dm_clock_poll(uint64_t site, const uint64_t *regs) { (void)site; (void)regs; }
 uint64_t guest_ns(void) { return 0; }
 uint64_t guest_ticks(void) { return 0; }
 uint64_t dm_entropy64(void) { return 0; }
@@ -677,6 +678,54 @@ static void file_rule(void) {
     setenv("DM_GUEST_FILE_HOST", "1G", 1); assert(guest_host_margin(pool9) == G);
     setenv("DM_GUEST_FILE_HOST", "0", 1); assert(!guest_host_margin(pool9));
     unsetenv("DM_GUEST_FILE_HOST");
+
+    // Sound O(1) dirty upper bound: min(opened, hw.memsize), falling back to opened when memsize is 0.
+    assert(guest_file_dirty_upper(15 * G, 8 * G) == 8 * G);
+    assert(guest_file_dirty_upper(5 * G, 8 * G) == 5 * G);
+    assert(guest_file_dirty_upper(15 * G, 0) == 15 * G);
+
+    // mincore trigger: skip when avail >= min_free + upper + 2 GiB (or min_free == 0 / avail < 0); run when tight.
+    const uint64_t min_free = 2 * G, upper8 = 8 * G;
+    assert(!guest_file_need_mincore((double)(12 * G), min_free, upper8));
+    assert(guest_file_need_mincore((double)(12 * G - 4096), min_free, upper8));
+    assert(!guest_file_need_mincore(1.0 * (double)G, 0, upper8));
+    assert(!guest_file_need_mincore(-1.0, min_free, upper8));
+
+    // Reserve calculation: when mincore ran, a 0 dirty count stays 0 (never falls back to upper and triggers exit 87);
+    // when mincore failed (< 0), it falls back to 0; when mincore was skipped, it uses the live upper bound.
+    assert(guest_file_need_bytes(1, 0.0, upper8) == 0.0);
+    assert(guest_file_need_bytes(1, 512.0 * (double)M, upper8) == 512.0 * (double)M);
+    assert(guest_file_need_bytes(1, -1.0, upper8) == 0.0);
+    assert(guest_file_need_bytes(0, 0.0, upper8) == (double)upper8);
+    assert(guest_file_need_bytes(0, 128.0 * (double)M, upper8) == (double)upper8);
+
+    // Chunked multi-slice (> 16 MiB) guest_file_mincore_range: exact dirty-page count across slice boundaries + msync reset.
+    {
+        size_t pg = (size_t)getpagesize();
+        size_t span = (size_t)GF_MINCORE_SLICE_BYTES + 4 * M;   // 20 MiB -> forces >= 2 slices with sched_yield()
+        char tmpl[] = "/tmp/t_svc_mincore.XXXXXX";
+        int mfd = mkstemp(tmpl);
+        assert(mfd >= 0 && !unlink(tmpl) && !ftruncate(mfd, (off_t)span));
+        uint8_t *fm = mmap(NULL, span, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+        assert(fm != MAP_FAILED);
+
+        size_t dirty0 = 0;
+        assert(!guest_file_mincore_range(fm, span, pg, &dirty0) && dirty0 == 0);
+        // Wire the 4 pages before dirtying them so background OS sync/pageout cannot flush them and clear MINCORE_MODIFIED mid-scan.
+        const size_t offs[4] = {0, (size_t)GF_MINCORE_SLICE_BYTES - pg, (size_t)GF_MINCORE_SLICE_BYTES, span - pg};
+        for (int i = 0; i < 4; i++) {
+            assert(!mlock(fm + offs[i], pg));
+            fm[offs[i]] = (uint8_t)(0x11 * (i + 1));
+        }
+        size_t dirty1 = 0;
+        assert(!guest_file_mincore_range(fm, span, pg, &dirty1) && dirty1 == 4);
+        for (int i = 0; i < 4; i++) assert(!munlock(fm + offs[i], pg));
+        assert(!msync(fm, span, MS_SYNC));
+        size_t dirty2 = 0;
+        assert(!guest_file_mincore_range(fm, span, pg, &dirty2) && dirty2 == 0);
+        assert(!munmap(fm, span));
+        close(mfd);
+    }
 }
 // With the guest in files, what the game gives back in the alias region is punched out by the sweep once it has stayed given back over a whole sweep interval: a page mapped again in between keeps
 // its blocks, the rest give theirs back and read 0 when mapped again
@@ -763,14 +812,21 @@ static void file_bss(void) {
     // Fresh sparse file reads all zero (previous anonymous byte 0x33 is replaced).
     assert(bss[0] == 0 && bss[bss_len - 1] == 0);
 
-    // Touch pages in the first and last chunks: guest_file_dirty counts them and msync allocates file blocks.
-    double d0 = guest_file_dirty(NULL, pg);
-    assert(d0 >= 0);
+    // Touch pages in the first and last chunks: guest_file_bss_dirty and guest_file_dirty count them and msync allocates file blocks.
+    // Wire the 2 touched pages while checking dirty counts so background OS sync/pageout cannot flush them mid-scan, and check .bss directly
+    // so concurrent flushing or sweeping of earlier g_as dirty pages cannot mask the +2-page delta.
+    size_t bss_dirty0 = 0;
+    assert(!guest_file_bss_dirty(pg, &bss_dirty0) && bss_dirty0 == 0);
+    assert(!mlock(bss, pg) && !mlock(bss + bss_len - pg, pg));
     memset(bss, 0x5a, pg);
     memset(bss + bss_len - pg, 0xa5, pg);
-    double d1 = guest_file_dirty(NULL, pg);
-    assert(d1 >= d0 + 2.0 * pg);
+    size_t bss_dirty1 = 0;
+    assert(!guest_file_bss_dirty(pg, &bss_dirty1) && bss_dirty1 == 2);
+    assert(guest_file_dirty(pg) >= 2.0 * pg);
+    assert(!munlock(bss, pg) && !munlock(bss + bss_len - pg, pg));
     assert(!msync(bss, pg, MS_SYNC) && !msync(bss + bss_len - pg, pg, MS_SYNC));
+    size_t bss_dirty2 = 0;
+    assert(!guest_file_bss_dirty(pg, &bss_dirty2) && bss_dirty2 == 0);
     double bss_blocks = 0;
     for (int k = 0; k < g_gf_bss[0].nfds; k++) {
         struct stat st;
