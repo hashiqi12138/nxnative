@@ -1,9 +1,7 @@
-# Unpacking (Unity 2019.4.34f1 IL2CPP with Wwise on SDK 13.3.2, update 2.01 = v327680). Started from the NSP script's provisional profile (dm/games/profile_guess.py); checked by hand
-# against the survey on 2026-10-26: the modules (subsdk0 is the SDK's movie library, the Humble Games logo intro is an H.264 MP4; sdk and subsdk0 are Bayonetta 3's builds), the 5 GB
-# guest layout of a game with virtual address memory whose nninitStartup hands pool - used to StandardAllocator as one address region (sdk_patches.py cuts the node area and the 1 GB
-# region alignment on its sdk build, or Unity's own regions ran out), the 16 MB system resource from the NPDM. Its shaders are the Unity 2019.4 Shader and ComputeShader objects in
-# Data/*.assets and Data/Resources, which carry no type trees (unityfs.py has the 2019.4 layouts). On Android it plays with these keys (android.tsv)
+# Game profile of Unpacking (Switch, update 2.01 = v327680).
 # Format: see dm/games/README.md
+# Unity 2019.4.34f1 (IL2CPP) with Wwise, SDK 13.3.2, NVN API 55.15; subsdk0 is NintendoSDK_movie.
+# Shaders: 3,948 stages (1,947 vertex, 1,945 pixel, 55 compute, 1 geometry; 3,937 under Data/ and 11 GLSLC outputs in main).
 
 # ---- Identity ----
 title_id	0100701015846000
@@ -20,20 +18,24 @@ package	v327680
 shader_versions	v327680
 
 # ---- Files ----
-# every module main imports from
+# load order as on Horizon: main, subsdk*, sdk (subsdk0 = NintendoSDK_movie)
 modules	main subsdk0 sdk
 romfs_marker	Data/StreamingAssets/Audio/GeneratedSoundBanks/Switch/Main_SoundBank.bnk
 zip_store	.assets:.bnk:.dat:.ress:.txt:.wem:.xml:.metallib
 
 # ---- Memory ----
-# the NPDM declares 16 MB of system resource (virtual address memory) and main sets a heap: a 5 GB block with a large alias region; the heap check sizes the heap region from the heap the game asks for
+# The NPDM declares 16 MB of system resource (virtual address memory). nninitStartup reserves 3.14 GB for StandardAllocator at alias +0.06 GB;
+# in the 1997 room on Mac with DM_ALIAS_SIZE=0x118000000 (4.38 GB), reservations peak at alias +3.75 GB (0.75 GB mapped), so no stdalloc_cap is needed.
 mem_reserve	0x140000000
 mem_alias	0x118000000
 mem_stack	0x10000000
 app_pool	0xCD500000
-# the NPDM declares 16 MB of system resource
 sys_resource	0x1000000
 
 # ---- Shader split ----
 shader_groups	/Data/=data
 shader_note	Unpacking shaders
+
+# ---- Graphics ----
+# The game calls nvnDeviceSetDepthMode with near = 0 during NVN initialization; pipeline bases built ahead of it use that mode.
+depth_mode	zero

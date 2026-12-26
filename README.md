@@ -26,6 +26,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Donkey Kong Bananza](dm/games/040074A01BF12000/README.md)
 - [DYNASTY WARRIORS: ORIGINS](dm/games/0400617024E42000/README.md) — opening cutscene and playable village sequence tested with the Mac development build
 - [EA SPORTS FC 26](dm/games/0400C460219B2000/README.md)
+- [EA SPORTS FC 27](dm/games/0400CE0025D42000/README.md) — opening, 3D menus and Kick Off Classic Match tested with the Mac development build
 - [eFootball Kick-Off!](dm/games/0400984020BE8000/README.md)
 - [ELDEN RING Tarnished Edition](dm/games/0400F5802371E000/README.md)
 - [Fallout 4 Anniversary Edition](dm/games/0400B7A02454A000/README.md) — character-creation mirror and opening Sanctuary Hills tested with the Mac development build
@@ -87,6 +88,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [The Legend of Zelda: Ocarina of Time](dm/games/0400486024DEC000/README.md)
 - [The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition](dm/games/0400F2C0115B6001/README.md)
 - [The Witcher 3: Wild Hunt – Nintendo Switch 2 Edition](dm/games/040012F028BC2000/README.md)
+- [Wo Long Fallen Dynasty Complete Edition](dm/games/04009360204A8000/README.md) — opening movies, character creation and Village of Calamity tested with the Mac development build
 - [Xenoblade Chronicles: Definitive Edition – Nintendo Switch 2 Edition](dm/games/0400FF500E34A001/README.md)
 - [Xenoblade Chronicles 2 – Nintendo Switch 2 Edition](dm/games/0400E95004038001/README.md)
 - [Xenoblade Chronicles 3 – Nintendo Switch 2 Edition](dm/games/040074F013262001/README.md)
