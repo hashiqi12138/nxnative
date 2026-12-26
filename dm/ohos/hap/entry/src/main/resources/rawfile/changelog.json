@@ -1,9 +1,16 @@
 {
   "releases": [
     {
-      "version": "Unreleased",
+      "version": "v0.8.5",
       "date": "2026-12-26",
       "sections": [
+        {
+          "key": "feat",
+          "title": "新特性",
+          "items": [
+            "[ohos] add OH_VideoDecoder H.264, Smash fixes, and sync upstream"
+          ]
+        },
         {
           "key": "docs",
           "title": "文档与验证",
@@ -15,6 +22,8 @@
           "key": "other",
           "title": "工程与维护",
           "items": [
+            "[scripts] update test_load_game_module_real for upstream game.py",
+            "docs,feat: add SSBU verification, update gallery/README, and bump nxnative",
             "host/mem: recount stale disk counts before stopping guest-file runs",
             "host/hid: drop unused Joy-Con latches and hold Joy-Cons behind web pages (PR #4499)",
             "host/save_sync: retire used cloud-save choice across execve and gate on conflicts",
