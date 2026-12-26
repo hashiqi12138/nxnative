@@ -29,8 +29,8 @@ export struct PadEditBar {
       Button('−')
         .fontSize(Font.caption)
         .fontColor(TextToken.primary)
-        .backgroundColor(Bg.card)
-        .borderRadius(Radius.sm)
+        .backgroundColor('rgba(255,255,255,0.09)')
+        .borderRadius(Radius.full)
         .width(26)
         .height(26)
         .padding(0)
@@ -44,8 +44,8 @@ export struct PadEditBar {
       Button('+')
         .fontSize(Font.caption)
         .fontColor(TextToken.primary)
-        .backgroundColor(Bg.card)
-        .borderRadius(Radius.sm)
+        .backgroundColor('rgba(255,255,255,0.09)')
+        .borderRadius(Radius.full)
         .width(26)
         .height(26)
         .padding(0)
@@ -56,54 +56,60 @@ export struct PadEditBar {
 
   build() {
     if (this.visible) {
-      Column({ space: 4 }) {
-        Row({ space: Space.s3 }) {
-          this.miniStepper('透明', `${Math.round(this.padOpacity * 100)}%`,
-            () => this.onOpacityDelta(-0.1), () => this.onOpacityDelta(0.1))
-          this.miniStepper('大小', `${this.padScale.toFixed(2)}×`,
-            () => this.onScaleDelta(-0.05), () => this.onScaleDelta(0.05))
-          this.miniStepper('死区', `${Math.round(this.stickDeadzone * 100)}%`,
-            () => this.onDeadzoneDelta(-0.02), () => this.onDeadzoneDelta(0.02))
+      Column() {
+        Column({ space: 4 }) {
+          Row({ space: Space.s3 }) {
+            this.miniStepper('透明', `${Math.round(this.padOpacity * 100)}%`,
+              () => this.onOpacityDelta(-0.1), () => this.onOpacityDelta(0.1))
+            this.miniStepper('大小', `${this.padScale.toFixed(2)}×`,
+              () => this.onScaleDelta(-0.05), () => this.onScaleDelta(0.05))
+            this.miniStepper('死区', `${Math.round(this.stickDeadzone * 100)}%`,
+              () => this.onDeadzoneDelta(-0.02), () => this.onDeadzoneDelta(0.02))
 
-          Button('重置')
-            .fontSize(Font.caption)
-            .fontColor(TextToken.secondary)
-            .backgroundColor(Bg.card)
-            .border({ width: 1, color: Surface.hairlineSoft, radius: Radius.full })
-            .borderRadius(Radius.full)
-            .height(28)
-            .padding({ left: 10, right: 10 })
-            .onClick(() => this.onReset())
+            Button('重置')
+              .fontSize(Font.caption)
+              .fontColor(TextToken.secondary)
+              .backgroundColor('rgba(255,255,255,0.08)')
+              .border({ width: 1, color: 'rgba(255,255,255,0.14)', radius: Radius.full })
+              .borderRadius(Radius.full)
+              .height(28)
+              .padding({ left: 10, right: 10 })
+              .onClick(() => this.onReset())
 
-          Button('完成')
-            .fontSize(Font.caption)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(TextToken.inverse)
-            .backgroundColor(Semantic.accent)
-            .borderRadius(Radius.full)
-            .height(28)
-            .padding({ left: 14, right: 14 })
-            .onClick(() => this.onDone())
-        }
-        .padding({ left: Space.s4, right: Space.s4, top: 8, bottom: 8 })
-        .backgroundColor(Surface.glassDark)
-        .backgroundBlurStyle(BlurStyle.Thick, { colorMode: ThemeColorMode.DARK })
-        .borderRadius(Radius.full)
-        .border({ width: 1, color: Surface.hairlineTop, radius: Radius.full })
-        .shadow({ radius: 20, color: 'rgba(0,0,0,0.50)', offsetX: 0, offsetY: 6 })
-
-        Text(this.activeZoneLabel.length > 0
-          ? `正在调整：${this.activeZoneLabel} · 拖动移动 / 双指捏合缩放`
-          : '拖动虚拟按键移动位置 · 双指捏合调整大小')
-          .fontSize(Font.micro)
-          .fontColor(TextToken.secondary)
-          .padding({ left: 10, right: 10, top: 2, bottom: 2 })
-          .backgroundColor(Surface.pillBg)
+            Button('完成')
+              .fontSize(Font.caption)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#05070B')
+              .backgroundColor('#F8FAFC')
+              .borderRadius(Radius.full)
+              .height(28)
+              .padding({ left: 14, right: 14 })
+              .onClick(() => this.onDone())
+          }
+          .padding({ left: Space.s4, right: Space.s4, top: 8, bottom: 8 })
+          .backgroundColor(Surface.glassDark)
+          .backgroundBlurStyle(BlurStyle.Thick, { colorMode: ThemeColorMode.DARK })
           .borderRadius(Radius.full)
+          .border({ width: 1, color: Surface.hairlineTop, radius: Radius.full })
+          .shadow({ radius: 20, color: 'rgba(0,0,0,0.50)', offsetX: 0, offsetY: 6 })
+
+          Text(this.activeZoneLabel.length > 0
+            ? `正在调整：${this.activeZoneLabel} · 拖动移动 / 双指捏合缩放`
+            : '拖动虚拟按键移动位置 · 双指捏合调整大小')
+            .fontSize(Font.micro)
+            .fontColor(TextToken.secondary)
+            .padding({ left: 10, right: 10, top: 2, bottom: 2 })
+            .backgroundColor(Surface.pillBg)
+            .borderRadius(Radius.full)
+        }
+        .alignItems(HorizontalAlign.Center)
       }
+      .width('100%')
+      .height('100%')
+      .justifyContent(FlexAlign.Start)
       .alignItems(HorizontalAlign.Center)
-      .margin({ top: 10 })
-      .align(Alignment.Top)
+      .padding({ top: 10 })
+      .hitTestBehavior(HitTestMode.Transparent)
     }
   }
 }

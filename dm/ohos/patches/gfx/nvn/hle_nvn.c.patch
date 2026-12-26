@@ -1,3 +1,5 @@
+diff --git a/gfx/nvn/hle_nvn.c b/gfx/nvn/hle_nvn.c
+index f81d21b90..48a9a693d 100644
 --- a/gfx/nvn/hle_nvn.c
 +++ b/gfx/nvn/hle_nvn.c
 @@ -20,6 +20,12 @@
@@ -12,8 +14,8 @@
 +#endif
  #include "nvn_dirty.h"
  #include "nvn_hmap.h"
- #include <mach/mach_time.h>
-@@ -44,6 +50,8 @@
+ #include "nvn_ft_hash.h"
+@@ -45,6 +51,8 @@
  #include <os/lock.h>
  #include <stdatomic.h>
  
@@ -22,7 +24,7 @@
  // ---------- Slot table, thunks, unimplemented stubs ----------
  typedef struct { _Atomic uint64_t cnt; void *fn; } nvn_slot_t;
  nvn_slot_t nvn_slot[NVN_NFUNC];                 // The thunk accesses it by i*16; the layout must not change
-@@ -65,11 +73,31 @@
+@@ -66,11 +74,31 @@ void *nvn_real[NVN_NFUNC];               // DM_NVN_PROF: the real implementation
  _Atomic uint64_t nvn_prof_ticks[NVN_NFUNC]; // DM_NVN_PROF: cumulative time of each function (cntvct counts)
  static uint8_t g_unimpl_seen[NVN_NFUNC];
  
@@ -55,7 +57,7 @@
      }
      return 0;
  }
-@@ -140,6 +168,7 @@
+@@ -141,6 +169,7 @@ NVN(nvnDeviceInitialize, NVNboolean, NVNdevice *d, const NVNdeviceBuilder *b) {
      o->origin = NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT; mtl_set_origin_lower_left(1);   // NVN's default; every game so far switched to upper-left right away, Link's Awakening keeps it
      mtl_device_reset_depth();   // NVN's default depth mode: near = -w (GL), fresh per-device shader count
      OLOG("DeviceInitialize %p flags=%#x", (void *)d, o->flags);
@@ -63,31 +65,7 @@
      return 1;
  }
  NVN(nvnDeviceFinalize, void, NVNdevice *d) { ((dev_t_ *)d)->magic = 0; }
-@@ -204,9 +233,11 @@
- __attribute__((weak)) int dm_sdk_nvn2_item(unsigned item, int *out) { (void)item; (void)out; return 0; }
- __attribute__((weak)) int dm_glslc_gpu_code(int *major, int *minor) { *major = *minor = 0; return 0; }   // hle_glslc.c: the game's own GLSLC's GPU code version
- static void nvn_api(int api[2]) {
--#ifdef DM_GAME_NVN_API_MAJOR
--    api[0] = DM_GAME_NVN_API_MAJOR; api[1] = DM_GAME_NVN_API_MINOR; LOG("[nvn] device API %d.%d (game profile device_api)", api[0], api[1]);
--#else
-+    // DM_GAME_HAS_DEVICE_API rather than #ifdef: a runtime host reads the profile at start-up (OHOS P4.1); a builtin one gets
-+    // the same literal the #ifdef saw.
-+    if (DM_GAME_HAS_DEVICE_API) {
-+        api[0] = DM_GAME_NVN_API_MAJOR; api[1] = DM_GAME_NVN_API_MINOR; LOG("[nvn] device API %d.%d (game profile device_api)", api[0], api[1]);
-+    } else {
-     // The Switch 2's NVN2 is API 231, and its minor moves with the SDK: the game's sdk holds the answer of its own driver (dm_sdk_nvn2_item). Games require it and create their graphics system
-     // only then: Donkey Kong Bananza (SDK 20.5.19) major == 231 and minor >= 30 (main+0x5c61a4), Splatoon Raiders (SDK 21.4.4) minor >= 39 (main+0x31b86b0)
-     int m = dm_sdk_major();
-@@ -214,7 +245,7 @@
-     else if (DM_SDK_OLD(m)) { api[0] = 53; int minor = dm_sdk_nvn1_minor(); api[1] = minor >= 0 ? minor : 313; }
-     else { api[0] = g_devinfo[0]; api[1] = g_devinfo[1]; }
-     LOG("[nvn] device API %d.%d (SDK %d%s)", api[0], api[1], m, dm_sdk_ounce() ? ", Switch 2" : "");
--#endif
-+    }
- }
- NVN(nvnDeviceGetInteger, void, const NVNdevice *d, NVNdeviceInfo what, int *out) {
-     (void)d;
-@@ -1624,7 +1655,9 @@
+@@ -1703,7 +1732,9 @@ NVN(nvnQueueInitialize, NVNboolean, NVNqueue *q, const NVNqueueBuilder *b) {
      // not rewrite that queue state (Xenoblade 2 creates its queue first).
      *(queue_t *)q = (queue_t){MAGIC('Q', 'U', 'E', 'U'), d, 0,
                              !d || ((const dev_t_ *)d)->origin == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT, nvn_new_serial()};
@@ -98,7 +76,7 @@
  }
  NVN(nvnQueueFinalize, void, NVNqueue *q) {
      nvn_queue_forget((queue_t *)q);
-@@ -1837,7 +1870,12 @@
+@@ -1916,7 +1947,12 @@ static __attribute__((noinline, cold)) uint8_t *cmd_alloc_slow(cmd_t *o, uint32_
          o->cb((NVNcommandBuffer *)o, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, size, o->cb_data);
      }
      if (cs_on()) { pthread_mutex_lock(&g_cs_mu); g_cs.bytes += size; g_cs.recs++; pthread_mutex_unlock(&g_cs_mu); }
@@ -112,7 +90,7 @@
      if (o->recording == 2) { o->begin = p; o->recording = 1; }
      if (o->recording) cmd_own_at(o, p);
      if (o->recording) {
-@@ -1914,7 +1952,7 @@
+@@ -1993,7 +2029,7 @@ static inline __attribute__((always_inline)) int nvn_piece_record(const void *li
      if (__builtin_expect(rem < 8u, 0)) { memset(h, 0, sizeof *h); return nvn_piece_record_bad(list, v, p, pe, h); }
      memcpy(h, p, sizeof *h);
      uint32_t sz = h->size;
@@ -121,7 +99,7 @@
      return nvn_piece_record_bad(list, v, p, pe, h);
  }
  // In real NVN (verified in SDK 1.6.0 subsdk1: 0x7c3ec / 0x7c668), FenceSync and WaitSync write control-memory tokens (opcodes 5 / 6), never command memory.
-@@ -5574,6 +5612,7 @@
+@@ -5656,6 +5692,7 @@ NVN_NOPROTO(nvnCommandBufferSetControlMemoryCallbackEnabled, void, NVNcommandBuf
  // The host identifies stages by the control section and does not use the extension field: convert to plain NVNshaderData and hand it to SetShaders.
  typedef struct { NVNbufferAddress data; const void *control; uint64_t ext; } shader_data_ext;
  NVN_NOPROTO(nvnProgramSetShadersExt, NVNboolean, NVNprogram *p, int n, const shader_data_ext *sd) {

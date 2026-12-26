@@ -54,7 +54,7 @@ import { router } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { importPack, readPackHeader, readStamp, writeStamp, removeTree, PackInfo, ImportProgress } from './PackImport';
 import { packSave, saveDir, SaveProgress } from './SaveData';
-import { GameEntry, gamesDir, listGames, deleteGame, humanSize, displayName } from './GameLibrary';
+import { GameEntry, gamesDir, listGames, deleteGame, humanSize, displayName, imageUriFor } from './GameLibrary';
 
 // The dev data import's loopback port (P2.1): devpush.py serves the pack here and `hdc fport` forwards the
 // device's 127.0.0.1:IMPORT_PORT to it, so a 14 GB pack reaches the sandbox without a HAP module.
@@ -178,10 +178,10 @@ struct Index {
     { role: PadRole.B, cx: 0.895, cy: 0.63, r: 0.032, bit: DM_BTN_B, label: 'B' },
     { role: PadRole.X, cx: 0.895, cy: 0.39, r: 0.032, bit: DM_BTN_X, label: 'X' },
     { role: PadRole.Y, cx: 0.845, cy: 0.51, r: 0.032, bit: DM_BTN_Y, label: 'Y' },
-    { role: PadRole.ZL, cx: 0.065, cy: 0.13, r: 0.032, bit: DM_BTN_ZL, label: 'ZL' },
-    { role: PadRole.ZR, cx: 0.935, cy: 0.13, r: 0.032, bit: DM_BTN_ZR, label: 'ZR' },
-    { role: PadRole.L, cx: 0.065, cy: 0.25, r: 0.030, bit: DM_BTN_L, label: 'L' },
-    { role: PadRole.R, cx: 0.935, cy: 0.25, r: 0.030, bit: DM_BTN_R, label: 'R' },
+    { role: PadRole.ZL, cx: 0.065, cy: 0.156, r: 0.029, bit: DM_BTN_ZL, label: 'ZL' },
+    { role: PadRole.ZR, cx: 0.935, cy: 0.156, r: 0.029, bit: DM_BTN_ZR, label: 'ZR' },
+    { role: PadRole.L, cx: 0.065, cy: 0.264, r: 0.028, bit: DM_BTN_L, label: 'L' },
+    { role: PadRole.R, cx: 0.935, cy: 0.264, r: 0.028, bit: DM_BTN_R, label: 'R' },
     { role: PadRole.Plus, cx: 0.63, cy: 0.92, r: 0.024, bit: DM_BTN_PLUS, label: '+' },
     { role: PadRole.Minus, cx: 0.37, cy: 0.92, r: 0.024, bit: DM_BTN_MINUS, label: '−' },
     { role: PadRole.Up, cx: 0.175, cy: 0.705, r: 0.024, bit: DM_BTN_UP, label: 'UP' },
@@ -209,7 +209,7 @@ struct Index {
   @State padVisible: boolean = true;
   @State audioVolume: number = 100;
   @State audioMuted: boolean = false;
-  @State hudRightCorner: boolean = true;
+  @State hudRightCorner: boolean = false;
   @State hudMode: number = 1; // 0 = Off, 1 = Compact, 2 = Pro (DiagHud)
   @State aspectMode: string = 'stretch';
   @State surfaceW: Length = '100%';
@@ -391,9 +391,28 @@ struct Index {
     await runExitToLibrary(ctx, this.selectedTitle);
   }
 
+  private activeTitleId(): string {
+    if (this.rootChosen.length > 0) {
+      const parts: string[] = this.rootChosen.split('/');
+      const last: string = parts[parts.length - 1];
+      if (/^[0-9A-Fa-f]{16}$/.test(last)) return last.toUpperCase();
+    }
+    return this.selectedTitle;
+  }
+
   private activeGameName(): string {
-    const hit: GameEntry | undefined = this.games.find((g: GameEntry): boolean => g.titleId === this.selectedTitle);
-    return hit !== undefined ? displayName(hit) : this.selectedTitle;
+    const tid: string = this.activeTitleId();
+    const hit: GameEntry | undefined = this.games.find((g: GameEntry): boolean => g.titleId.toUpperCase() === tid.toUpperCase());
+    return hit !== undefined ? displayName(hit) : tid;
+  }
+
+  private activeGameIconUri(): string {
+    const tid: string = this.activeTitleId();
+    const hit: GameEntry | undefined = this.games.find((g: GameEntry): boolean => g.titleId.toUpperCase() === tid.toUpperCase());
+    if (hit !== undefined && hit.iconPath.length > 0) {
+      return imageUriFor(hit.iconPath);
+    }
+    return '';
   }
 
   /** Launch one library entry. */
@@ -471,7 +490,19 @@ struct Index {
             const s = o as Record<string, Object>;
             const role = s['role'] as number;
             const hit = this.zones.find((q: PadZone): boolean => q.role === role);
-            if (hit !== undefined) { hit.cx = s['cx'] as number; hit.cy = s['cy'] as number; hit.r = s['r'] as number; }
+            if (hit !== undefined) {
+              const cx: number = s['cx'] as number;
+              const cy: number = s['cy'] as number;
+              const r: number = s['r'] as number;
+              // Migrate untouched legacy shoulder defaults so ZL/ZR never collide with the corner HUD pills.
+              const isLegacyZLZR: boolean = (role === PadRole.ZL || role === PadRole.ZR) &&
+                Math.abs(cy - 0.13) < 0.001 && Math.abs(r - 0.032) < 0.001;
+              const isLegacyLR: boolean = (role === PadRole.L || role === PadRole.R) &&
+                Math.abs(cy - 0.25) < 0.001 && Math.abs(r - 0.030) < 0.001;
+              hit.cx = cx;
+              hit.cy = isLegacyZLZR ? 0.156 : (isLegacyLR ? 0.264 : cy);
+              hit.r = isLegacyZLZR ? 0.029 : (isLegacyLR ? 0.028 : r);
+            }
           }
         }
         const op: preferences.ValueType = this.prefs.getSync(Index.PREF_OPACITY, 1.0);
@@ -2058,6 +2089,15 @@ struct Index {
     // time onLoad runs, so this is the one place startGame can be called with a window.
     const wanted: string = await this.takeLaunchTarget();
     const root: string = wanted.length > 0 ? gamesDir(files) + '/' + wanted : this.activeRoot(files);
+    // Keep selectedTitle & rootChosen synced to the actual launched game so InGameDrawer, CheatsSheet,
+    // ReportSheet, and ConfirmDialog never display games[0] when another title was launched.
+    const launchedId: string = wanted.length > 0
+      ? wanted.toUpperCase()
+      : root.substring(root.lastIndexOf('/') + 1).toUpperCase();
+    if (/^[0-9A-F]{16}$/.test(launchedId)) {
+      this.selectedTitle = launchedId;
+    }
+    this.rootChosen = root;
     // The settings page's "adjust layout" trip: open the editor instead of starting a game. It has to happen
     // after loadPadConfig, which runs below, so the flag is applied at the end of startOnce.
     dmhost.log(`startOnce: root=${root} wanted=${wanted} starting=${this.starting} started=${this.started} isGame=${this.isGame} edit=${this.pendingEditOnLoad}`);
@@ -2156,6 +2196,7 @@ struct Index {
         frameNumber: 0,
         onOpenMenu: () => {
           this.recording = this.recState();
+          this.cheatsBadge = cheatsSummaryBadge(readCheatsSnapshot());
           this.quickMenuOpen = true;
         },
         onCycleHud: () => {
@@ -2214,6 +2255,7 @@ struct Index {
       InGameDrawer({
         visible: this.quickMenuOpen,
         gameTitle: this.activeGameName(),
+        gameIconPath: this.activeGameIconUri(),
         audioVolume: this.audioVolume,
         audioMuted: this.audioMuted,
         padVisible: this.padVisible,
@@ -2303,7 +2345,7 @@ struct Index {
         },
         onRequestExit: () => {
           this.quickMenuOpen = false;
-          this.confirmExit = true;
+          this.exitToLibrary();
         }
       })
 
@@ -2321,7 +2363,7 @@ struct Index {
       // In-game structured diagnostic report sheet
       ReportSheet({
         visible: this.reportSheetOpen,
-        titleId: this.selectedTitle,
+        titleId: this.activeTitleId(),
         gameName: this.activeGameName(),
         inGame: true,
         onClose: () => { this.reportSheetOpen = false; }
@@ -2330,11 +2372,12 @@ struct Index {
       // Safe exit confirmation (returns smoothly to LibraryPage via ExitFlow)
       ConfirmDialog({
         visible: this.confirmExit,
-        title: '退出游戏？',
-        body: '将保存并退出当前游戏并返回游戏库。未保存的游戏内进度会丢失。',
-        confirmLabel: '退出',
+        title: `退出 ${this.activeGameName()}？`,
+        body: '存档与管线状态将自动落盘，未手动保存的局内进度可能丢失。',
+        confirmLabel: '保存并退出',
         cancelLabel: '继续游戏',
         destructive: true,
+        iconUri: this.activeGameIconUri(),
         onConfirm: () => { this.exitToLibrary(); },
         onCancel: () => { this.confirmExit = false; }
       })

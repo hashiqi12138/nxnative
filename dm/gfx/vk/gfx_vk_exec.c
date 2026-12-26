@@ -50,6 +50,7 @@ static struct {
     int rt_depth_hidden;   // DM_VK_RT_SUB_DEPTH: [C, D] -> [C] / [C] -> [C, D] continuation; depth stays physically attached, tests/writes disabled
     uint8_t rt_col_hidden; // DM_VK_RT_SUB_DEPTH: bitmask of physically attached color slots logically unbound (wmask forced 0)
 #endif
+    int tex_base, samp_base;
 } S;
 static p_tf_bind g_tf[4]; static uint64_t g_tf_off[4]; static int g_tf_on, g_tf_in_pass; static uint32_t g_tf_verts;   // transform feedback: buffers, bytes written into each, capture on, a capture in the open pass (xfb_begin), vertices captured since Begin
 static int g_depth_zero = 1, g_lower_left;
@@ -186,6 +187,10 @@ static void x_read(void) {
 #endif
     const char *c = getenv("DM_VK_CB_DRAWS"); g_x_cbdraws = c ? atoi(c) : 128;
     const char *fy = getenv("DM_VK_FLIPY"); g_flipy = !(fy && !atoi(fy));   // on unless DM_VK_FLIPY=0
+    { const char *ta = getenv("DM_VK_TRACE_AT");
+      if (ta && *ta && g_tex_frame >= strtoull(ta, NULL, 10)) {
+          setenv("DM_VK_TRACE_PASS", "-2", 1); setenv("DM_VK_TRACE_FRAME", "1920x1080", 1); setenv("DM_VK_TRACE_AT", "", 1);
+      } }
     if (g_x_listpasses) { g_x_listpasses = 0; setenv("DM_VK_TRACE_PASS", "-1", 1); }
     const char *tp = getenv("DM_VK_TRACE_PASS"); g_x_tracepass = tp ? atoi(tp) : -1;
     { const char *w = getenv("DM_VK_WATCH"); static char last[40]; if (!w || !*w || !strcmp(w, "0")) g_watch_off = -1;
@@ -1449,11 +1454,19 @@ static VkPipeline build_pipeline(const pkey *k, VkPipelineLayout layout, vkshade
 }
 
 // ---------------- descriptors ----------------
+static inline uint64_t bound_handle(uint64_t h) {
+    uint32_t w = (uint32_t)h;
+    if (!w) return 0;
+    unsigned t = w & 0xfffffu, s = w >> 20;
+    uint64_t tb = t ? t + (uint64_t)S.tex_base : 0;
+    if (tb > 0xfffffu) tb = 0xfffffu;
+    return tb | (s ? s + (uint64_t)S.samp_base : 0) << 20;
+}
 static uint64_t c2_handle(int st, int off) {   // the driver's handle table c2, as dmsh_build.py lays it out
-    if (off >= 0x20 && off < 0x120) return S.tex[st][(off - 0x20) / 8];
-    if (off >= 0x120 && off < 0x160) return S.img[st][(off - 0x120) / 8];
-    if (off >= 0x168 && off < 0x568) return S.tex[st][128 + (off - 0x168) / 8];
-    if (off >= 0x568 && off < 0x968) return S.samp[st][(off - 0x568) / 8];
+    if (off >= 0x20 && off < 0x120) return bound_handle(S.tex[st][(off - 0x20) / 8]);
+    if (off >= 0x120 && off < 0x160) return bound_handle(S.img[st][(off - 0x120) / 8]);
+    if (off >= 0x168 && off < 0x568) return bound_handle(S.tex[st][128 + (off - 0x168) / 8]);
+    if (off >= 0x568 && off < 0x968) return bound_handle(S.samp[st][(off - 0x568) / 8]);
     return 0;
 }
 static uint32_t ubo_word(int st, int reg, int off) {
@@ -1768,11 +1781,11 @@ static uint64_t memo_bind_hash(int st, vkshader_t *s) {
             }
             switch (b->kind) {
             case RK_TEX: case RK_TBUF:
-                h = (h ^ (b->reg >= 0 && b->reg < 256 ? S.tex[st][b->reg] : 0)) * 1099511628211ull;
+                h = (h ^ (b->reg >= 0 && b->reg < 256 ? bound_handle(S.tex[st][b->reg]) : 0)) * 1099511628211ull;
                 h = (h ^ (b->reg >= 0 && b->reg < 256 ? S.tex_sseq[st][b->reg] : 0)) * 1099511628211ull;
                 break;
             case RK_IMG: case RK_IMG_TBUF:
-                h = (h ^ (b->reg >= 0 && b->reg < 32 ? S.img[st][b->reg] : 0)) * 1099511628211ull;
+                h = (h ^ (b->reg >= 0 && b->reg < 32 ? bound_handle(S.img[st][b->reg]) : 0)) * 1099511628211ull;
                 break;
             case RK_SBUF: {
                 const p_bind_buf *u = b->reg >= 0 && b->reg < 16 ? &S.ssbo[st][b->reg] : NULL;
@@ -2118,8 +2131,8 @@ static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs) {
         case RK_TEX: case RK_TEX_UBO: case RK_TEX_C2A: {
             int cnt = b->count ? b->count : 32; if (nii + (uint32_t)cnt > sizeof ii / sizeof *ii) cnt = 1;
             for (int k = 0; k < cnt; k++) {
-                uint64_t h = b->kind == RK_TEX ? (b->reg >= 0 && b->reg < 256 ? S.tex[st][b->reg] : 0) :
-                             b->kind == RK_TEX_UBO ? ubo_word(st, b->reg, b->off + 8 * k) : (b->off >= 0 ? c2_handle(st, b->off + 8 * k) : 0);
+                uint64_t h = b->kind == RK_TEX ? (b->reg >= 0 && b->reg < 256 ? bound_handle(S.tex[st][b->reg]) : 0) :
+                             b->kind == RK_TEX_UBO ? bound_handle(ubo_word(st, b->reg, b->off + 8 * k)) : (b->off >= 0 ? c2_handle(st, b->off + 8 * k) : 0);
                 g_tex_sseq = b->kind == RK_TEX && b->reg >= 0 && b->reg < 256 ? S.tex_sseq[st][b->reg] : 0;
                 int num = tex_desc_for(st, b, h, &ii[nii + k], 0);
                 if (num && i < 64) { if (num == 1) g_num_um |= 1ull << i; else g_num_im |= 1ull << i; }
@@ -2189,11 +2202,11 @@ static VkDescriptorSet stage_set(int st, vkshader_t *s, uint32_t *dofs) {
 #if defined(DM_OHOS)
             persist = 0;
 #endif
-            uint64_t h = b->kind == RK_IMG ? (b->reg >= 0 && b->reg < 32 ? S.img[st][b->reg] : 0) : ubo_word(st, b->reg, b->off);
+            uint64_t h = b->kind == RK_IMG ? (b->reg >= 0 && b->reg < 32 ? bound_handle(S.img[st][b->reg]) : 0) : bound_handle(ubo_word(st, b->reg, b->off));
             tex_desc_for(st, b, h, &ii[nii], 1); wr->pImageInfo = &ii[nii++]; wr->descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; nw++;
             continue; }
         case RK_TBUF: case RK_TBUF_UBO: case RK_IMG_TBUF: {
-            uint64_t h = b->kind == RK_TBUF ? (b->reg >= 0 && b->reg < 256 ? S.tex[st][b->reg] : 0) : b->kind == RK_IMG_TBUF ? (b->reg >= 0 && b->reg < 32 ? S.img[st][b->reg] : 0) : ubo_word(st, b->reg, b->off);
+            uint64_t h = b->kind == RK_TBUF ? (b->reg >= 0 && b->reg < 256 ? bound_handle(S.tex[st][b->reg]) : 0) : b->kind == RK_IMG_TBUF ? (b->reg >= 0 && b->reg < 32 ? bound_handle(S.img[st][b->reg]) : 0) : bound_handle(ubo_word(st, b->reg, b->off));
             const view_t *v; const tex_t *t = NULL; int tid = (int)(h & 0xfffff);
             bv[nw] = tid && vk_tex_by_id(tid, &v, &t) && t && t->d.target == NVN_TEXTURE_TARGET_BUFFER ? vk_tbuf_view(t) : VK_NULL_HANDLE;
             if (!bv[nw]) bv[nw] = vk_dummy_tbuf(b->kind == RK_IMG_TBUF);
@@ -2461,8 +2474,8 @@ static void fb_check_self_sample(void) {
                 int cnt = b->count ? b->count : 32;
                 if (cnt > 32) cnt = 1;
                 for (int k = 0; k < cnt && !hidden_sampled; k++) {
-                    uint64_t h = b->kind == RK_TEX ? (b->reg >= 0 && b->reg < 256 ? S.tex[st][b->reg] : 0) :
-                                 b->kind == RK_TEX_UBO ? ubo_word(st, b->reg, b->off + 8 * k) : (b->off >= 0 ? c2_handle(st, b->off + 8 * k) : 0);
+                    uint64_t h = b->kind == RK_TEX ? (b->reg >= 0 && b->reg < 256 ? bound_handle(S.tex[st][b->reg]) : 0) :
+                                 b->kind == RK_TEX_UBO ? bound_handle(ubo_word(st, b->reg, b->off + 8 * k)) : (b->off >= 0 ? c2_handle(st, b->off + 8 * k) : 0);
                     int tid = (int)(h & 0xfffff);
                     if (!tid) continue;
                     unsigned ck = ((unsigned)tid * 2654435761u ^ (unsigned)b->dim * 97u ^ (unsigned)(b->flags & 1)) % TVC;
@@ -2512,8 +2525,8 @@ static void fb_check_self_sample(void) {
         int cnt = b->count ? b->count : 32;
         if (cnt > 32) cnt = 1;
         for (int k = 0; k < cnt; k++) {
-            uint64_t h = b->kind == RK_TEX ? (b->reg >= 0 && b->reg < 256 ? S.tex[1][b->reg] : 0) :
-                         b->kind == RK_TEX_UBO ? ubo_word(1, b->reg, b->off + 8 * k) : (b->off >= 0 ? c2_handle(1, b->off + 8 * k) : 0);
+            uint64_t h = b->kind == RK_TEX ? (b->reg >= 0 && b->reg < 256 ? bound_handle(S.tex[1][b->reg]) : 0) :
+                         b->kind == RK_TEX_UBO ? bound_handle(ubo_word(1, b->reg, b->off + 8 * k)) : (b->off >= 0 ? c2_handle(1, b->off + 8 * k) : 0);
             int tid = (int)(h & 0xfffff);
             if (!tid) continue;
             vkimg_t *im = NULL;
@@ -3180,7 +3193,7 @@ static vkimg_t *cs_color_img_out(const vkshader_t *cs) {
     for (int i = 0; i < cs->nbind; i++) {
         const dmsv_bind *b = &cs->b[i];
         if (b->kind != RK_IMG && b->kind != RK_IMG_UBO) continue;
-        uint64_t h = b->kind == RK_IMG ? (b->reg >= 0 && b->reg < 32 ? S.img[5][b->reg] : 0) : ubo_word(5, b->reg, b->off);
+        uint64_t h = b->kind == RK_IMG ? (b->reg >= 0 && b->reg < 32 ? bound_handle(S.img[5][b->reg]) : 0) : bound_handle(ubo_word(5, b->reg, b->off));
         int tid = (int)(h & 0xfffff);
         const view_t *v = NULL; const tex_t *t = NULL;
         if (!tid || !vk_tex_by_id(tid, &v, &t) || !t) continue;
@@ -3656,9 +3669,9 @@ static int cs_overlaps_rt(vkshader_t *cs) {
             int cnt = b->count ? b->count : 1;
             if (cnt > 8) return 1;
             for (int k = 0; k < cnt; k++) {
-                uint64_t h = b->kind == RK_IMG ? (b->reg >= 0 && b->reg < 32 ? S.img[5][b->reg] : 0) :
-                             b->kind == RK_TEX ? (b->reg >= 0 && b->reg < 256 ? S.tex[5][b->reg] : 0) :
-                             b->kind == RK_TEX_UBO ? ubo_word(5, b->reg, b->off + 8 * k) : (b->off >= 0 ? c2_handle(5, b->off + 8 * k) : 0);
+                uint64_t h = b->kind == RK_IMG ? (b->reg >= 0 && b->reg < 32 ? bound_handle(S.img[5][b->reg]) : 0) :
+                             b->kind == RK_TEX ? (b->reg >= 0 && b->reg < 256 ? bound_handle(S.tex[5][b->reg]) : 0) :
+                             b->kind == RK_TEX_UBO ? bound_handle(ubo_word(5, b->reg, b->off + 8 * k)) : (b->off >= 0 ? c2_handle(5, b->off + 8 * k) : 0);
                 int tid = (int)(h & 0xfffff);
                 if (!tid) continue;
                 const view_t *v = NULL; const tex_t *t = NULL;
@@ -3927,7 +3940,15 @@ static void exec_ops(const uint8_t *p) {
 #endif
             if (g_x_listpasses) VKLOG("    barrier %#x", *(const int32_t *)a);
             vk_end_pass(); vk_img_barrier_all(vk_cmd()); break;
-        case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: break;   // the handles were rebased when recorded (hle_nvn.c bind_handles)
+        case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: {
+            extern int nvn_dpool_base(const void *pool, int tex);
+            int tex = h.op == OP_SET_TEX_POOL, b = nvn_dpool_base(((const p_set_pool *)a)->pool, tex);
+            if (b != (tex ? S.tex_base : S.samp_base)) {
+                if (tex) S.tex_base = b; else S.samp_base = b;
+                for (int st = 0; st < 6; st++) g_bind_gen[st]++;
+            }
+            break;
+        }
         case OP_COPY_STRIDE: { const p_copy_stride *c = (const p_copy_stride *)a; if (c->image) S.image_stride = c->stride; else S.row_stride = c->stride; break; }
         case OP_COPY_B2T: copy_b2t((const p_copy_b2t *)a, 1); break;
         case OP_COPY_T2B: copy_b2t((const p_copy_b2t *)a, 0); break;

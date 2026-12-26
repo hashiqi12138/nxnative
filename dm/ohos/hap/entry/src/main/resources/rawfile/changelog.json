@@ -1,6 +1,71 @@
 {
   "releases": [
     {
+      "version": "Unreleased",
+      "date": "2026-12-26",
+      "sections": [
+        {
+          "key": "docs",
+          "title": "文档与验证",
+          "items": [
+            "[pages] add Atmosphère cheats & controller guide page (/cheats/)"
+          ]
+        },
+        {
+          "key": "other",
+          "title": "工程与维护",
+          "items": [
+            "host/mem: recount stale disk counts before stopping guest-file runs",
+            "host/hid: drop unused Joy-Con latches and hold Joy-Cons behind web pages (PR #4499)",
+            "host/save_sync: retire used cloud-save choice across execve and gate on conflicts",
+            "chain/tess: compile domain shaders that read no control point",
+            "ios/swkbd: share topmost alert presenter across iOS dialogs (PR #4498)",
+            "nvn/pools: mark a texture read through a second pool at its own ID",
+            "nvn/pools: give several full-size texture pools their own IDs",
+            "nvn/texture: cut a view's layer count to the layers its texture has",
+            "tools/ue_malloc: recognize retab/retaa at function ends",
+            "nvn/tests: order t_upload_budget's staging fill before the copy",
+            "nvn/mtl: prune dead legacy lazy-clear, geo-pack, and idle-feedback paths",
+            "host/build: load game profiles at runtime with one universal dmhost",
+            "nvn/mtl: consolidate open-pass state and deferral hazard boundaries",
+            "gfx/nvn: remove DM_NVN_MTLQ2 second Metal 4 command queue",
+            "tests/pso_offline: default LocalScratch.on_share to --base-jobs 1",
+            "games/wolong: add Switch 2 profile and bound shader_split memory",
+            "nvn/mtl: cut GPU/CPU overhead on serial Q2, mip chains, arg patching and wide MRTs",
+            "host/thread: poll a contended lock briefly before sleeping (#4453)",
+            "tools/check_ci: speed up pre-push checks and share worktree caches",
+            "docs/license: restore d2r-mobile MIT notice and generalize root LICENSE",
+            "nvn/textures: hash the writable edge pages in eight lanes (#4447)",
+            "host/mac: leave fullscreen and carry state across program execve (#4485)",
+            "gfx/pso_offline: compile groups of bases in parallel (#4440)",
+            "nvn: find copies made through virtual addresses by their real pages",
+            "packing/nsp: keep shader split and VK/GL caches for copied images (#4439)",
+            "ios/tests: keep the launcher check's files in the test's own folder (#4436)",
+            "host/hid: follow controller applet single mode in handheld mode (#4444)",
+            "host/tests: wire test pages via SYS_mlock under ASan and TSan in t_svc_memory",
+            "host/tests: count only the written pages after msync in t_svc_memory (#4456)",
+            "ios/touch: take swipes that cross the picture's edge (PR #4449)",
+            "tools/lint_c: report all compile errors and guard baseline updates (#4442)",
+            "host/thread: keep a thread's priority across guest yields (#4445)",
+            "nvn/replay: land deferred mid-pass copies before segment cuts",
+            "gfx/shaders,nvn: track Ampere UniformRd in BRX and handle unmapped sparse buffer textures",
+            "nvn/tests: bring nine GPU tests in line with today's host (#4452)",
+            "games/unpacking: add profile and expose 4 CPU movie output indices",
+            "nvn/tests: check the Metal objects that seven GPU tests pass on",
+            "nvn/texture: decode only the rectangle ReadTexels asks for (#4433)",
+            "host/fpslock: search only main's file image for Frostbite",
+            "nvn/allocator: order cross-queue allocator fallbacks and keep coalescing within pool",
+            "games/0400CE0025D42000: add EA SPORTS FC 27 (Switch 2) profile",
+            "nvn/draw: key indirect-count masks by index and support signed range strides",
+            "gfx/nvn: search only the other side for a compressed-alias pair (#4455)",
+            "nvn/replay: check SBUFU addresses against deferred updates (PR #4454)",
+            "nvn/tex: resolve a texture ID over untracked storage at every lookup",
+            "nvn/allocator: gate reuse on real feedback and separate Q1 pool"
+          ]
+        }
+      ]
+    },
+    {
       "version": "v0.8.4",
       "date": "2026-12-26",
       "sections": [
@@ -10,6 +75,14 @@
           "items": [
             "[hap] bump nxnative with GameDetailSheet layout fix",
             "[hap] restore GameDetailSheet 2x2 left pane and move cheats card to right scroll pane"
+          ]
+        },
+        {
+          "key": "other",
+          "title": "工程与维护",
+          "items": [
+            "[release] prepare v0.8.4",
+            "[hap] update embedded changelog.json for v0.8.4"
           ]
         }
       ]

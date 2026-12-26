@@ -13,12 +13,15 @@ import { router } from '@kit.ArkUI';
 import { preferences } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
 import { Bg, Surface, Text as TextToken, Semantic, Platform, CoverPalette, Space, Font, Radius, Motion, Size, Z } from '../theme/Tokens';
-import { GameEntry, gamesDir, listGames, deleteGame, humanSize, writeMeta, ImportStatus, verifyGame, gameVersion, VerifyResult, setKept, isStartable, displayName, readPackName, readPackNameZh, isSwitch2, imageUriFor } from './GameLibrary';
+import { GameEntry, gamesDir, listGames, deleteGameAsync, refreshMissingSizesAsync, humanSize, writeMeta, ImportStatus, verifyGame, gameVersion, VerifyResult, setKept, isStartable, displayName, readPackName, readPackNameZh, isSwitch2, imageUriFor } from './GameLibrary';
 import { perfBadge, perfGrade } from './GamePerf';
 import { readPackHeader, importPack, readStamp, writeStamp, PackInfo, ImportProgress } from './PackImport';
 import { saveDir, backupDir, packSave, importSave, readSaveHeader, saveSize, hasBackup, SaveInfo, SaveProgress } from './SaveData';
 import { KEY_LAST_EXITED_TITLE } from '../common/ExitFlow';
-import { CrashInfo, detectUnackedCrash, ackCrash } from '../common/DiagReport';
+import { CrashInfo, detectUnackedCrash, ackCrash, getBuildInfo, copyToClipboard } from '../common/DiagReport';
+import { UpdateRelease, checkForAppUpdate, dismissUpdateVersion, openUpdateLink } from '../common/AppUpdater';
+import { UpdateModal } from '../components/UpdateBanner';
+import { HeroSpotlight } from '../components/HeroSpotlight';
 import { GameCard, CardState } from '../components/GameCard';
 import { AddGameCard } from '../components/AddGameCard';
 import { EmptyState } from '../components/EmptyState';
@@ -84,6 +87,9 @@ struct LibraryPage {
   @State detailVerifyOk: boolean = true;
   @State detailVerifying: boolean = false;
   @State pendingDelete: string = '';
+  @State deletingTitle: string = '';
+  private measuringSizes: boolean = false;
+  private sizeMeasureAttempted: Set<string> = new Set<string>();
 
   // ---- Saves ----
   @State saveBusy: boolean = false;
@@ -98,11 +104,15 @@ struct LibraryPage {
   @State reportTitleId: string = '';
   @State reportGameName: string = '';
   @State onboardingVisible: boolean = false;
+  // ---- In-app update prompt ----
+  @State updateRelease: UpdateRelease | null = null;
+  @State updateModalOpen: boolean = false;
 
   aboutToAppear(): void {
     this.reload();
     this.checkPendingCrash();
     this.checkOnboarding();
+    this.checkAppUpdate();
     this.remoteTimer = setInterval(() => {
       const busy: boolean = RemoteDownloads.busy();
       const pct: number = RemoteDownloads.activePercent();
@@ -115,6 +125,26 @@ struct LibraryPage {
 
   aboutToDisappear(): void {
     if (this.remoteTimer >= 0) { clearInterval(this.remoteTimer); this.remoteTimer = -1; }
+  }
+
+  onBackPress(): boolean {
+    if (this.updateModalOpen) { this.updateModalOpen = false; return true; }
+    if (this.onboardingVisible) { this.onboardingVisible = false; return true; }
+    if (this.reportVisible) { this.reportVisible = false; return true; }
+    if (this.confirmKind.length > 0) { this.onCancelConfirm(); return true; }
+    if (this.detailVisible) { this.detailVisible = false; this.detailGame = null; return true; }
+    if (this.showPanel) { this.showPanel = false; return true; }
+    if (this.activeTab !== 'library') { this.activeTab = 'library'; return true; }
+    return false;
+  }
+
+  private checkAppUpdate(): void {
+    const ctx = this.getUIContext().getHostContext() as common.Context | undefined;
+    checkForAppUpdate(ctx, false).then((res) => {
+      if (res.ok && res.hasUpdate && res.release !== null) {
+        this.updateRelease = res.release;
+      }
+    }).catch(() => {});
   }
 
   private checkPendingCrash(): void {
@@ -165,17 +195,36 @@ struct LibraryPage {
     const ms: number = Date.now() - t0;
     console.info(`library: ${this.games.length} game(s) in ${ms} ms`);
 
-    // Restore focus to the game just exited via ExitFlow (EntryAbility -> AppStorage)
+    // Restore focus to the game just exited via ExitFlow; on fresh launch, spotlight the first game with a real parsed icon.jpg!
     const lastExited: string | undefined = AppStorage.get<string>(KEY_LAST_EXITED_TITLE);
     if (lastExited !== undefined && lastExited.length > 0) {
       const hitIdx: number = this.games.findIndex((g: GameEntry): boolean => g.titleId === lastExited);
       if (hitIdx >= 0) this.focusIndex = hitIdx;
       AppStorage.setOrCreate<string>(KEY_LAST_EXITED_TITLE, '');
+    } else if (this.focusIndex === 0 && this.games.length > 0 && this.games[0].iconPath.length === 0) {
+      const artIdx: number = this.games.findIndex((g: GameEntry): boolean => g.iconPath.length > 0);
+      if (artIdx >= 0) this.focusIndex = artIdx;
     }
 
     if (this.games.length === 0) this.focusIndex = 0;
-    else if (this.focusIndex >= this.games.length + 1) this.focusIndex = this.games.length;
+    else if (this.focusIndex >= this.games.length) this.focusIndex = this.games.length - 1;
     this.loading = false;
+    this.kickSizeRefresh();
+  }
+
+  private kickSizeRefresh(): void {
+    if (this.measuringSizes) return;
+    const needs: boolean = this.games.some((g: GameEntry): boolean =>
+      g.sizeBytes < 0 && g.titleId !== this.deletingTitle && !this.sizeMeasureAttempted.has(`${g.titleId}:${g.stamp}`));
+    if (!needs) return;
+    this.measuringSizes = true;
+    const snapshot: GameEntry[] = this.games.slice();
+    refreshMissingSizesAsync(snapshot, this.sizeMeasureAttempted, this.deletingTitle).then((updated: boolean) => {
+      this.measuringSizes = false;
+      if (updated) this.reload();
+    }).catch(() => {
+      this.measuringSizes = false;
+    });
   }
 
   private relayout(w: number, h: number): void {
@@ -199,9 +248,9 @@ struct LibraryPage {
     const gap: number = 22;
     const usableW: number = w - side * 2;
     const fromWidth: number = (usableW - gap * (cols - 1)) / cols;
-    // Spacious, showcase-grade cover sizing on both landscape phones and tablets
-    const maxCover: number = this.landscape && h < 480 ? 188 : 228;
-    this.coverSize = Math.floor(Math.max(108, Math.min(fromWidth, maxCover)));
+    // Landscape uses a jewel-like 62-74vp horizontal dock so Hero (152vp) achieves the exact 2.4x cinema ratio on 387vp phone screens
+    const maxCover: number = this.landscape ? (h < 480 ? 62 : 78) : 112;
+    this.coverSize = Math.floor(Math.max(58, Math.min(fromWidth, maxCover)));
   }
 
   private cells(): Cell[] {
@@ -222,8 +271,18 @@ struct LibraryPage {
   private moveFocus(dx: number, dy: number): void {
     const n: number = this.games.length + 1;
     if (n <= 0) return;
-    const cols: number = this.columns;
     let i: number = this.focusIndex;
+    if (this.landscape) {
+      // Single horizontal focus dock: left/right walks smoothly across all games + add tile
+      if (dx !== 0) {
+        i = Math.max(0, Math.min(n - 1, i + dx));
+      } else if (dy !== 0) {
+        return;
+      }
+      this.focusIndex = i;
+      return;
+    }
+    const cols: number = this.columns;
     if (dx !== 0) {
       const row: number = Math.floor(i / cols);
       const col: number = i % cols;
@@ -247,16 +306,22 @@ struct LibraryPage {
   }
 
   private activate(cell: Cell, index: number): void {
-    this.focusIndex = index;
     if (cell.isAdd) {
+      this.focusIndex = index;
       this.pickPack();
       return;
     }
+    // First tap focuses the game (updating Hero Spotlight & ambient blur smoothly); second tap opens details
+    if (this.landscape && this.focusIndex !== index) {
+      this.focusIndex = index;
+      return;
+    }
+    this.focusIndex = index;
     this.openDetailByTitle((cell.game as GameEntry).titleId);
   }
 
   private launch(g: GameEntry): void {
-    if (this.launchingTitle.length > 0) return;
+    if (this.launchingTitle.length > 0 || this.deletingTitle.length > 0) return;
     if (!isStartable(g.root)) {
       this.showToast('游戏数据不完整，请重新导入');
       return;
@@ -505,15 +570,26 @@ struct LibraryPage {
   }
 
   private doDelete(titleId: string): void {
+    if (this.deletingTitle.length > 0 || titleId.length === 0) return;
     const ctx = this.getUIContext().getHostContext();
     const files: string = ctx?.filesDir ?? '';
     const g: GameEntry | undefined = this.games.find((x: GameEntry): boolean => x.titleId === titleId);
-    const ok: boolean = deleteGame(files, titleId);
-    console.info(`library: delete ${titleId} -> ${ok}`);
+    const label: string = g !== undefined ? displayName(g) : titleId;
+    this.deletingTitle = titleId;
     this.detailVisible = false;
     this.detailGame = null;
-    this.reload();
-    this.showToast(ok ? (g !== undefined ? `已删除 ${g.name}` : '已删除') : '删除失败，请重试');
+    this.showToast(`正在删除 ${label}…`);
+    deleteGameAsync(files, titleId).then((ok: boolean) => {
+      console.info(`library: delete ${titleId} -> ${ok}`);
+      this.deletingTitle = '';
+      this.reload();
+      this.showToast(ok ? `已删除 ${label}` : '删除失败，请重试');
+    }).catch((e: Error) => {
+      console.error(`library: delete ${titleId} failed: ${e}`);
+      this.deletingTitle = '';
+      this.reload();
+      this.showToast('删除失败，请重试');
+    });
   }
 
   private deleteBody(): string {
@@ -662,120 +738,206 @@ struct LibraryPage {
     return CoverPalette.forTitle(fg.titleId);
   }
 
-  /** Compact frosted Hero Focus Strip above the cover grid for instant 1-tap launch. */
+  /** Borderless Theatre Hero Spotlight showcasing the untouched 1:1 parsed icon.jpg. */
   @Builder
   heroStrip(g: GameEntry) {
-    Row({ space: Space.s4 }) {
-      Column({ space: 4 }) {
-        Row({ space: 6 }) {
-          Text(isSwitch2(g.titleId) ? 'Switch 2' : 'Switch 1')
+    Row({ space: Space.s6 }) {
+      // Untouched 1:1 squircle icon floating with subtle colored ambient shadow
+      Stack({ alignContent: Alignment.Center }) {
+        if (g.iconPath.length > 0) {
+          Image(imageUriFor(g.iconPath))
+            .width('100%')
+            .height('100%')
+            .objectFit(ImageFit.Cover)
+            .interpolation(ImageInterpolation.High)
+        } else {
+          Column() {
+            Circle({ width: 10, height: 10 })
+              .fill(CoverPalette.forTitle(g.titleId))
+              .shadow({ radius: 16, color: CoverPalette.forTitle(g.titleId), offsetX: 0, offsetY: 0 })
+            Blank()
+            Text(displayName(g))
+              .fontSize(Font.label)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(TextToken.primary)
+              .maxLines(2)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .width('100%')
+          .height('100%')
+          .padding(Space.s4)
+          .alignItems(HorizontalAlign.Start)
+          .linearGradient({
+            angle: 155,
+            colors: [
+              [CoverPalette.rgba(CoverPalette.forTitle(g.titleId), 0.34), 0.0],
+              ['rgba(16,21,32,0.96)', 0.6],
+              ['rgba(8,10,16,0.98)', 1.0]
+            ]
+          })
+        }
+      }
+      .width(this.viewHeight > 0 && this.viewHeight < 460 ? 118 : 148)
+      .height(this.viewHeight > 0 && this.viewHeight < 460 ? 118 : 148)
+      .flexShrink(0)
+      .borderRadius(this.viewHeight > 0 && this.viewHeight < 460 ? 26 : 32)
+      .clip(true)
+      .border({
+        width: 1,
+        color: 'rgba(255,255,255,0.18)',
+        radius: this.viewHeight > 0 && this.viewHeight < 460 ? 26 : 32
+      })
+      .shadow({
+        radius: 36,
+        color: CoverPalette.rgba(CoverPalette.forTitle(g.titleId), 0.50),
+        offsetX: 0,
+        offsetY: 14
+      })
+      .onClick(() => this.openDetailByTitle(g.titleId))
+
+      Column({ space: 10 }) {
+        Row({ space: 8 }) {
+          Text(isSwitch2(g.titleId) ? 'S2' : 'S1')
             .fontSize(Font.micro)
             .fontWeight(FontWeight.Bold)
             .fontColor(isSwitch2(g.titleId) ? Platform.s2Text : Platform.s1Text)
-            .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+            .padding({ left: 8, right: 8, top: 3, bottom: 3 })
             .backgroundColor(isSwitch2(g.titleId) ? Platform.s2Bg : Platform.s1Bg)
-            .border({
-              width: 1,
-              color: isSwitch2(g.titleId) ? Platform.s2Border : Platform.s1Border,
-              radius: Radius.sm
-            })
-            .borderRadius(Radius.sm)
+            .borderRadius(Radius.full)
 
-          if (perfBadge(g.perf).length > 0) {
-            Text(perfBadge(g.perf))
-              .fontSize(Font.micro)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(perfGrade(g.perf) === 'good' ? Semantic.success
-                : (perfGrade(g.perf) === 'fair' ? Semantic.warning : Semantic.danger))
-              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-              .backgroundColor(Surface.pillBg)
-              .borderRadius(Radius.sm)
-          }
-
-          Text(`${humanSize(g.sizeBytes)} · ${g.hasData ? '可运行' : '数据不完整'}`)
+          Text(humanSize(g.sizeBytes))
             .fontSize(Font.caption)
             .fontColor(TextToken.secondary)
+
+          if (perfBadge(g.perf).length > 0) {
+            Text(`· ${perfBadge(g.perf)}`)
+              .fontSize(Font.caption)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(perfGrade(g.perf) === 'good' ? Semantic.success
+                : (perfGrade(g.perf) === 'fair' ? Semantic.warning : Semantic.danger))
+          }
+
+          Row({ space: 4 }) {
+            Circle({ width: 6, height: 6 })
+              .fill(g.hasData ? Semantic.success : Semantic.warning)
+            Text(g.hasData ? '可运行' : '数据不完整')
+              .fontSize(Font.caption)
+              .fontColor(g.hasData ? TextToken.secondary : Semantic.warning)
+          }
+          .alignItems(VerticalAlign.Center)
         }
 
         Text(displayName(g))
-          .fontSize(Font.title)
+          .fontSize(this.viewHeight > 0 && this.viewHeight < 460 ? 26 : 32)
           .fontWeight(FontWeight.Bold)
-          .fontColor(TextToken.primary)
+          .fontColor('#FFFFFF')
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .width('100%')
           .textAlign(TextAlign.Start)
-      }
-      .layoutWeight(1)
-      .alignItems(HorizontalAlign.Start)
 
-      Row({ space: Space.s2 }) {
-        Button('详情')
-          .fontSize(Font.label)
-          .fontColor(TextToken.primary)
-          .backgroundColor(Bg.card)
-          .border({ width: 1, color: Surface.hairlineTop, radius: Radius.full })
+        Row({ space: Space.s3 }) {
+        Button() {
+          Row({ space: 8 }) {
+            Polygon({ width: 11, height: 12 })
+              .points([[1, 0], [11, 6], [1, 12]])
+              .fill('#05070B')
+            Text('开始游戏')
+              .fontSize(Font.label)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#05070B')
+          }
+          .alignItems(VerticalAlign.Center)
+        }
+          .backgroundColor('#F8FAFC')
           .borderRadius(Radius.full)
-          .height(36)
-          .padding({ left: Space.s4, right: Space.s4 })
-          .onClick(() => this.openDetailByTitle(g.titleId))
-
-        Button('启动游戏')
-          .fontSize(Font.label)
-          .fontWeight(FontWeight.Bold)
-          .fontColor(TextToken.inverse)
-          .backgroundColor(Semantic.accent)
-          .borderRadius(Radius.full)
-          .height(36)
-          .padding({ left: Space.s5, right: Space.s5 })
-          .shadow(g.hasData ? { radius: 14, color: Semantic.accentGlow, offsetX: 0, offsetY: 2 } : { radius: 0, color: 'rgba(0,0,0,0)', offsetX: 0, offsetY: 0 })
+          .height(42)
+          .padding({ left: Space.s6, right: Space.s6 })
+          .shadow(g.hasData
+            ? { radius: 24, color: CoverPalette.rgba(CoverPalette.forTitle(g.titleId), 0.36), offsetX: 0, offsetY: 6 }
+            : { radius: 0, color: 'rgba(0,0,0,0)', offsetX: 0, offsetY: 0 })
           .enabled(g.hasData && this.launchingTitle.length === 0)
           .opacity(g.hasData ? 1 : 0.45)
           .onClick(() => this.launch(g))
+          .accessibilityText('开始游戏')
+          .accessibilityRole(AccessibilityRoleType.BUTTON)
+
+          Button('详情')
+            .fontSize(Font.label)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(TextToken.primary)
+            .backgroundColor('rgba(255,255,255,0.08)')
+            .border({ width: 1, color: 'rgba(255,255,255,0.16)', radius: Radius.full })
+            .borderRadius(Radius.full)
+            .height(42)
+            .padding({ left: Space.s5, right: Space.s5 })
+            .onClick(() => this.openDetailByTitle(g.titleId))
+        }
+        .alignItems(VerticalAlign.Center)
+        .padding({ top: 4 })
       }
-      .alignItems(VerticalAlign.Center)
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
     }
     .width('100%')
-    .padding({ left: Space.s4, right: Space.s4, top: 10, bottom: 10 })
-    .margin({ left: Space.s5, right: Space.s5, top: Space.s2 })
-    .backgroundColor(Surface.glassCard)
-    .backgroundBlurStyle(BlurStyle.Thin, { colorMode: ThemeColorMode.DARK })
-    .borderRadius(Radius.lg)
-    .border({ width: 1, color: Surface.hairlineTop, radius: Radius.lg })
+    .padding({
+      left: Space.s6,
+      right: Space.s6,
+      top: this.viewHeight > 0 && this.viewHeight < 460 ? Space.s3 : Space.s5,
+      bottom: this.viewHeight > 0 && this.viewHeight < 460 ? Space.s2 : Space.s4
+    })
+    .alignItems(VerticalAlign.Center)
   }
 
   build() {
     Stack() {
-      // Ambient Backdrop: blurred cover artwork (if available) + dynamic hue light
+      // Full-bleed living cinema ambient backdrop: flows seamlessly behind the transparent TopBar!
       if (this.focusedGame() !== null && (this.focusedGame() as GameEntry).iconPath.length > 0) {
         Image(imageUriFor((this.focusedGame() as GameEntry).iconPath))
           .width('100%')
           .height('100%')
           .objectFit(ImageFit.Cover)
-          .blur(48)
-          .opacity(0.22)
+          .blur(62)
+          .opacity(0.46)
+          .scale({ x: 1.18, y: 1.18 })
+          .animation({ duration: Motion.duration(520), curve: Motion.curve })
       }
 
       Column()
         .width('100%')
         .height('100%')
-        .linearGradient({
-          angle: 155,
+        .radialGradient({
+          center: ['22%', '36%'],
+          radius: '75%',
           colors: [
-            [CoverPalette.rgba(this.ambientHue(), 0.24), 0.0],
-            [CoverPalette.rgba(this.ambientHue(), 0.08), 0.45],
-            ['rgba(8,12,20,0.92)', 1.0]
+            [CoverPalette.rgba(this.ambientHue(), 0.36), 0.0],
+            ['rgba(5,7,11,0.0)', 1.0]
           ]
         })
-        .animation({ duration: Motion.duration(400), curve: Motion.curve })
+        .animation({ duration: Motion.duration(520), curve: Motion.curve })
+
+      Column()
+        .width('100%')
+        .height('100%')
+        .linearGradient({
+          angle: 180,
+          colors: [
+            ['rgba(5,7,11,0.18)', 0.0],
+            ['rgba(5,7,11,0.28)', 0.45],
+            ['rgba(5,7,11,0.82)', 1.0]
+          ]
+        })
+        .animation({ duration: Motion.duration(520), curve: Motion.curve })
 
       Column() {
         TopBar({
           showAdd: !this.loading && this.activeTab === 'library',
-          barHeight: this.landscape ? Size.topBar : 54,
+          barHeight: this.landscape ? 48 : 52,
           activeTab: this.activeTab,
           showTabs: true,
           downloadActive: this.remoteBusy,
+          updateVersion: this.updateRelease !== null ? this.updateRelease.version : '',
+          showGuide: true,
           onTabChange: (tab: string) => {
             this.activeTab = tab;
           },
@@ -784,10 +946,12 @@ struct LibraryPage {
             router.pushUrl({ url: 'pages/SettingsPage' }).catch(() => {
               this.showToast('无法打开设置');
             });
-          }
+          },
+          onOpenUpdate: () => { this.updateModalOpen = true; },
+          onOpenGuide: () => { this.onboardingVisible = true; }
         })
 
-        // Import / remote download progress strip
+        // Import / remote download progress strip (updates live as a quiet TopBar capsule)
         if (this.importPct > 0 && this.importPct < 100 && this.importName.length > 0) {
           ImportBanner({ percent: this.importPct, gameName: this.importName })
         } else if (this.remoteBusy && this.remotePct > 0) {
@@ -807,10 +971,10 @@ struct LibraryPage {
           Row({ space: Space.s4 }) {
             ForEach([0, 1, 2, 3], (i: number) => {
               Column()
-                .width(this.coverSize > 0 ? this.coverSize : 160)
-                .height(this.coverSize > 0 ? this.coverSize : 160)
+                .width(this.coverSize > 0 ? this.coverSize : 140)
+                .height(this.coverSize > 0 ? this.coverSize : 140)
                 .backgroundColor(Bg.card)
-                .borderRadius(Radius.cover)
+                .borderRadius(30)
                 .opacity(0.45)
             }, (i: number) => `${i}`)
           }
@@ -828,7 +992,34 @@ struct LibraryPage {
           .layoutWeight(1)
           .justifyContent(FlexAlign.Center)
         } else {
-          this.grid()
+          if (this.focusedGame() !== null) {
+            Column() {
+              HeroSpotlight({
+                game: this.focusedGame() as GameEntry,
+                compact: this.landscape && this.viewHeight > 0 && this.viewHeight < 460,
+                portrait: !this.landscape,
+                launching: this.launchingTitle.length > 0 && this.launchingTitle === (this.focusedGame() as GameEntry).titleId,
+                onLaunch: () => {
+                  const fg: GameEntry | null = this.focusedGame();
+                  if (fg !== null) this.launch(fg);
+                },
+                onDetail: () => {
+                  const fg: GameEntry | null = this.focusedGame();
+                  if (fg !== null) this.openDetailByTitle(fg.titleId);
+                }
+              })
+            }
+            .layoutWeight(this.landscape ? 1 : 0)
+            .width('100%')
+            .justifyContent(FlexAlign.Center)
+          }
+
+          if (this.landscape) {
+            this.dock()
+            this.hintBar()
+          } else {
+            this.grid()
+          }
         }
       }
       .width('100%')
@@ -989,6 +1180,42 @@ struct LibraryPage {
           }
         }
       })
+
+      if (this.updateModalOpen && this.updateRelease !== null) {
+        UpdateModal({
+          currentVersion: getBuildInfo().versionName,
+          release: this.updateRelease,
+          onDownload: () => {
+            const rel: UpdateRelease | null = this.updateRelease;
+            this.updateModalOpen = false;
+            if (rel !== null) {
+              const ctx = this.getUIContext().getHostContext() as common.Context | undefined;
+              openUpdateLink(ctx, rel.downloadUrl).then((msg: string) => {
+                this.showToast(msg);
+              });
+            }
+          },
+          onCopyLink: () => {
+            const rel: UpdateRelease | null = this.updateRelease;
+            if (rel !== null) {
+              copyToClipboard(rel.downloadUrl).then((ok: boolean) => {
+                this.showToast(ok ? '已复制下载链接' : '复制失败');
+              });
+            }
+          },
+          onIgnore: () => {
+            const rel: UpdateRelease | null = this.updateRelease;
+            this.updateModalOpen = false;
+            this.updateRelease = null;
+            if (rel !== null) {
+              const ctx = this.getUIContext().getHostContext() as common.Context | undefined;
+              dismissUpdateVersion(ctx, rel.version).then(() => {});
+              this.showToast(`已忽略 v${rel.version}`);
+            }
+          },
+          onClose: () => { this.updateModalOpen = false; }
+        })
+      }
     }
     .id('dm_library_root')
     .width('100%')
@@ -1048,6 +1275,81 @@ struct LibraryPage {
 
   private cellKey(g: GameEntry): string {
     return g.titleId + (g.kept ? ':k' : '') + (g.stale ? ':s' : '') + (g.iconPath.length ? ':i' : '');
+  }
+
+  @Builder
+  keyCap(label: string) {
+    Text(label)
+      .fontSize(9.5)
+      .fontColor('rgba(255,255,255,0.68)')
+      .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+      .backgroundColor('rgba(255,255,255,0.08)')
+      .border({ width: 1, color: 'rgba(255,255,255,0.13)', radius: 4 })
+      .borderRadius(4)
+  }
+
+  @Builder
+  dock() {
+    List({ space: 10 }) {
+      ForEach(this.cells(), (cell: Cell, index: number) => {
+        ListItem() {
+          if (cell.isAdd) {
+            AddGameCard({
+              coverSize: this.coverSize,
+              focused: this.focusIndex === index,
+              dockCompact: true,
+              onActivate: () => this.activate(cell, index)
+            })
+          } else {
+            GameCard({
+              name: displayName(cell.game as GameEntry),
+              titleId: (cell.game as GameEntry).titleId,
+              sizeLabel: humanSize((cell.game as GameEntry).sizeBytes),
+              iconPath: (cell.game as GameEntry).iconPath,
+              coverSize: this.coverSize,
+              dockCompact: true,
+              state: this.cardState(cell.game as GameEntry, index),
+              badges: badgesFor(cell.game as GameEntry, { save: false }),
+              badgeSlots: 2,
+              perfLabel: perfBadge((cell.game as GameEntry).perf),
+              perfGrade: perfGrade((cell.game as GameEntry).perf),
+              onActivate: () => this.activate(cell, index),
+              onDetails: () => this.openDetailByTitle((cell.game as GameEntry).titleId)
+            })
+          }
+        }
+        .padding({ top: 10, bottom: 2 })
+      }, (cell: Cell, _index: number) => cell.isAdd ? 'add' : this.cellKey(cell.game as GameEntry))
+    }
+    .listDirection(Axis.Horizontal)
+    .scrollBar(BarState.Off)
+    .alignListItem(ListItemAlign.End)
+    .focusable(false)
+    .clip(false)
+    .width('100%')
+    .height(Math.round(this.coverSize * 1.22) + 38)
+    .padding({ left: 48, right: 48, top: 2, bottom: 2 })
+  }
+
+  @Builder
+  hintBar() {
+    Row() {
+      Row({ space: 14 }) {
+        Row({ space: 4 }) { this.keyCap('←'); this.keyCap('→'); Text('切换游戏').fontSize(10).fontColor('rgba(255,255,255,0.36)') }
+        Row({ space: 4 }) { this.keyCap('Enter'); Text('启动').fontSize(10).fontColor('rgba(255,255,255,0.36)') }
+        Row({ space: 4 }) { this.keyCap('再点'); Text('详情').fontSize(10).fontColor('rgba(255,255,255,0.36)') }
+        Row({ space: 4 }) { this.keyCap('?'); Text('新手引导').fontSize(10).fontColor('rgba(255,255,255,0.36)') }
+      }
+      .alignItems(VerticalAlign.Center)
+      Blank()
+      Text('原图零裁切 · 环境自动取色')
+        .fontSize(10)
+        .fontColor('rgba(255,255,255,0.28)')
+    }
+    .width('100%')
+    .height(26)
+    .padding({ left: 52, right: 52, bottom: 6 })
+    .alignItems(VerticalAlign.Center)
   }
 
   @Builder

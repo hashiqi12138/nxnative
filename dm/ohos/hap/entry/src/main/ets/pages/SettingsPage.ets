@@ -37,6 +37,8 @@ import { router } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { UpdateRelease, checkForAppUpdate, dismissUpdateVersion, openUpdateLink } from '../common/AppUpdater';
+import { UpdateModal } from '../components/UpdateBanner';
 
 /**
  * The pad's preferences are per game ('pad_<titleId>'): a layout that suits a 2D platformer does not suit a game
@@ -74,8 +76,9 @@ export struct SettingsPage {
   @State fpsDefaultVisible: boolean = true;
   @State aspectMode: string = 'stretch';
   @State opMode: string = 'auto';
-  /** Bytes on disk; -1 while the walk runs. */
+  /** Bytes on disk; -1 when unavailable/unmeasured. */
   @State gamesBytes: number = -1;
+  @State gamesMeasuring: boolean = false;
   @State cacheBytes: number = -1;
   @State busy: boolean = false;
   @State toast: string = '';
@@ -107,8 +110,13 @@ export struct SettingsPage {
   @State changelogOpen: boolean = false;
   @State connectedPadCount: number = 0;
   @State padFaceLayout: string = 'nintendo';
+  @State updateChecking: boolean = false;
+  @State updateStatusText: string = '';
+  @State updateRelease: UpdateRelease | null = null;
+  @State updateModalOpen: boolean = false;
   private toastTimer: number = -1;
   private prefs: preferences.Preferences | null = null;
+  private contentScroller: Scroller = new Scroller();
 
   aboutToAppear(): void {
     this.loadPrefs();
@@ -118,6 +126,42 @@ export struct SettingsPage {
 
   onPageShow(): void {
     this.refreshControllerSummary();
+  }
+
+  onBackPress(): boolean {
+    if (this.updateModalOpen) { this.updateModalOpen = false; return true; }
+    if (this.changelogOpen) { this.changelogOpen = false; return true; }
+    if (this.confirmClear) { this.confirmClear = false; return true; }
+    if (this.pendingRestore.length > 0) { this.pendingRestore = ''; return true; }
+    return false;
+  }
+
+  private checkUpdateNow(): void {
+    if (this.updateChecking) return;
+    this.updateChecking = true;
+    this.updateStatusText = '正在检查最新版本…';
+    const ctx = this.getUIContext().getHostContext() as common.Context | undefined;
+    checkForAppUpdate(ctx, true).then((res) => {
+      this.updateChecking = false;
+      if (!res.ok) {
+        this.updateStatusText = res.error.length > 0 ? res.error : '检查更新失败';
+        this.showToast(this.updateStatusText);
+        return;
+      }
+      if (res.hasUpdate && res.release !== null) {
+        this.updateRelease = res.release;
+        this.updateStatusText = `发现新版本 v${res.release.version}`;
+        this.updateModalOpen = true;
+      } else {
+        this.updateRelease = null;
+        this.updateStatusText = `当前已是最新版本 (v${res.currentVersion})`;
+        this.showToast(this.updateStatusText);
+      }
+    }).catch(() => {
+      this.updateChecking = false;
+      this.updateStatusText = '检查更新失败，请稍后重试';
+      this.showToast(this.updateStatusText);
+    });
   }
 
   private async refreshControllerSummary(): Promise<void> {
@@ -336,6 +380,7 @@ export struct SettingsPage {
    */
   private measure(): void {
     this.gamesBytes = -1;
+    this.gamesMeasuring = true;
     this.cacheBytes = -1;
     const ctx = this.getUIContext().getHostContext();
     const files: string = ctx?.filesDir ?? '';
@@ -343,8 +388,10 @@ export struct SettingsPage {
     this.cacheBytes = cacheSize(files, cache);
     gamesSize(files).then((n: number) => {
       this.gamesBytes = n;
-    }).catch((e: Error) => {
-      this.gamesBytes = 0;
+      this.gamesMeasuring = false;
+    }).catch((_e: Error) => {
+      this.gamesBytes = -1;
+      this.gamesMeasuring = false;
     });
     this.loadSaves(files);
   }
@@ -519,8 +566,8 @@ export struct SettingsPage {
       Button('−')
         .fontSize(Font.body)
         .fontColor(TextToken.primary)
-        .backgroundColor('rgba(255,255,255,0.10)')
-        .borderRadius(Radius.sm)
+        .backgroundColor('rgba(255,255,255,0.09)')
+        .borderRadius(Radius.full)
         .width(40)
         .height(36)
         .onClick(onMinus)
@@ -532,8 +579,8 @@ export struct SettingsPage {
       Button('+')
         .fontSize(Font.body)
         .fontColor(TextToken.primary)
-        .backgroundColor('rgba(255,255,255,0.10)')
-        .borderRadius(Radius.sm)
+        .backgroundColor('rgba(255,255,255,0.09)')
+        .borderRadius(Radius.full)
         .width(40)
         .height(36)
         .onClick(onPlus)
@@ -558,17 +605,20 @@ export struct SettingsPage {
     Button(label)
       .fontSize(Font.label)
       .fontWeight(this.group === idx ? FontWeight.Bold : FontWeight.Regular)
-      .fontColor(this.group === idx ? TextToken.primary : TextToken.secondary)
-      .backgroundColor(this.group === idx ? Control.railActiveBg : 'rgba(0,0,0,0)')
+      .fontColor(this.group === idx ? '#FFFFFF' : TextToken.secondary)
+      .backgroundColor(this.group === idx ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0)')
       .border({
-        width: 1,
-        color: this.group === idx ? Control.railActiveBorder : 'rgba(0,0,0,0)',
-        radius: Radius.md
+        width: this.group === idx ? 1 : 0,
+        color: this.group === idx ? 'rgba(255,255,255,0.16)' : 'rgba(0,0,0,0)',
+        radius: Radius.full
       })
-      .borderRadius(Radius.md)
-      .height(42)
+      .borderRadius(Radius.full)
+      .height(40)
       .width('100%')
-      .onClick(() => { this.group = idx; })
+      .onClick(() => {
+        this.group = idx;
+        this.contentScroller.scrollTo({ xOffset: 0, yOffset: 0 });
+      })
   }
 
   build() {
@@ -623,7 +673,7 @@ export struct SettingsPage {
             .border({ width: { right: 1 }, color: Surface.hairlineSoft })
           }
 
-          Scroll() {
+          Scroll(this.contentScroller) {
             Column({ space: Space.s2 }) {
               if (!this.landscape || this.group === 0) {
                 // ---- 控制 ----
@@ -645,11 +695,12 @@ export struct SettingsPage {
             .layoutWeight(1)
             .alignItems(HorizontalAlign.Start)
             Button('调整 →')
-              .fontSize(Font.label)
-              .fontColor(TextToken.inverse)
-              .backgroundColor(Semantic.accent)
-              .borderRadius(Radius.md)
-              .height(Size.buttonMd)
+              .fontSize(Font.caption)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#05070B')
+              .backgroundColor('#F8FAFC')
+              .borderRadius(Radius.full)
+              .height(34)
               .padding({ left: Space.s4, right: Space.s4 })
               .onClick(() => this.openPadEditor())
           }
@@ -712,7 +763,7 @@ export struct SettingsPage {
               .fontColor(TextToken.secondary)
               .layoutWeight(1)
             Toggle({ type: ToggleType.Switch, isOn: this.fpsDefaultVisible })
-              .selectedColor(Semantic.accent)
+              .selectedColor(Semantic.success)
               .onChange((isOn: boolean) => this.saveHudDefault(isOn))
           }
           .width('100%')
@@ -726,33 +777,37 @@ export struct SettingsPage {
                 .layoutWeight(1)
               Text(this.aspectMode === 'stretch' ? '铺满全屏' : this.aspectMode)
                 .fontSize(Font.caption)
-                .fontColor(Semantic.accent)
+                .fontColor(TextToken.secondary)
             }
             .width('100%')
             Row({ space: Space.s2 }) {
               Button('铺满全屏')
-                .layoutWeight(1).height(32).fontSize(Font.caption)
-                .fontColor(this.aspectMode === 'stretch' ? TextToken.inverse : TextToken.secondary)
-                .backgroundColor(this.aspectMode === 'stretch' ? Semantic.accent : Bg.card)
-                .borderRadius(Radius.sm)
+                .layoutWeight(1).height(34).fontSize(Font.caption)
+                .fontWeight(this.aspectMode === 'stretch' ? FontWeight.Bold : FontWeight.Regular)
+                .fontColor(this.aspectMode === 'stretch' ? '#05070B' : TextToken.secondary)
+                .backgroundColor(this.aspectMode === 'stretch' ? '#F8FAFC' : 'rgba(255,255,255,0.06)')
+                .borderRadius(Radius.full)
                 .onClick(() => this.saveAspectMode('stretch'))
               Button('16:9')
-                .layoutWeight(1).height(32).fontSize(Font.caption)
-                .fontColor(this.aspectMode === '16:9' ? TextToken.inverse : TextToken.secondary)
-                .backgroundColor(this.aspectMode === '16:9' ? Semantic.accent : Bg.card)
-                .borderRadius(Radius.sm)
+                .layoutWeight(1).height(34).fontSize(Font.caption)
+                .fontWeight(this.aspectMode === '16:9' ? FontWeight.Bold : FontWeight.Regular)
+                .fontColor(this.aspectMode === '16:9' ? '#05070B' : TextToken.secondary)
+                .backgroundColor(this.aspectMode === '16:9' ? '#F8FAFC' : 'rgba(255,255,255,0.06)')
+                .borderRadius(Radius.full)
                 .onClick(() => this.saveAspectMode('16:9'))
               Button('4:3')
-                .layoutWeight(1).height(32).fontSize(Font.caption)
-                .fontColor(this.aspectMode === '4:3' ? TextToken.inverse : TextToken.secondary)
-                .backgroundColor(this.aspectMode === '4:3' ? Semantic.accent : Bg.card)
-                .borderRadius(Radius.sm)
+                .layoutWeight(1).height(34).fontSize(Font.caption)
+                .fontWeight(this.aspectMode === '4:3' ? FontWeight.Bold : FontWeight.Regular)
+                .fontColor(this.aspectMode === '4:3' ? '#05070B' : TextToken.secondary)
+                .backgroundColor(this.aspectMode === '4:3' ? '#F8FAFC' : 'rgba(255,255,255,0.06)')
+                .borderRadius(Radius.full)
                 .onClick(() => this.saveAspectMode('4:3'))
               Button('21:9')
-                .layoutWeight(1).height(32).fontSize(Font.caption)
-                .fontColor(this.aspectMode === '21:9' ? TextToken.inverse : TextToken.secondary)
-                .backgroundColor(this.aspectMode === '21:9' ? Semantic.accent : Bg.card)
-                .borderRadius(Radius.sm)
+                .layoutWeight(1).height(34).fontSize(Font.caption)
+                .fontWeight(this.aspectMode === '21:9' ? FontWeight.Bold : FontWeight.Regular)
+                .fontColor(this.aspectMode === '21:9' ? '#05070B' : TextToken.secondary)
+                .backgroundColor(this.aspectMode === '21:9' ? '#F8FAFC' : 'rgba(255,255,255,0.06)')
+                .borderRadius(Radius.full)
                 .onClick(() => this.saveAspectMode('21:9'))
             }
             .width('100%')
@@ -768,27 +823,30 @@ export struct SettingsPage {
                 .layoutWeight(1)
               Text(this.opMode === 'handheld' ? '掌机 720p（省电提帧）' : this.opMode === 'docked' ? '主机 900p+' : '默认配置（推荐）')
                 .fontSize(Font.caption)
-                .fontColor(Semantic.accent)
+                .fontColor(TextToken.secondary)
             }
             .width('100%')
             Row({ space: Space.s2 }) {
               Button('掌机 720p')
-                .layoutWeight(1).height(32).fontSize(Font.caption)
-                .fontColor(this.opMode === 'handheld' ? TextToken.inverse : TextToken.secondary)
-                .backgroundColor(this.opMode === 'handheld' ? Semantic.accent : Bg.card)
-                .borderRadius(Radius.sm)
+                .layoutWeight(1).height(34).fontSize(Font.caption)
+                .fontWeight(this.opMode === 'handheld' ? FontWeight.Bold : FontWeight.Regular)
+                .fontColor(this.opMode === 'handheld' ? '#05070B' : TextToken.secondary)
+                .backgroundColor(this.opMode === 'handheld' ? '#F8FAFC' : 'rgba(255,255,255,0.06)')
+                .borderRadius(Radius.full)
                 .onClick(() => this.saveOpMode('handheld'))
               Button('主机 900p+')
-                .layoutWeight(1).height(32).fontSize(Font.caption)
-                .fontColor(this.opMode === 'docked' ? TextToken.inverse : TextToken.secondary)
-                .backgroundColor(this.opMode === 'docked' ? Semantic.accent : Bg.card)
-                .borderRadius(Radius.sm)
+                .layoutWeight(1).height(34).fontSize(Font.caption)
+                .fontWeight(this.opMode === 'docked' ? FontWeight.Bold : FontWeight.Regular)
+                .fontColor(this.opMode === 'docked' ? '#05070B' : TextToken.secondary)
+                .backgroundColor(this.opMode === 'docked' ? '#F8FAFC' : 'rgba(255,255,255,0.06)')
+                .borderRadius(Radius.full)
                 .onClick(() => this.saveOpMode('docked'))
               Button('默认配置')
-                .layoutWeight(1).height(32).fontSize(Font.caption)
-                .fontColor(this.opMode === 'auto' ? TextToken.inverse : TextToken.secondary)
-                .backgroundColor(this.opMode === 'auto' ? Semantic.accent : Bg.card)
-                .borderRadius(Radius.sm)
+                .layoutWeight(1).height(34).fontSize(Font.caption)
+                .fontWeight(this.opMode === 'auto' ? FontWeight.Bold : FontWeight.Regular)
+                .fontColor(this.opMode === 'auto' ? '#05070B' : TextToken.secondary)
+                .backgroundColor(this.opMode === 'auto' ? '#F8FAFC' : 'rgba(255,255,255,0.06)')
+                .borderRadius(Radius.full)
                 .onClick(() => this.saveOpMode('auto'))
             }
             .width('100%')
@@ -806,11 +864,12 @@ export struct SettingsPage {
                 .fontColor(this.connectedPadCount > 0 ? Semantic.success : TextToken.tertiary)
             }.layoutWeight(1).alignItems(HorizontalAlign.Start)
             Button('管理 →')
-              .fontSize(Font.label)
-              .fontColor(TextToken.inverse)
-              .backgroundColor(Semantic.accent)
-              .borderRadius(Radius.md)
-              .height(Size.buttonMd)
+              .fontSize(Font.caption)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#05070B')
+              .backgroundColor('#F8FAFC')
+              .borderRadius(Radius.full)
+              .height(34)
               .padding({ left: Space.s4, right: Space.s4 })
               .onClick(() => {
                 router.pushUrl({ url: 'pages/ControllerPage' }).catch(() => {
@@ -834,9 +893,9 @@ export struct SettingsPage {
               .fontColor(TextToken.secondary)
               .width(120)
               .textAlign(TextAlign.Start)
-            Text(this.gamesBytes < 0 ? '计算中…' : humanSize(this.gamesBytes))
+            Text(this.gamesMeasuring ? '计算中…' : humanSize(this.gamesBytes))
               .fontSize(Font.label)
-              .fontColor(this.gamesBytes < 0 ? TextToken.tertiary : TextToken.primary)
+              .fontColor(this.gamesMeasuring || this.gamesBytes < 0 ? TextToken.tertiary : TextToken.primary)
               .layoutWeight(1)
               .textAlign(TextAlign.End)
           }
@@ -861,16 +920,16 @@ export struct SettingsPage {
           Row() {
             Blank()
             Button(this.busy ? '清理中…' : '清理缓存')
-              .fontSize(Font.label)
-              .fontColor(this.cacheBytes > 0 ? Semantic.danger : TextToken.tertiary)
-              .backgroundColor('rgba(0,0,0,0)')
+              .fontSize(Font.label - 1)
+              .fontColor(this.cacheBytes > 0 ? '#FFE4E6' : TextToken.tertiary)
+              .backgroundColor(this.cacheBytes > 0 ? 'rgba(244,63,94,0.20)' : 'rgba(255,255,255,0.05)')
               .border({
                 width: 1,
-                color: this.cacheBytes > 0 ? Semantic.danger : Semantic.borderSubtle,
-                radius: Radius.md
+                color: this.cacheBytes > 0 ? 'rgba(251,113,133,0.40)' : 'rgba(255,255,255,0.10)',
+                radius: Radius.full
               })
-              .borderRadius(Radius.md)
-              .height(Size.buttonMd)
+              .borderRadius(Radius.full)
+              .height(36)
               .padding({ left: Space.s5, right: Space.s5 })
               .enabled(this.cacheBytes > 0 && !this.busy)
               .onClick(() => { this.confirmClear = true; })
@@ -918,10 +977,10 @@ export struct SettingsPage {
                 if (s.hasBackup) {
                   Button('恢复备份')
                     .fontSize(Font.caption)
-                    .fontColor(TextToken.secondary)
-                    .backgroundColor('rgba(0,0,0,0)')
-                    .border({ width: 1, color: Semantic.borderSubtle, radius: Radius.md })
-                    .borderRadius(Radius.md)
+                    .fontColor(TextToken.primary)
+                    .backgroundColor('rgba(255,255,255,0.07)')
+                    .border({ width: 1, color: 'rgba(255,255,255,0.14)', radius: Radius.full })
+                    .borderRadius(Radius.full)
                     .height(32)
                     .padding({ left: Space.s3, right: Space.s3 })
                     .onClick(() => { this.pendingRestore = s.titleId; })
@@ -944,11 +1003,24 @@ export struct SettingsPage {
             Row({ space: Space.s2 }) {
               TextInput({ text: this.sourceText, placeholder: '192.168.1.10:28899' })
                 .fontSize(Font.label)
+                .fontColor(TextToken.primary)
+                .placeholderColor(TextToken.tertiary)
+                .backgroundColor('rgba(255,255,255,0.06)')
+                .border({ width: 1, color: 'rgba(255,255,255,0.12)', radius: Radius.full })
+                .borderRadius(Radius.full)
+                .height(38)
+                .padding({ left: Space.s4, right: Space.s4 })
                 .layoutWeight(1)
                 .type(InputType.Normal)
                 .onChange((v: string) => { this.sourceText = v; })
               Button('保存')
-                .fontSize(Font.label)
+                .fontSize(Font.caption)
+                .fontWeight(FontWeight.Bold)
+                .fontColor('#05070B')
+                .backgroundColor('#F8FAFC')
+                .borderRadius(Radius.full)
+                .height(38)
+                .padding({ left: Space.s5, right: Space.s5 })
                 .onClick(() => this.saveSource())
             }.width('100%')
             if (this.sourceSaved.length > 0) {
@@ -965,11 +1037,24 @@ export struct SettingsPage {
             Row({ space: Space.s2 }) {
               TextInput({ text: this.relayText, placeholder: DEFAULT_DIAG_RELAY })
                 .fontSize(Font.label)
+                .fontColor(TextToken.primary)
+                .placeholderColor(TextToken.tertiary)
+                .backgroundColor('rgba(255,255,255,0.06)')
+                .border({ width: 1, color: 'rgba(255,255,255,0.12)', radius: Radius.full })
+                .borderRadius(Radius.full)
+                .height(38)
+                .padding({ left: Space.s4, right: Space.s4 })
                 .layoutWeight(1)
                 .type(InputType.Normal)
                 .onChange((v: string) => { this.relayText = v; })
               Button('保存')
-                .fontSize(Font.label)
+                .fontSize(Font.caption)
+                .fontWeight(FontWeight.Bold)
+                .fontColor('#05070B')
+                .backgroundColor('#F8FAFC')
+                .borderRadius(Radius.full)
+                .height(38)
+                .padding({ left: Space.s5, right: Space.s5 })
                 .onClick(() => this.saveRelay())
             }.width('100%')
             if (this.relaySaved.length > 0) {
@@ -981,26 +1066,29 @@ export struct SettingsPage {
               Button('查看最近日志')
                 .fontSize(Font.caption)
                 .fontColor(TextToken.primary)
-                .backgroundColor(Bg.card)
-                .border({ width: 1, color: Semantic.borderSubtle, radius: Radius.md })
-                .borderRadius(Radius.md)
+                .backgroundColor('rgba(255,255,255,0.07)')
+                .border({ width: 1, color: 'rgba(255,255,255,0.13)', radius: Radius.full })
+                .borderRadius(Radius.full)
                 .height(34)
+                .padding({ left: Space.s4, right: Space.s4 })
                 .onClick(() => this.refreshDiagLogs(false))
               Button('仅看 [RED]')
                 .fontSize(Font.caption)
-                .fontColor(Semantic.warning)
-                .backgroundColor(Bg.card)
-                .border({ width: 1, color: Semantic.borderSubtle, radius: Radius.md })
-                .borderRadius(Radius.md)
+                .fontColor('#FCD34D')
+                .backgroundColor('rgba(245,158,11,0.10)')
+                .border({ width: 1, color: 'rgba(245,158,11,0.32)', radius: Radius.full })
+                .borderRadius(Radius.full)
                 .height(34)
+                .padding({ left: Space.s4, right: Space.s4 })
                 .onClick(() => this.refreshDiagLogs(true))
               Button('存档自检')
                 .fontSize(Font.caption)
                 .fontColor(TextToken.secondary)
-                .backgroundColor(Bg.card)
-                .border({ width: 1, color: Semantic.borderSubtle, radius: Radius.md })
-                .borderRadius(Radius.md)
+                .backgroundColor('rgba(255,255,255,0.06)')
+                .border({ width: 1, color: 'rgba(255,255,255,0.12)', radius: Radius.full })
+                .borderRadius(Radius.full)
                 .height(34)
+                .padding({ left: Space.s4, right: Space.s4 })
                 .onClick(() => this.runSaveTestNow())
             }.width('100%').padding({ top: Space.s1 })
 
@@ -1042,11 +1130,11 @@ export struct SettingsPage {
                   Button('导出')
                     .fontSize(Font.caption)
                     .fontColor(TextToken.primary)
-                    .backgroundColor(Bg.card)
-                    .border({ width: 1, color: Semantic.borderSubtle, radius: Radius.sm })
-                    .borderRadius(Radius.sm)
+                    .backgroundColor('rgba(255,255,255,0.08)')
+                    .border({ width: 1, color: 'rgba(255,255,255,0.14)', radius: Radius.full })
+                    .borderRadius(Radius.full)
                     .height(30)
-                    .padding({ left: 10, right: 10 })
+                    .padding({ left: 12, right: 12 })
                     .onClick(() => { this.exportLocalReport(rep); })
                 }.width('100%').padding({ top: 4, bottom: 4 })
               }, (rep: LocalReportEntry) => rep.titleId + '_' + rep.id)
@@ -1063,6 +1151,33 @@ export struct SettingsPage {
               .fontSize(Font.label).fontColor(TextToken.primary).layoutWeight(1).textAlign(TextAlign.End)
           }.width('100%').padding({ top: Space.s2, bottom: Space.s2 })
             .onClick(() => this.onVersionTap())
+
+          Row({ space: Space.s2 }) {
+            Column({ space: 2 }) {
+              Text('应用更新').fontSize(Font.label).fontColor(TextToken.secondary)
+              Text(this.updateStatusText.length > 0 ? this.updateStatusText : `当前版本 v${this.buildInfo.versionName}`)
+                .fontSize(Font.caption)
+                .fontColor(this.updateRelease !== null ? Semantic.accentHover : TextToken.tertiary)
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+
+            Button(this.updateChecking ? '检查中…' : (this.updateRelease !== null ? '查看新版本' : '检查更新'))
+              .fontSize(Font.caption)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.updateRelease !== null ? '#05070B' : TextToken.primary)
+              .backgroundColor(this.updateRelease !== null ? '#F8FAFC' : 'rgba(255,255,255,0.08)')
+              .border({ width: 1, color: this.updateRelease !== null ? '#FFFFFF' : 'rgba(255,255,255,0.16)', radius: Radius.full })
+              .borderRadius(Radius.full)
+              .height(34)
+              .padding({ left: Space.s4, right: Space.s4 })
+              .enabled(!this.updateChecking)
+              .onClick(() => {
+                if (this.updateRelease !== null) {
+                  this.updateModalOpen = true;
+                } else {
+                  this.checkUpdateNow();
+                }
+              })
+          }.width('100%').padding({ top: Space.s2, bottom: Space.s2 })
           Row() {
             Text('设备').fontSize(Font.label).fontColor(TextToken.secondary).width(120).textAlign(TextAlign.Start)
             Text(`${this.buildInfo.deviceModel} · ${this.buildInfo.arch}`)
@@ -1103,12 +1218,12 @@ export struct SettingsPage {
           Row({ space: Space.s3 }) {
             Blank()
             Button(`更新日志${this.changelog.length > 0 ? ` (${this.changelog[0].version})` : ''}`)
-              .fontSize(Font.label)
+              .fontSize(Font.caption + 1)
               .fontColor(TextToken.primary)
-              .backgroundColor(Surface.glassDark)
-              .border({ width: 1, color: Semantic.borderSubtle, radius: Radius.md })
-              .borderRadius(Radius.md)
-              .height(Size.buttonMd)
+              .backgroundColor('rgba(255,255,255,0.08)')
+              .border({ width: 1, color: 'rgba(255,255,255,0.14)', radius: Radius.full })
+              .borderRadius(Radius.full)
+              .height(36)
               .padding({ left: Space.s5, right: Space.s5 })
               .onClick(() => {
                 if (this.changelog.length === 0) {
@@ -1118,12 +1233,12 @@ export struct SettingsPage {
                 this.changelogOpen = true;
               })
             Button('复制设备与构建信息')
-              .fontSize(Font.label)
+              .fontSize(Font.caption + 1)
               .fontColor(TextToken.secondary)
-              .backgroundColor('rgba(0,0,0,0)')
-              .border({ width: 1, color: Semantic.borderSubtle, radius: Radius.md })
-              .borderRadius(Radius.md)
-              .height(Size.buttonMd)
+              .backgroundColor('rgba(255,255,255,0.05)')
+              .border({ width: 1, color: 'rgba(255,255,255,0.12)', radius: Radius.full })
+              .borderRadius(Radius.full)
+              .height(36)
               .padding({ left: Space.s5, right: Space.s5 })
               .onClick(() => { this.copyBuildSummary(); })
           }
@@ -1161,32 +1276,36 @@ export struct SettingsPage {
               Text('版本更新日志')
                 .fontSize(Font.title)
                 .fontWeight(FontWeight.Bold)
-                .fontColor(TextToken.primary)
+                .fontColor('#FFFFFF')
               Blank()
-              Button('关闭')
+              Button('✕')
                 .fontSize(Font.label)
                 .fontColor(TextToken.secondary)
-                .backgroundColor(Surface.glassDark)
-                .border({ width: 1, color: Semantic.borderSubtle, radius: Radius.md })
-                .borderRadius(Radius.md)
+                .backgroundColor('rgba(255,255,255,0.08)')
+                .border({ width: 1, color: 'rgba(255,255,255,0.12)', radius: Radius.full })
+                .borderRadius(Radius.full)
+                .width(34)
                 .height(34)
-                .padding({ left: Space.s4, right: Space.s4 })
+                .padding(0)
                 .onClick(() => { this.changelogOpen = false; })
             }
             .width('100%')
             Scroll() {
-              Column({ space: Space.s4 }) {
+              Column({ space: Space.s3 }) {
                 ForEach(this.changelog, (rel: ChangelogRelease) => {
                   Column({ space: Space.s2 }) {
                     Row() {
                       Text(rel.version)
                         .fontSize(Font.body)
                         .fontWeight(FontWeight.Bold)
-                        .fontColor(Semantic.accent)
+                        .fontColor('#FFFFFF')
                       Blank()
                       Text(rel.date)
                         .fontSize(Font.caption)
                         .fontColor(TextToken.tertiary)
+                        .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+                        .backgroundColor('rgba(255,255,255,0.06)')
+                        .borderRadius(Radius.full)
                     }
                     .width('100%')
                     ForEach(rel.sections, (sec: ChangelogSection) => {
@@ -1198,7 +1317,8 @@ export struct SettingsPage {
                         ForEach(sec.items, (item: string) => {
                           Text(`• ${item}`)
                             .fontSize(Font.caption)
-                            .fontColor(TextToken.primary)
+                            .fontColor('rgba(226,232,240,0.92)')
+                            .lineHeight(18)
                             .width('100%')
                             .textAlign(TextAlign.Start)
                         }, (item: string, idx: number) => `${rel.version}_${sec.key}_${idx}`)
@@ -1208,10 +1328,10 @@ export struct SettingsPage {
                     }, (sec: ChangelogSection) => `${rel.version}_${sec.key}`)
                   }
                   .width('100%')
-                  .padding(Space.s3)
-                  .backgroundColor(Surface.glassDark)
-                  .border({ width: 1, color: Semantic.borderSubtle, radius: Radius.md })
-                  .borderRadius(Radius.md)
+                  .padding(Space.s4)
+                  .backgroundColor('rgba(255,255,255,0.04)')
+                  .border({ width: 1, color: 'rgba(255,255,255,0.09)', radius: 16 })
+                  .borderRadius(16)
                 }, (rel: ChangelogRelease) => rel.version)
               }
               .width('100%')
@@ -1223,13 +1343,55 @@ export struct SettingsPage {
           .height('80%')
           .constraintSize({ maxWidth: 680 })
           .padding(Space.s5)
-          .backgroundColor(Bg.base)
-          .border({ width: 1, color: Surface.hairlineTop, radius: Radius.lg })
-          .borderRadius(Radius.lg)
+          .linearGradient({
+            angle: 160,
+            colors: [['rgba(26,32,46,0.94)', 0.0], ['rgba(11,14,22,0.96)', 1.0]]
+          })
+          .backgroundBlurStyle(BlurStyle.Thick, { colorMode: ThemeColorMode.DARK })
+          .border({ width: 1, color: 'rgba(255,255,255,0.14)', radius: 26 })
+          .borderRadius(26)
+          .shadow({ radius: 56, color: 'rgba(0,0,0,0.72)', offsetX: 0, offsetY: 18 })
         }
         .width('100%')
         .height('100%')
         .zIndex(Z.modal)
+      }
+
+      if (this.updateModalOpen && this.updateRelease !== null) {
+        UpdateModal({
+          currentVersion: this.buildInfo.versionName,
+          release: this.updateRelease,
+          onDownload: () => {
+            const rel: UpdateRelease | null = this.updateRelease;
+            this.updateModalOpen = false;
+            if (rel !== null) {
+              const ctx = this.getUIContext().getHostContext() as common.Context | undefined;
+              openUpdateLink(ctx, rel.downloadUrl).then((msg: string) => {
+                this.showToast(msg);
+              });
+            }
+          },
+          onCopyLink: () => {
+            const rel: UpdateRelease | null = this.updateRelease;
+            if (rel !== null) {
+              copyToClipboard(rel.downloadUrl).then((ok: boolean) => {
+                this.showToast(ok ? '已复制下载链接' : '复制失败');
+              });
+            }
+          },
+          onIgnore: () => {
+            const rel: UpdateRelease | null = this.updateRelease;
+            this.updateModalOpen = false;
+            this.updateRelease = null;
+            this.updateStatusText = '已忽略该版本更新';
+            if (rel !== null) {
+              const ctx = this.getUIContext().getHostContext() as common.Context | undefined;
+              dismissUpdateVersion(ctx, rel.version).then(() => {});
+              this.showToast(`已忽略 v${rel.version}`);
+            }
+          },
+          onClose: () => { this.updateModalOpen = false; }
+        })
       }
 
       if (this.toast.length > 0) {
@@ -1242,6 +1404,7 @@ export struct SettingsPage {
           .padding({ left: Space.s4, right: Space.s4, top: Space.s2, bottom: Space.s2 })
           .position({ bottom: Space.s5, left: '50%' })
           .translate({ x: '-50%' })
+          .zIndex(Z.toast)
       }
 
       ConfirmDialog({

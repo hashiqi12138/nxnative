@@ -20,6 +20,12 @@
 #include "nvn_raytrace.h"
 #include "nvn_timestamp.h"
 #include "../../host/front.h"
+// Upstream's virtual-pool bounds code uses MIN without defining it here: on Apple it arrives through a system
+// header this port does not include, so the build stopped at "call to undeclared function 'MIN'". Guarded, so a
+// platform that does define it keeps its own.
+#ifndef MIN
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#endif
 #include "nvn_dirty.h"
 #include "nvn_hmap.h"
 #include "nvn_ft_hash.h"
@@ -45,6 +51,8 @@
 #include <os/lock.h>
 #include <stdatomic.h>
 
+extern void vk_pool_set_flags(const void *, int);
+
 // ---------- Slot table, thunks, unimplemented stubs ----------
 typedef struct { _Atomic uint64_t cnt; void *fn; } nvn_slot_t;
 nvn_slot_t nvn_slot[NVN_NFUNC];                 // The thunk accesses it by i*16; the layout must not change
@@ -66,11 +74,31 @@ void *nvn_real[NVN_NFUNC];               // DM_NVN_PROF: the real implementation
 _Atomic uint64_t nvn_prof_ticks[NVN_NFUNC]; // DM_NVN_PROF: cumulative time of each function (cntvct counts)
 static uint8_t g_unimpl_seen[NVN_NFUNC];
 
+static const char *nvn_unimpl_severity(const char *name) {
+    if (!name) return "P1";
+    if (!strncmp(name, "nvnCommandBufferDraw", 20) || !strncmp(name, "nvnCommandBufferDispatch", 24) ||
+        !strncmp(name, "nvnCommandBufferBind", 20) || !strncmp(name, "nvnCommandBufferSet", 19) ||
+        !strncmp(name, "nvnCommandBufferCopy", 20) || !strncmp(name, "nvnCommandBufferClear", 21) ||
+        !strncmp(name, "nvnQueueSubmit", 14) || !strncmp(name, "nvnQueuePresent", 15) ||
+        !strncmp(name, "nvnDeviceInitialize", 19) || !strncmp(name, "nvnWindow", 9))
+        return "P0";
+    if (!strncmp(name, "nvnDlss", 7) || strstr(name, "DebugLabel") ||
+        strstr(name, "DebugGroup") || strstr(name, "DebugMarker"))
+        return "P2";
+    return "P1";
+}
+
 uint64_t nvn_unimpl_c(nvn_slot_t *slot, uint64_t x0, uint64_t x1, uint64_t x2) {
     unsigned i = (unsigned)(slot - nvn_slot);
+    const char *sev = nvn_unimpl_severity(nvn_names[i]);
     if (!g_unimpl_seen[i]) {   // a flag, not a count (nvn_slot counts the calls): one byte counted up wrapped at 256, and a function called every few frames printed its "once" line again and again (Super Mario RPG: 15 times in six minutes)
         g_unimpl_seen[i] = 1;
-        LOG("[RED] NVN unimplemented function called: %s (x0=%#llx x1=%#llx x2=%#llx)", nvn_names[i], x0, x1, x2);
+        LOG("[RED][%s] NVN unimplemented function called: %s (x0=%#llx x1=%#llx x2=%#llx)", sev, nvn_names[i], x0, x1, x2);
+    }
+    if (sev[1] == '0') {
+        static int strict = -1;
+        if (strict < 0) { const char *e = getenv("DM_NVN_STRICT"); strict = e && atoi(e) != 0; }
+        if (strict) die("NVN P0 unimplemented function %s (DM_NVN_STRICT=1)", nvn_names[i]);
     }
     return 0;
 }
@@ -141,6 +169,7 @@ NVN(nvnDeviceInitialize, NVNboolean, NVNdevice *d, const NVNdeviceBuilder *b) {
     o->origin = NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT; mtl_set_origin_lower_left(1);   // NVN's default; every game so far switched to upper-left right away, Link's Awakening keeps it
     mtl_device_reset_depth();   // NVN's default depth mode: near = -w (GL), fresh per-device shader count
     OLOG("DeviceInitialize %p flags=%#x", (void *)d, o->flags);
+    { static int dn; if (dn < 8) { dn++; LOG("[nvn] DeviceInitialize %p flags=%#x caller=%p", (void *)d, o->flags, __builtin_return_address(0)); } }
     return 1;
 }
 NVN(nvnDeviceFinalize, void, NVNdevice *d) { ((dev_t_ *)d)->magic = 0; }
@@ -1703,7 +1732,9 @@ NVN(nvnQueueInitialize, NVNboolean, NVNqueue *q, const NVNqueueBuilder *b) {
     // not rewrite that queue state (Xenoblade 2 creates its queue first).
     *(queue_t *)q = (queue_t){MAGIC('Q', 'U', 'E', 'U'), d, 0,
                             !d || ((const dev_t_ *)d)->origin == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT, nvn_new_serial()};
-    OLOG("QueueInitialize %p", (void *)q); return 1;
+    OLOG("QueueInitialize %p", (void *)q);
+    { static int qn; if (qn < 8) { qn++; LOG("[nvn] QueueInitialize %p dev=%p caller=%p", (void *)q, (void *)d, __builtin_return_address(0)); } }
+    return 1;
 }
 NVN(nvnQueueFinalize, void, NVNqueue *q) {
     nvn_queue_forget((queue_t *)q);
@@ -1916,7 +1947,12 @@ static __attribute__((noinline, cold)) uint8_t *cmd_alloc_slow(cmd_t *o, uint32_
         o->cb((NVNcommandBuffer *)o, NVN_COMMAND_BUFFER_MEMORY_EVENT_OUT_OF_COMMAND_MEMORY, size, o->cb_data);
     }
     if (cs_on()) { pthread_mutex_lock(&g_cs_mu); g_cs.bytes += size; g_cs.recs++; pthread_mutex_unlock(&g_cs_mu); }
-    uint8_t *p = o->cur; o->cur += size; o->used += size; put_hdr(p, 0, size);
+    uint8_t *p = o->cur; o->cur += size; o->used += size;
+#if defined(DM_OHOS)
+    { extern void dm_crash_ensure_installed(void) __attribute__((weak)); if (dm_crash_ensure_installed) dm_crash_ensure_installed(); }
+    dm_guest_write_prepare(p, size);
+#endif
+    put_hdr(p, 0, size);
     if (o->recording == 2) { o->begin = p; o->recording = 1; }
     if (o->recording) cmd_own_at(o, p);
     if (o->recording) {
@@ -1993,7 +2029,7 @@ static inline __attribute__((always_inline)) int nvn_piece_record(const void *li
     if (__builtin_expect(rem < 8u, 0)) { memset(h, 0, sizeof *h); return nvn_piece_record_bad(list, v, p, pe, h); }
     memcpy(h, p, sizeof *h);
     uint32_t sz = h->size;
-    if (__builtin_expect((size_t)(sz - 8u) <= rem - 8u && !(sz & 7u), 1)) return 1;
+    if (__builtin_expect((size_t)(sz - 8u) <= rem - 8u && !(sz & 7u) && h->op != OP_END && h->op != OP_JUMP && h->op != OP_CALL, 1)) return 1;
     return nvn_piece_record_bad(list, v, p, pe, h);
 }
 // In real NVN (verified in SDK 1.6.0 subsdk1: 0x7c3ec / 0x7c668), FenceSync and WaitSync write control-memory tokens (opcodes 5 / 6), never command memory.
@@ -5656,6 +5692,7 @@ NVN_NOPROTO(nvnCommandBufferSetControlMemoryCallbackEnabled, void, NVNcommandBuf
 // The host identifies stages by the control section and does not use the extension field: convert to plain NVNshaderData and hand it to SetShaders.
 typedef struct { NVNbufferAddress data; const void *control; uint64_t ext; } shader_data_ext;
 NVN_NOPROTO(nvnProgramSetShadersExt, NVNboolean, NVNprogram *p, int n, const shader_data_ext *sd) {
+    { static int dn; if (dn < 6) { dn++; LOG("[dbg] ProgramSetShadersExt p=%p n=%d ctl0=%p", (void *)p, n, n ? sd[0].control : 0); } }   // TEMP DIAG
     if (n < 0 || n > 6) { LOG("[RED] ProgramSetShadersExt stage count %d", n); return 0; }
     NVNshaderData plain[6];
     for (int i = 0; i < n; i++) { plain[i].data = sd[i].data; plain[i].control = sd[i].control; if (sd[i].ext) ONCE_LOG("ProgramSetShadersExt extension field nonzero (%#llx): unused by the host", (unsigned long long)sd[i].ext); }

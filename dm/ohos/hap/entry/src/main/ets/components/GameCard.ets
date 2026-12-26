@@ -37,7 +37,9 @@ export struct GameCard {
   /** A human size such as "14.7 GB". */
   @Prop sizeLabel: string = '';
   /** The cover image's absolute path, or '' for the placeholder. */
-  @Prop iconPath: string = '';
+  @Prop @Watch('onIconChanged') iconPath: string = '';
+  /** True in the landscape horizontal focus dock: hides captions on unfocused tiles for calm cinema minimalism. */
+  @Prop dockCompact: boolean = false;
   /** The cover's edge length; the portrait list passes a smaller value. */
   @Prop coverSize: number = Size.cardCoverLandscape;
   /** The current state. */
@@ -60,63 +62,54 @@ export struct GameCard {
   @State private imgFailed: boolean = false;
   @State private pressed: boolean = false;
 
-  /** Layered geometric art placeholder for packs without icon.jpg (or failed image decode). */
+  private onIconChanged(): void {
+    this.imgFailed = false;
+  }
+
+  /** Restrained frosted-obsidian placeholder for packs without icon.jpg (no giant monogram box). */
   @Builder
   placeholderCover() {
-    Stack({ alignContent: Alignment.BottomEnd }) {
-      Column()
-        .width('100%')
-        .height('100%')
-        .linearGradient({
-          angle: 145,
-          colors: [
-            [CoverPalette.lighten(CoverPalette.forTitle(this.titleId), 0.10), 0.0],
-            [CoverPalette.forTitle(this.titleId), 0.45],
-            [CoverPalette.darken(CoverPalette.forTitle(this.titleId), 0.38), 1.0]
-          ]
-        })
+    Column() {
+      Circle({ width: 9, height: 9 })
+        .fill(CoverPalette.forTitle(this.titleId))
+        .shadow({ radius: 14, color: CoverPalette.forTitle(this.titleId), offsetX: 0, offsetY: 0 })
 
-      // Top-left subtle specular sheen
-      Column()
-        .width('100%')
-        .height('100%')
-        .radialGradient({
-          center: ['18%', '14%'],
-          radius: '75%',
-          colors: [['rgba(255,255,255,0.16)', 0.0], ['rgba(255,255,255,0.0)', 1.0]]
-        })
+      Blank()
 
-      // Monogram texture
-      Text(CoverPalette.initialOf(this.name))
-        .fontSize(Math.round(this.coverSize * 0.56))
-        .fontWeight(FontWeight.Bold)
-        .fontColor('rgba(255,255,255,0.14)')
-        .lineHeight(Math.round(this.coverSize * 0.56) * 1.05)
-        .margin({ right: this.coverSize * 0.04, bottom: -this.coverSize * 0.06 })
-
-      // Bottom subtle scrim + micro titleId stamp
-      Row() {
-        Column()
-          .width(3)
-          .height(12)
-          .borderRadius(Radius.full)
-          .backgroundColor(isSwitch2(this.titleId) ? Semantic.coral : Semantic.accent)
-          .margin({ right: 6 })
-        Text(this.titleId.substring(0, 8))
+      Column({ space: 3 }) {
+        Text(this.name.length > 0 ? this.name : this.titleId)
+          .fontSize(this.dockCompact ? 10 : Math.max(12, Math.round(this.coverSize * 0.095)))
+          .fontWeight(FontWeight.Medium)
+          .fontColor('rgba(241,245,249,0.90)')
+          .maxLines(this.dockCompact ? 1 : 2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+          .textAlign(TextAlign.Start)
+        Text(this.dockCompact
+          ? (isSwitch2(this.titleId) ? 'S2' : 'S1')
+          : `${isSwitch2(this.titleId) ? 'S2' : 'S1'} · ${this.titleId.substring(0, 8)}`)
           .fontSize(Font.micro)
-          .fontColor('rgba(241,245,249,0.58)')
-          .letterSpacing(0.8)
+          .fontColor('rgba(203,213,225,0.44)')
+          .letterSpacing(0.4)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+          .textAlign(TextAlign.Start)
       }
       .width('100%')
-      .padding({ left: 10, right: 10, bottom: 8, top: 14 })
-      .alignItems(VerticalAlign.Center)
-      .linearGradient({
-        angle: 180,
-        colors: [['rgba(8,12,20,0.0)', 0.0], ['rgba(8,12,20,0.68)', 1.0]]
-      })
     }
     .width('100%')
     .height('100%')
+    .padding(Math.round(this.coverSize * 0.11))
+    .alignItems(HorizontalAlign.Start)
+    .linearGradient({
+      angle: 155,
+      colors: [
+        [CoverPalette.rgba(CoverPalette.forTitle(this.titleId), 0.30), 0.0],
+        ['rgba(20,25,36,0.95)', 0.55],
+        ['rgba(10,13,20,0.98)', 1.0]
+      ]
+    })
   }
 
   /** Real cover artwork using HarmonyOS fileUri with automatic fallback on error. */
@@ -182,83 +175,32 @@ export struct GameCard {
     return TextToken.tertiary;
   }
 
+  /** Size of the squircle tile itself: focused tile swells gracefully in the horizontal dock (62 -> 76vp). */
+  private tileDim(): number {
+    if (this.dockCompact && this.state === CardState.Focus) {
+      return Math.round(this.coverSize * 1.22);
+    }
+    return this.coverSize;
+  }
+
+  private squircleRadius(): number {
+    return Math.round(this.tileDim() * 0.22);
+  }
+
   build() {
-    Column({ space: 6 }) {
-      Stack({ alignContent: Alignment.TopStart }) {
+    Column({ space: 8 }) {
+      // Untouched 1:1 square icon surface: zero stamped pills or dark vignette covering the artwork
+      Stack({ alignContent: Alignment.Center }) {
         if (this.iconPath.length > 0 && !this.imgFailed) {
           this.realCover()
         } else {
           this.placeholderCover()
         }
 
-        // Top subtle vignette so corner pills always read crisply on bright covers
-        Column()
-          .width('100%')
-          .height(36)
-          .linearGradient({
-            angle: 180,
-            colors: [['rgba(8,12,20,0.58)', 0.0], ['rgba(8,12,20,0.0)', 1.0]]
-          })
-
         if (this.state === CardState.Launching) {
           this.launchingOverlay()
         } else if (this.state === CardState.Verifying) {
           this.verifyingOverlay()
-        }
-
-        // Top-left: Switch 1 / Switch 2 platform pill + critical status badge
-        Row({ space: 4 }) {
-          Text(isSwitch2(this.titleId) ? 'S2' : 'S1')
-            .fontSize(Font.micro)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(isSwitch2(this.titleId) ? Platform.s2Text : Platform.s1Text)
-            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-            .backgroundColor(isSwitch2(this.titleId) ? Platform.s2Bg : Platform.s1Bg)
-            .border({
-              width: 1,
-              color: isSwitch2(this.titleId) ? Platform.s2Border : Platform.s1Border,
-              radius: Radius.sm
-            })
-            .borderRadius(Radius.sm)
-
-          ForEach(this.coverBadges().shown, (b: BadgeSpec) => {
-            Text(b.text)
-              .fontSize(Font.micro)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(b.color)
-              .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-              .backgroundColor(Surface.pillBg)
-              .border({ width: 1, color: Semantic.borderSubtle, radius: Radius.sm })
-              .borderRadius(Radius.sm)
-          }, (b: BadgeSpec) => b.text)
-
-          if (this.coverBadges().overflow > 0) {
-            Text('+' + this.coverBadges().overflow)
-              .fontSize(Font.micro)
-              .fontColor(TextToken.secondary)
-              .padding({ left: 5, right: 5, top: 2, bottom: 2 })
-              .backgroundColor(Surface.pillBg)
-              .borderRadius(Radius.sm)
-          }
-        }
-        .margin({ left: 6, top: 6 })
-
-        // Top-right: measured FPS pill (properly corner-aligned, zero hardcoded coverSize math)
-        if (this.perfLabel.length > 0) {
-          Row({ space: 4 }) {
-            Circle({ width: 5, height: 5 })
-              .fill(this.perfColor())
-            Text(this.perfLabel)
-              .fontSize(Font.micro)
-              .fontWeight(FontWeight.Bold)
-              .fontColor(this.perfColor())
-          }
-          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-          .backgroundColor(Surface.pillBg)
-          .border({ width: 1, color: Semantic.borderSubtle, radius: Radius.sm })
-          .borderRadius(Radius.sm)
-          .alignSelf(ItemAlign.End)
-          .position({ right: 6, top: 6 })
         }
 
         // Bottom edge: running job progress bar
@@ -275,54 +217,60 @@ export struct GameCard {
           .position({ left: 0, bottom: 0 })
         }
       }
-      .width(this.coverSize)
-      .height(this.coverSize)
+      .width(this.tileDim())
+      .height(this.tileDim())
       .flexShrink(0)
-      .borderRadius(Radius.cover)
+      .borderRadius(this.squircleRadius())
       .clip(true)
       .border({
         width: this.state === CardState.Focus || this.state === CardState.Verifying ? Size.focusRing : 1,
         color: this.state === CardState.Verifying ? Semantic.warning
           : (this.state === CardState.Focus
-            ? (isSwitch2(this.titleId) ? Platform.s2Text : TextToken.primary)
-            : Surface.hairlineTop),
-        radius: Radius.cover
+            ? 'rgba(255,255,255,0.92)'
+            : 'rgba(255,255,255,0.12)'),
+        radius: this.squircleRadius()
       })
       .shadow(this.state === CardState.Focus
-        ? { radius: 26, color: CoverPalette.rgba(CoverPalette.forTitle(this.titleId), 0.52), offsetX: 0, offsetY: 8 }
-        : { radius: 12, color: 'rgba(0,0,0,0.38)', offsetX: 0, offsetY: 4 })
-      .opacity(this.state === CardState.Incomplete ? 0.45 : 1)
+        ? { radius: 26, color: CoverPalette.rgba(CoverPalette.forTitle(this.titleId), 0.62), offsetX: 0, offsetY: 10 }
+        : { radius: 12, color: 'rgba(0,0,0,0.42)', offsetX: 0, offsetY: 5 })
+      .opacity(this.state === CardState.Incomplete ? 0.45 : (this.state === CardState.Focus ? 1 : (this.dockCompact ? 0.66 : 0.86)))
+      .animation({ duration: Motion.duration(260), curve: Motion.curve })
 
-      // Caption block: 2-line title + concise size/status line (preserves 'GB · 可运行' for nxctl)
+      // Clean typography metadata below the icon (landscape dock shows caption on focused tile only)
       Column({ space: 2 }) {
         Text(this.name.length > 0 ? this.name : this.titleId)
-          .fontSize(Font.label)
+          .fontSize(this.dockCompact ? Font.micro + 1 : Font.caption + 1)
           .fontWeight(this.state === CardState.Focus ? FontWeight.Bold : FontWeight.Medium)
           .fontColor(this.state === CardState.Incomplete ? TextToken.tertiary : TextToken.primary)
-          .lineHeight(18)
-          .maxLines(2)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .width(this.coverSize)
-          .textAlign(TextAlign.Center)
-        Text(this.state === CardState.Incomplete
-          ? `${this.sizeLabel} · 数据不完整`
-          : `${this.sizeLabel} · 可运行`)
-          .fontSize(Font.caption)
-          .fontColor(TextToken.secondary)
+          .lineHeight(15)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .width(this.coverSize)
+          .width(this.dockCompact ? Math.round(this.coverSize * 1.48) : this.coverSize)
           .textAlign(TextAlign.Center)
+        if (!this.dockCompact) {
+          Text(this.state === CardState.Incomplete
+            ? `${isSwitch2(this.titleId) ? 'S2' : 'S1'} · ${this.sizeLabel} · 数据不完整`
+            : `${isSwitch2(this.titleId) ? 'S2' : 'S1'} · ${this.sizeLabel} · 可运行`)
+            .fontSize(Font.micro + 1)
+            .fontColor(TextToken.secondary)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width(this.coverSize)
+            .textAlign(TextAlign.Center)
+        }
       }
-      .width(this.coverSize)
+      .width(this.dockCompact ? Math.round(this.coverSize * 1.48) : this.coverSize)
       .alignItems(HorizontalAlign.Center)
+      .opacity(this.dockCompact ? (this.state === CardState.Focus ? 1 : 0) : 1)
+      .animation({ duration: Motion.duration(220), curve: Motion.curve })
     }
-    .width(this.coverSize)
-    .height(this.coverSize + 60)
+    .width(this.dockCompact ? Math.round(this.coverSize * 1.24) + 10 : this.coverSize)
+    .height(this.dockCompact ? Math.round(this.coverSize * 1.22) + 22 : this.coverSize + 48)
+    .justifyContent(FlexAlign.End)
     .alignItems(HorizontalAlign.Center)
     .scale({
-      x: this.pressed ? Motion.scalePress : (this.state === CardState.Focus ? Motion.scaleFocus : 1),
-      y: this.pressed ? Motion.scalePress : (this.state === CardState.Focus ? Motion.scaleFocus : 1)
+      x: this.pressed ? Motion.scalePress : 1,
+      y: this.pressed ? Motion.scalePress : 1
     })
     .animation({ duration: Motion.duration(Motion.base), curve: Motion.curve })
     .onTouch((e: TouchEvent) => {

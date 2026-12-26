@@ -8,15 +8,20 @@ import { Surface, Text as TextToken, Semantic, Space, Font, Radius, Motion, Size
 export struct AddGameCard {
   @Prop coverSize: number = Size.cardCoverLandscape;
   @Prop focused: boolean = false;
+  @Prop dockCompact: boolean = false;
   @State pressed: boolean = false;
   onActivate: () => void = () => {};
 
+  private squircleRadius(): number {
+    return Math.round(this.coverSize * 0.22);
+  }
+
   build() {
-    Column({ space: 6 }) {
+    Column({ space: 8 }) {
       Column({ space: Space.s2 }) {
         Text('+')
           .fontSize(Math.round(this.coverSize * 0.24))
-          .fontColor(this.focused ? Semantic.accent : TextToken.secondary)
+          .fontColor(this.focused ? TextToken.primary : TextToken.secondary)
           .fontWeight(FontWeight.Lighter)
           .lineHeight(Math.round(this.coverSize * 0.24) * 1.1)
       }
@@ -25,12 +30,12 @@ export struct AddGameCard {
       .flexShrink(0)
       .justifyContent(FlexAlign.Center)
       .alignItems(HorizontalAlign.Center)
-      .backgroundColor(Surface.glassCard)
-      .borderRadius(Radius.cover)
+      .backgroundColor('rgba(255,255,255,0.04)')
+      .borderRadius(this.squircleRadius())
       .border({
         width: this.focused ? Size.focusRing : 1,
-        color: this.focused ? Semantic.accent : Surface.hairlineTop,
-        radius: Radius.cover,
+        color: this.focused ? 'rgba(255,255,255,0.85)' : 'rgba(255,255,255,0.20)',
+        radius: this.squircleRadius(),
         style: BorderStyle.Dashed
       })
       .shadow(this.focused
@@ -39,26 +44,30 @@ export struct AddGameCard {
 
       Column({ space: 2 }) {
         Text('添加游戏')
-          .fontSize(Font.label)
+          .fontSize(this.dockCompact ? Font.caption : Font.caption + 1)
           .fontWeight(FontWeight.Medium)
           .fontColor(TextToken.secondary)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .width(this.coverSize)
+          .width(this.dockCompact ? this.coverSize + 14 : this.coverSize)
           .textAlign(TextAlign.Center)
-        Text('选择 .nxpk 游戏包')
-          .fontSize(Font.caption)
-          .fontColor(TextToken.tertiary)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .width(this.coverSize)
-          .textAlign(TextAlign.Center)
+        if (!this.dockCompact) {
+          Text('导入 .nxpk')
+            .fontSize(Font.micro + 1)
+            .fontColor(TextToken.tertiary)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width(this.coverSize)
+            .textAlign(TextAlign.Center)
+        }
       }
-      .width(this.coverSize)
+      .width(this.dockCompact ? this.coverSize + 14 : this.coverSize)
       .alignItems(HorizontalAlign.Center)
+      .opacity(this.dockCompact ? (this.focused ? 1 : 0) : 1)
     }
-    .width(this.coverSize)
-    .height(this.coverSize + 60)
+    .width(this.dockCompact ? Math.round(this.coverSize * 1.24) + 10 : this.coverSize)
+    .height(this.dockCompact ? Math.round(this.coverSize * 1.22) + 22 : this.coverSize + 48)
+    .justifyContent(FlexAlign.End)
     .alignItems(HorizontalAlign.Center)
     .scale({
       x: this.pressed ? Motion.scalePress : (this.focused ? Motion.scaleFocus : 1),

@@ -641,7 +641,7 @@ static vkimg_t *vk_tex_(const tex_t *t) {
         if (!im->packaged) { im->packaged = 1; pkg_upload(im, t, f); }
         else {
             uint64_t now = nvn_dirty_now();
-            if (now != im->pkg_seen && nvn_dirty_since_span(im->pkg_span, t->mem, t->L.size, im->pkg_stamp)) pkg_upload(im, t, f);   // pages written since the upload
+            if ((!im->sparse_pkg && !im->pkg_span) || (now != im->pkg_seen && nvn_dirty_since_span(im->pkg_span, t->mem, t->L.size, im->pkg_stamp))) pkg_upload(im, t, f);   // pages written since the upload (or untracked storage)
             im->pkg_seen = now;
         }
     } else if (fresh) {
@@ -912,8 +912,9 @@ VkImageView vk_tex_view(const tex_t *t, const view_t *vw, int dim, int arrayed, 
     // a 3D image drawn into: the view's layers are depth slices of its level (the image is 2D-array compatible). Xenoblade Chronicles 3 renders its 16x16x16 colour grading
     // LUT one slice per pass through 2D views at layers 0-15; clamped to the image's one layer, every slice went to slice 0, and the graded title sky came out flat blue
     uint32_t nlay = as_attachment && im->vtype == VK_IMAGE_VIEW_TYPE_3D ? (im->d >> lv0 ? im->d >> lv0 : 1) : im->layers;
-    uint32_t ly0 = vw && vw->set_layers ? vw->min_layer : 0, nly = vw && vw->set_layers ? vw->nlayers : nlay - ly0;
-    if (ly0 >= nlay) ly0 = nlay - 1; if (!nly || ly0 + nly > nlay) nly = nlay - ly0;
+    uint32_t ly0 = vw && vw->set_layers ? vw->min_layer : 0;
+    if (ly0 >= nlay) { VKRED_ONCE(207, "texture view starts at layer %u past the %u of its image: an empty slot", ly0, nlay); return VK_NULL_HANDLE; }
+    uint32_t nly = vw && vw->set_layers && vw->nlayers ? vw->nlayers : nlay - ly0;
     int target = vw && vw->set_target ? vw->target : im->target;
     VkImageViewType type = vtype_of(target);
     // what the shader declares wins over the object's target (a 2D render target sampled as an array, a cube face read as 2D)
@@ -921,7 +922,10 @@ VkImageView vk_tex_view(const tex_t *t, const view_t *vw, int dim, int arrayed, 
         VkImageViewType want = dim == 0 ? (arrayed ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D) : dim == 1 ? (arrayed ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D) :
                                dim == 2 ? VK_IMAGE_VIEW_TYPE_3D : dim == 3 ? (arrayed ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : VK_IMAGE_VIEW_TYPE_CUBE) : type;
         if (want == VK_IMAGE_VIEW_TYPE_2D && type == VK_IMAGE_VIEW_TYPE_2D_ARRAY) nly = 1;
-        if ((want == VK_IMAGE_VIEW_TYPE_CUBE || want == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) && (im->layers < 6 || nly % 6)) want = type;   // not a cube: keep it as it is
+        if ((want == VK_IMAGE_VIEW_TYPE_CUBE || want == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) && nly % 6) {
+            if (im->layers >= 6 && (ly0 + nly) * 6 <= nlay) { ly0 *= 6; nly *= 6; }
+            else want = type;   // not a cube: keep it as it is
+        }
         if (want == VK_IMAGE_VIEW_TYPE_CUBE) nly = 6;
         if (want == VK_IMAGE_VIEW_TYPE_3D && im->d == 1) want = type;
         if ((want == VK_IMAGE_VIEW_TYPE_1D || want == VK_IMAGE_VIEW_TYPE_1D_ARRAY) != (type == VK_IMAGE_VIEW_TYPE_1D || type == VK_IMAGE_VIEW_TYPE_1D_ARRAY)) want = type;
@@ -929,6 +933,14 @@ VkImageView vk_tex_view(const tex_t *t, const view_t *vw, int dim, int arrayed, 
     }
     if (as_attachment) { type = im->layers > 1 && nly > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : (im->vtype == VK_IMAGE_VIEW_TYPE_3D ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D); nlv = 1; }
     if (type == VK_IMAGE_VIEW_TYPE_2D || type == VK_IMAGE_VIEW_TYPE_1D || type == VK_IMAGE_VIEW_TYPE_3D) nly = 1;
+    if (ly0 + nly > nlay) {
+        uint32_t cut = nlay - ly0;
+        if (type == VK_IMAGE_VIEW_TYPE_CUBE || type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) cut -= cut % 6;
+        if (type == VK_IMAGE_VIEW_TYPE_CUBE && cut > 6) cut = 6;
+        if (!cut) { VKRED_ONCE(207, "texture view has no usable layers from %u of %u (type %d): an empty slot", ly0, nlay, type); return VK_NULL_HANDLE; }
+        nly = cut;
+    }
+    if (type == VK_IMAGE_VIEW_TYPE_CUBE && nly > 6) nly = 6;
     VkImageAspectFlags aspect = im->aspect;
     if (aspect == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) && !as_attachment)
         aspect = (!f->depth || t->stencil || (vw && vw->set_dsmode && vw->dsmode == 1)) ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;   // (STENCIL8 alone may be stored combined)
@@ -1056,6 +1068,37 @@ void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
     pthread_mutex_unlock(&g_rmu);
 }
 void mtl_set_tex_pool_n(int n) { (void)n; }
+void vk_tex_pool_move(int from, int to, int count) {
+    if (count <= 0 || from == to || from < 0 || to < 0) return;
+    pthread_mutex_lock(&g_rmu);
+    int need = to + count;
+    if (need > g_ntreg) {
+        int n = need + 1024;
+        g_treg = realloc(g_treg, (size_t)n * sizeof *g_treg);
+        memset(g_treg + g_ntreg, 0, (size_t)(n - g_ntreg) * sizeof *g_treg);
+        g_ntreg = n;
+    }
+    for (int i = 0; i < count; i++) {
+        int s = from + i, d = to + i;
+        free(g_treg[d].old);
+        g_treg[d].old = NULL;
+        if (s < g_ntreg && g_treg[s].cur.ok) {
+            g_treg[d] = g_treg[s];
+            memset(&g_treg[s], 0, sizeof g_treg[s]);
+        } else {
+            memset(&g_treg[d], 0, sizeof g_treg[d]);
+            if (s < g_ntreg) {
+                free(g_treg[s].old);
+                memset(&g_treg[s], 0, sizeof g_treg[s]);
+            }
+        }
+#if defined(DM_OHOS)
+        vk_seen_clear((uint32_t)s);
+#endif
+    }
+    g_tex_gen++;
+    pthread_mutex_unlock(&g_rmu);
+}
 static __thread treg_ver t_treg;   // the version a lookup found, copied (the table may be rewritten or grow meanwhile)
 vkimg_t *vk_tex_by_id(int tid, const view_t **view_out, const tex_t **tex_out) {
     uint64_t job = nvn_replaying_job();

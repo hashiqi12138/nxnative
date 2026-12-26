@@ -54,12 +54,12 @@ export struct ImportPanel {
         Column()
           .layoutWeight(Math.max(1, this.percent))
           .height(Size.progressHeight)
-          .linearGradient({ angle: 0, colors: [[Semantic.accent, 0.0], [Semantic.accentHover, 1.0]] })
+          .backgroundColor('#F8FAFC')
           .borderRadius({ topLeft: 999, bottomLeft: 999 })
         Column()
           .layoutWeight(Math.max(1, 100 - this.percent))
           .height(Size.progressHeight)
-          .backgroundColor('rgba(255,255,255,0.06)')
+          .backgroundColor('rgba(255,255,255,0.10)')
           .borderRadius({ topRight: 999, bottomRight: 999 })
       }
       .width('100%')
@@ -98,21 +98,21 @@ export struct ImportPanel {
       Row({ space: Space.s3 }) {
         Blank()
         Button('后台继续')
-          .fontSize(Font.label)
+          .fontSize(Font.label - 1)
           .fontColor(TextToken.primary)
-          .backgroundColor('rgba(0,0,0,0)')
-          .border({ width: 1, color: Semantic.borderSubtle, radius: Radius.md })
-          .borderRadius(Radius.md)
-          .height(Size.buttonMd)
+          .backgroundColor('rgba(255,255,255,0.08)')
+          .border({ width: 1, color: 'rgba(255,255,255,0.14)', radius: Radius.full })
+          .borderRadius(Radius.full)
+          .height(38)
           .padding({ left: Space.s5, right: Space.s5 })
           .onClick(() => this.onBackground())
         Button('取消导入')
-          .fontSize(Font.label)
-          .fontColor(Semantic.danger)
-          .backgroundColor('rgba(0,0,0,0)')
-          .border({ width: 1, color: Semantic.danger, radius: Radius.md })
-          .borderRadius(Radius.md)
-          .height(Size.buttonMd)
+          .fontSize(Font.label - 1)
+          .fontColor('#FFE4E6')
+          .backgroundColor('rgba(244,63,94,0.22)')
+          .border({ width: 1, color: 'rgba(251,113,133,0.40)', radius: Radius.full })
+          .borderRadius(Radius.full)
+          .height(38)
           .padding({ left: Space.s5, right: Space.s5 })
           .onClick(() => this.onCancel())
       }
@@ -120,8 +120,13 @@ export struct ImportPanel {
     }
     .width('100%')
     .padding({ left: Space.s6, right: Space.s6, top: Space.s3, bottom: Space.s5 })
-    .backgroundColor(Bg.elevated)
-    .borderRadius({ topLeft: Radius.lg, topRight: Radius.lg })
+    .linearGradient({
+      angle: 160,
+      colors: [['rgba(26,32,46,0.95)', 0.0], ['rgba(11,14,22,0.98)', 1.0]]
+    })
+    .backgroundBlurStyle(BlurStyle.Thick, { colorMode: ThemeColorMode.DARK })
+    .border({ width: { top: 1 }, color: 'rgba(255,255,255,0.14)' })
+    .borderRadius({ topLeft: 26, topRight: 26 })
     .zIndex(Z.sheet)
   }
 }

@@ -413,48 +413,49 @@ export function gamesDir(filesDir: string): string {
 }
 
 /**
- * Sum a directory tree's file sizes.
- *
- * The walk visits directories breadth-first and stops after `budget` files. A full 41k-file pack undercounts at
- * a low budget (measured: 3.6 GB reported for a 14.75 GB pack at 20000), so the budget is generous; the cost is
- * one stat per file, which the import already pays thousands of times.
+ * Measure one directory tree asynchronously via the native POSIX worker thread (no UI blocking, no truncation,
+ * raw byte filenames, O_NOFOLLOW). Returns -1 on error.
  */
-function treeSize(path: string, budget: number): number {
-  let total: number = 0;
-  let seen: number = 0;
-  const stack: string[] = [path];
-  while (stack.length > 0 && seen < budget) {
-    const cur: string = stack.pop() as string;
-    let names: string[] = [];
-    try {
-      names = fs.listFileSync(cur);
-    } catch (e) {
-      continue;
-    }
-    for (const n of names) {
-      const p: string = cur + '/' + n;
-      seen++;
-      if (seen >= budget) break;
-      try {
-        const st = fs.statSync(p);
-        if (st.isDirectory()) {
-          stack.push(p);
-        } else {
-          total += st.size;
-        }
-      } catch (e) {
-        // an unreadable entry is not worth failing the listing for
-      }
-    }
+export async function measureGameSizeAsync(root: string): Promise<number> {
+  try {
+    const n: number = await dmhost.treeSize(root);
+    return typeof n === 'number' && !isNaN(n) ? n : -1;
+  } catch (e) {
+    dmhost.log(`library: treeSize failed for ${root}: ${e}`);
+    return -1;
   }
-  // A walk that ran out of budget returns -1, not the partial sum it had counted so far.
-  //
-  // The partial sum is a plausible-looking number that is simply wrong, and the library then shows it as the game's
-  // size: Tears of the Kingdom read "4.3 GB" against a real 17.65 GB after an incremental import (measured
-  // 2026-11-23) because its 41k files did not fit the 60 s budget. -1 is what humanSize() already renders as
-  // "未测", so an incomplete walk now says so instead of lying.
-  if (stack.length > 0 || seen >= budget) return -1;
-  return total;
+}
+
+/**
+ * Fill in .meta.json sizes for games currently marked -1 (cache miss or fresh import) off the UI thread.
+ * Returns true when at least one game's cached size was updated.
+ */
+export async function refreshMissingSizesAsync(entries: GameEntry[], attempted: Set<string>, skipTitle: string): Promise<boolean> {
+  let updated: boolean = false;
+  for (const g of entries) {
+    if (g.sizeBytes >= 0) continue;
+    if (skipTitle.length > 0 && g.titleId === skipTitle) continue;
+    const key: string = `${g.titleId}:${g.stamp}`;
+    if (attempted.has(key)) continue;
+    attempted.add(key);
+    const bytes: number = await measureGameSizeAsync(g.root);
+    if (bytes < 0) continue;
+    // Skip writeback if the game was deleted or replaced while the worker walked it.
+    let curStamp: string = '';
+    let stillDir: boolean = false;
+    try {
+      stillDir = fs.lstatSync(g.root).isDirectory();
+      if (stillDir) curStamp = fs.readTextSync(g.root + '/.stamp').trim();
+    } catch (e) {
+      if (!stillDir) continue;
+      curStamp = '';
+    }
+    if (!stillDir || curStamp !== g.stamp) continue;
+    const iconRel: string = g.iconPath.length > 0 ? 'icon.jpg' : '';
+    writeMeta(g.root, g.stamp, g.name, bytes, isStartable(g.root), iconRel, g.nameZh);
+    updated = true;
+  }
+  return updated;
 }
 
 /** Read the pack's own metadata file when it names a display name. */
@@ -553,11 +554,9 @@ export function listGames(filesDir: string): GameEntry[] {
       hasData = isStartable(root);
       name = readPackName(root);
       nameZh = readPackNameZh(root);
-      // 400k entries. Measured on the device 2026-11-23: Tears of the Kingdom holds 306,955 entries (304,281 of
-      // them files), not the ~41k the earlier 60k budget assumed — so its walk never finished and its card said
-      // "未测". This runs once per pack (the answer is cached in .meta.json), so a few seconds for a real size is the
-      // right trade; the budget is a runaway guard, not a performance limit.
-      size = treeSize(root, 400000);
+      // Defer the full tree walk off the UI thread (LibraryPage fills it in via measureGameSizeAsync / dmhost.treeSize)
+      // so a 300k-entry pack (e.g. TOTK) never trips THREAD_BLOCK_3S/6S on a cold cache miss.
+      size = -1;
       icon = '';
       try {
         if (fs.accessSync(root + '/icon.jpg')) icon = 'icon.jpg';
@@ -593,12 +592,28 @@ export function listGames(filesDir: string): GameEntry[] {
   return out;
 }
 
+/**
+ * Delete one game's data asynchronously on the native worker thread (raw POSIX byte names + O_NOFOLLOW).
+ * Prevents UI THREAD_BLOCK_6S watchdogs on multi-GB packs and survives corrupted non-UTF-8 filenames.
+ */
+export async function deleteGameAsync(filesDir: string, titleId: string): Promise<boolean> {
+  if (!/^[0-9A-Fa-f]{16}$/.test(titleId)) return false;
+  const root: string = gamesDir(filesDir) + '/' + titleId;
+  try {
+    return await dmhost.removeTree(root);
+  } catch (e) {
+    dmhost.log(`library: deleteGameAsync failed for ${titleId}: ${e}`);
+    return false;
+  }
+}
+
 /** Delete one game's data. Returns false when the directory was not there. */
 export function deleteGame(filesDir: string, titleId: string): boolean {
+  if (!/^[0-9A-Fa-f]{16}$/.test(titleId)) return false;
   const root: string = gamesDir(filesDir) + '/' + titleId;
   let isDir: boolean = false;
   try {
-    isDir = fs.statSync(root).isDirectory();
+    isDir = fs.lstatSync(root).isDirectory();
   } catch (e) {
     return false;
   }
@@ -615,7 +630,7 @@ export function deleteGame(filesDir: string, titleId: string): boolean {
 export function removeTree(path: string): boolean {
   let isDir: boolean = false;
   try {
-    isDir = fs.statSync(path).isDirectory();
+    isDir = fs.lstatSync(path).isDirectory();
   } catch (e) {
     return false;
   }
@@ -723,78 +738,9 @@ export function gameVersion(root: string): string {
 
 // ---- the settings page's data group: what the sandbox is using, and what can be thrown away ----
 
-/**
- * Bytes the game trees occupy, walked in slices.
- *
- * The walk yields every YIELD_EVERY entries: 41k stat() calls on the UI thread trip HarmonyOS's
- * THREAD_BLOCK_3S watchdog, which force-exits the app (measured on this device - the settings page opened and the
- * process was killed three seconds later). The same trap cost the P2.1 import four iterations.
- */
-const YIELD_EVERY: number = 400;
-
-/** A directory being walked, with the cursor into its listing. */
-interface WalkFrame {
-  dir: string;
-  names: string[];
-  at: number;
-}
-
-function treeSizeAsync(root: string, budget: number): Promise<number> {
-  return new Promise<number>((resolve: (v: number) => void) => {
-    let total: number = 0;
-    let seen: number = 0;
-    let sinceYield: number = 0;
-    // Explicit frames with a cursor each: a bare directory stack loses its place when the walk yields in the
-    // middle of a listing, which made this never finish (measured: "计算中…" for good).
-    const stack: WalkFrame[] = [];
-    try {
-      stack.push({ dir: root, names: fs.listFileSync(root), at: 0 });
-    } catch (e) {
-      resolve(0);
-      return;
-    }
-    const step: () => void = () => {
-      while (stack.length > 0) {
-        const frame: WalkFrame = stack[stack.length - 1];
-        if (frame.at >= frame.names.length) {
-          stack.pop();
-          continue;
-        }
-        const n: string = frame.names[frame.at];
-        frame.at++;
-        const p: string = frame.dir + '/' + n;
-        try {
-          const st = fs.statSync(p);
-          if (st.isDirectory()) {
-            try {
-              stack.push({ dir: p, names: fs.listFileSync(p), at: 0 });
-            } catch (e) {
-              // an unreadable directory contributes nothing
-            }
-          } else {
-            total += st.size;
-          }
-        } catch (e) {
-          // a file that vanished mid-walk: its bytes are gone anyway
-        }
-        seen++;
-        if (seen >= budget) { resolve(total); return; }
-        sinceYield++;
-        if (sinceYield >= YIELD_EVERY) {
-          sinceYield = 0;
-          setTimeout(step, 1);
-          return;
-        }
-      }
-      resolve(total);
-    };
-    step();
-  });
-}
-
-/** Bytes the game trees occupy, yielding so the UI thread stays alive. */
+/** Exact bytes occupied by all game trees, walked asynchronously on the native POSIX worker thread. */
 export async function gamesSize(filesDir: string): Promise<number> {
-  return await treeSizeAsync(gamesDir(filesDir), 60000);
+  return await measureGameSizeAsync(gamesDir(filesDir));
 }
 
 /**

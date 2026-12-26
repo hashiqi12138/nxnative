@@ -18,116 +18,151 @@ export struct TopBar {
   @Prop showTabs: boolean = false;
   /** Active download indicator badge on the Downloads tab. */
   @Prop downloadActive: boolean = false;
+  /** Optional newer release tag (e.g. '0.9.0') shown as a quiet top-right capsule pill. */
+  @Prop updateVersion: string = '';
+  /** Whether to show the subtle replay-guide '?' circle button. */
+  @Prop showGuide: boolean = false;
   onTabChange: (tab: string) => void = (_tab: string) => {};
   onAdd: () => void = () => {};
   onSettings: () => void = () => {};
+  onOpenUpdate: () => void = () => {};
+  onOpenGuide: () => void = () => {};
 
   build() {
-    Row({ space: Space.s3 }) {
-      // Brand mark: dual-accent console split pill (Switch 1 Cyan / Switch 2 Coral)
+    Stack({ alignContent: Alignment.Center }) {
+      // Left brand + right action cluster
       Row({ space: Space.s2 }) {
-        Column({ space: 2 }) {
-          Column()
-            .width(6)
-            .height(10)
-            .borderRadius({ topLeft: Radius.full, topRight: Radius.full, bottomLeft: 2, bottomRight: 2 })
-            .backgroundColor(Semantic.accent)
-          Column()
-            .width(6)
-            .height(10)
-            .borderRadius({ topLeft: 2, topRight: 2, bottomLeft: Radius.full, bottomRight: Radius.full })
-            .backgroundColor(Semantic.coral)
+        // Brand mark: real app icon with quiet NXOHOS wordmark
+        Row({ space: Space.s2 }) {
+          Image($r('app.media.startIcon'))
+            .width(26)
+            .height(26)
+            .borderRadius(7)
+            .objectFit(ImageFit.Cover)
+          Text(this.title)
+            .fontSize(13)
+            .fontColor(TextToken.primary)
+            .fontWeight(FontWeight.Bold)
+            .letterSpacing(2.0)
         }
-        Text(this.title)
-          .fontSize(Font.title)
-          .fontColor(TextToken.primary)
-          .fontWeight(FontWeight.Bold)
-          .letterSpacing(1.2)
+        .alignItems(VerticalAlign.Center)
+
+        Blank()
+
+        // Minimalist luminous in-app update capsule (only when a genuinely newer version exists)
+        if (this.updateVersion.length > 0) {
+          Button() {
+            Row({ space: 6 }) {
+              Circle({ width: 6, height: 6 })
+                .fill(Semantic.accent)
+              Text(`v${this.updateVersion} · 可更新`)
+                .fontSize(Font.micro)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#E0F2FE')
+            }
+            .alignItems(VerticalAlign.Center)
+          }
+          .backgroundColor('rgba(56,189,248,0.14)')
+          .border({ width: 1, color: 'rgba(56,189,248,0.38)', radius: Radius.full })
+          .borderRadius(Radius.full)
+          .height(32)
+          .padding({ left: 10, right: 12 })
+          .onClick(() => this.onOpenUpdate())
+          .accessibilityText(`发现新版本 v${this.updateVersion}`)
+          .accessibilityRole(AccessibilityRoleType.BUTTON)
+        }
+
+        if (this.showGuide) {
+          Button('?')
+            .fontSize(Font.label)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(TextToken.secondary)
+            .backgroundColor(Control.pillBg)
+            .border({ width: 1, color: Control.pillBorder, radius: Radius.full })
+            .borderRadius(Radius.full)
+            .width(32)
+            .height(32)
+            .padding(0)
+            .onClick(() => this.onOpenGuide())
+            .accessibilityText('新手引导')
+            .accessibilityRole(AccessibilityRoleType.BUTTON)
+        }
+
+        if (this.showAdd) {
+          Button('+')
+            .fontSize(18)
+            .fontWeight(FontWeight.Regular)
+            .fontColor(TextToken.primary)
+            .backgroundColor(Control.pillBg)
+            .border({ width: 1, color: Control.pillBorder, radius: Radius.full })
+            .borderRadius(Radius.full)
+            .width(32)
+            .height(32)
+            .padding(0)
+            .onClick(() => this.onAdd())
+            .accessibilityText('导入游戏')
+            .accessibilityRole(AccessibilityRoleType.BUTTON)
+        }
       }
+      .width('100%')
       .alignItems(VerticalAlign.Center)
 
+      // Dead-center segmented tab capsule matching v3 prototype
       if (this.showTabs) {
-        Row({ space: 4 }) {
+        Row({ space: 2 }) {
           Button('游戏库')
-            .fontSize(Font.label)
-            .fontWeight(this.activeTab === 'library' ? FontWeight.Bold : FontWeight.Regular)
-            .fontColor(this.activeTab === 'library' ? TextToken.inverse : TextToken.secondary)
-            .backgroundColor(this.activeTab === 'library' ? Semantic.accent : 'rgba(0,0,0,0)')
+            .fontSize(Font.caption)
+            .fontWeight(this.activeTab === 'library' ? FontWeight.Bold : FontWeight.Medium)
+            .fontColor(this.activeTab === 'library' ? TextToken.primary : TextToken.secondary)
+            .backgroundColor(this.activeTab === 'library' ? 'rgba(255,255,255,0.14)' : 'rgba(0,0,0,0)')
+            .border({ width: this.activeTab === 'library' ? 1 : 0, color: 'rgba(255,255,255,0.14)', radius: Radius.full })
             .borderRadius(Radius.full)
-            .height(32)
+            .height(30)
             .padding({ left: Space.s4, right: Space.s4 })
             .onClick(() => this.onTabChange('library'))
 
           Button() {
             Row({ space: 6 }) {
               Text('下载库')
-                .fontSize(Font.label)
-                .fontWeight(this.activeTab === 'downloads' ? FontWeight.Bold : FontWeight.Regular)
-                .fontColor(this.activeTab === 'downloads' ? TextToken.inverse : TextToken.secondary)
+                .fontSize(Font.caption)
+                .fontWeight(this.activeTab === 'downloads' ? FontWeight.Bold : FontWeight.Medium)
+                .fontColor(this.activeTab === 'downloads' ? TextToken.primary : TextToken.secondary)
               if (this.downloadActive) {
                 Circle({ width: 6, height: 6 })
-                  .fill(this.activeTab === 'downloads' ? TextToken.inverse : Semantic.coral)
+                  .fill(Semantic.accent)
               }
             }
             .alignItems(VerticalAlign.Center)
           }
-          .backgroundColor(this.activeTab === 'downloads' ? Semantic.accent : 'rgba(0,0,0,0)')
+          .backgroundColor(this.activeTab === 'downloads' ? 'rgba(255,255,255,0.14)' : 'rgba(0,0,0,0)')
+          .border({ width: this.activeTab === 'downloads' ? 1 : 0, color: 'rgba(255,255,255,0.14)', radius: Radius.full })
           .borderRadius(Radius.full)
-          .height(32)
+          .height(30)
           .padding({ left: Space.s4, right: Space.s4 })
           .onClick(() => this.onTabChange('downloads'))
+
+          Button('设置')
+            .fontSize(Font.caption)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(TextToken.secondary)
+            .backgroundColor('rgba(0,0,0,0)')
+            .borderRadius(Radius.full)
+            .height(30)
+            .padding({ left: Space.s4, right: Space.s4 })
+            .onClick(() => this.onSettings())
+            .accessibilityText('设置')
+            .accessibilityRole(AccessibilityRoleType.BUTTON)
         }
         .padding(3)
         .backgroundColor(Control.pillBg)
         .borderRadius(Radius.full)
-        .border({ width: 1, color: Control.pillBorder })
-        .margin({ left: Space.s3 })
+        .border({ width: 1, color: 'rgba(255,255,255,0.08)' })
       }
-
-      Blank()
-
-      // Low-profile secondary utility actions (Import + Settings)
-      if (this.showAdd) {
-        Button() {
-          Row({ space: 5 }) {
-            Text('+')
-              .fontSize(Font.body)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(TextToken.primary)
-            Text('导入')
-              .fontSize(Font.label)
-              .fontColor(TextToken.secondary)
-          }
-          .alignItems(VerticalAlign.Center)
-        }
-        .backgroundColor(Control.pillBg)
-        .border({ width: 1, color: Control.pillBorder, radius: Radius.full })
-        .borderRadius(Radius.full)
-        .height(34)
-        .padding({ left: 12, right: 14 })
-        .onClick(() => this.onAdd())
-        .accessibilityText('导入游戏')
-        .accessibilityRole(AccessibilityRoleType.BUTTON)
-      }
-
-      Button('设置')
-        .fontSize(Font.label)
-        .fontColor(TextToken.secondary)
-        .backgroundColor(Control.pillBg)
-        .border({ width: 1, color: Control.pillBorder, radius: Radius.full })
-        .borderRadius(Radius.full)
-        .height(34)
-        .padding({ left: 14, right: 14 })
-        .onClick(() => this.onSettings())
-        .accessibilityText('设置')
-        .accessibilityRole(AccessibilityRoleType.BUTTON)
     }
     .width('100%')
     .height(this.barHeight)
-    .padding({ left: Space.s6, right: Space.s6 })
-    .backgroundColor(Surface.glassBar)
-    .backgroundBlurStyle(BlurStyle.Thin, { colorMode: ThemeColorMode.DARK })
-    .border({ width: { bottom: 1 }, color: Surface.hairlineSoft })
+    .padding({ left: 48, right: 48 })
+    .backgroundColor('rgba(0,0,0,0)')
     .zIndex(Z.sticky)
   }
 }

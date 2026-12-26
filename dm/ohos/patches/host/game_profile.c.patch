@@ -1,0 +1,21 @@
+diff --git a/host/game_profile.c b/host/game_profile.c
+index 172cc7f8c..24fbeab15 100644
+--- a/host/game_profile.c
++++ b/host/game_profile.c
+@@ -205,7 +205,7 @@ static int parse_text_locked(char *text) {
+         while (n && line[n - 1] == '\r') line[--n] = 0;
+         if (!n || line[0] == '#') continue;
+         int pidx = 0;
+-        if (sscanf(line, "[program %d]", &pidx) == 1) {
++        if (sscanf(line, "[program %d]", &pidx) == 1 || sscanf(line, "program\t%d", &pidx) == 1) {
+             if (g_nprogs >= DM_GAME_MAX_PROGS) break;
+             cur = &g_progs[g_nprogs++];
+             dm_game_default_fill(cur);
+@@ -222,6 +222,7 @@ static int parse_text_locked(char *text) {
+         if (!t1) continue;
+         *t1 = 0;
+         char *v1 = t1 + 1;
++        if (!strcmp(line, "modules")) for (char *q = v1; *q; q++) if (*q == '\t') *q = ' ';
+         char *t2 = strchr(v1, '\t');
+         char *v2 = NULL;
+         if (t2) { *t2 = 0; v2 = t2 + 1; }

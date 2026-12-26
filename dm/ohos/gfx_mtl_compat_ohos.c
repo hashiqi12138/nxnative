@@ -261,7 +261,10 @@ int nvn_dirty_defrag(int (*remap_ro)(void *, size_t)) { (void)remap_ro; return 0
 
 // ---- host front end / movie / debug hooks ----
 int front_ctrl_support(int min, int max) { (void)min; (void)max; return 0; }   // no controller applet on OHOS
-int mavc_bt709(const mavc *a, int h) { (void)a; (void)h; return 0; }            // AVC decoder is M2/M3 work; hle_movie.c gets no BT.709 hint
+int front_fullscreen_handoff(void) { return -1; }
+void vk_tex_pool_move(int from, int to, int count);
+void mtl_tex_pool_move(int from, int to, int count) { vk_tex_pool_move(from, to, count); }
+// mavc_bt709 is implemented in movie_avc_ohos.c alongside the OH_VideoDecoder backend.
 // Upstream's post-first-use question for a registered texture (nvn_ft_poll): the Metal backend answers from its storage copy.
 // Forward tex_dirty_upload rewrites (nvn_ft_poll) into the Vulkan texture cache so CPU-filled
 // textures written without an NVN flush (e.g. TotK's 121-layer ASTC terrain arrays) get uploaded.

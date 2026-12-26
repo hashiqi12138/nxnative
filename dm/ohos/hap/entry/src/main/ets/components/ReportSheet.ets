@@ -143,11 +143,11 @@ export struct ReportSheet {
           .onClick(() => { if (!this.busy) this.onClose(); })
 
         Scroll() {
-          Column({ space: Space.s3 }) {
+          Column({ space: Space.s2 + 2 }) {
             Row() {
               Column({ space: 2 }) {
                 Text('故障上报与诊断打包')
-                  .fontSize(Font.title)
+                  .fontSize(Font.title - 1)
                   .fontWeight(FontWeight.Bold)
                   .fontColor(TextToken.primary)
                 Text(`${this.gameName.length > 0 ? this.gameName : this.titleId} · 无需电脑 hdc`)
@@ -156,59 +156,65 @@ export struct ReportSheet {
               }.layoutWeight(1).alignItems(HorizontalAlign.Start)
 
               Button('✕')
-                .fontSize(Font.body)
+                .fontSize(Font.label)
                 .fontColor(TextToken.secondary)
                 .backgroundColor('rgba(255,255,255,0.08)')
+                .border({ width: 1, color: 'rgba(255,255,255,0.12)', radius: Radius.full })
                 .borderRadius(Radius.full)
                 .width(34)
                 .height(34)
+                .padding(0)
                 .enabled(!this.busy)
                 .onClick(() => this.onClose())
+                .accessibilityText('关闭')
             }.width('100%')
 
-            // Symptom chips
+            // Symptom chips (fits cleanly on 1 row in landscape)
             Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
               ForEach(SYMPTOMS, (sym: string) => {
                 Button(sym)
                   .fontSize(Font.caption)
-                  .fontColor(this.category === sym ? TextToken.inverse : TextToken.secondary)
-                  .backgroundColor(this.category === sym ? Semantic.accent : Bg.card)
-                  .border({ width: 1, color: this.category === sym ? Semantic.accent : Semantic.borderSubtle, radius: Radius.full })
+                  .fontWeight(this.category === sym ? FontWeight.Bold : FontWeight.Regular)
+                  .fontColor(this.category === sym ? '#05070B' : TextToken.secondary)
+                  .backgroundColor(this.category === sym ? '#F8FAFC' : 'rgba(255,255,255,0.06)')
+                  .border({ width: 1, color: this.category === sym ? '#FFFFFF' : 'rgba(255,255,255,0.10)', radius: Radius.full })
                   .borderRadius(Radius.full)
                   .height(30)
-                  .padding({ left: 12, right: 12 })
-                  .margin({ right: 8, bottom: 8 })
+                  .padding({ left: 11, right: 11 })
+                  .margin({ right: 6, bottom: 6 })
                   .onClick(() => { this.category = sym; this.lastZipPath = ''; })
               }, (sym: string) => sym)
             }.width('100%')
 
             TextInput({ text: this.note, placeholder: '简述触发步骤或现象（可选，例如：进神庙后花屏）' })
-              .fontSize(Font.label)
+              .fontSize(Font.caption + 1)
               .fontColor(TextToken.primary)
               .placeholderColor(TextToken.tertiary)
-              .backgroundColor(Bg.card)
-              .borderRadius(Radius.md)
-              .height(40)
+              .backgroundColor('rgba(255,255,255,0.06)')
+              .border({ width: 1, color: 'rgba(255,255,255,0.12)', radius: Radius.full })
+              .borderRadius(Radius.full)
+              .padding({ left: Space.s4, right: Space.s4 })
+              .height(36)
               .width('100%')
               .onChange((v: string) => { this.note = v; this.lastZipPath = ''; })
 
             Row({ space: Space.s4 }) {
               Row({ space: 6 }) {
                 Toggle({ type: ToggleType.Checkbox, isOn: this.includeSave })
-                  .selectedColor(Semantic.accent)
+                  .selectedColor(Semantic.success)
                   .onChange((v: boolean) => { this.includeSave = v; this.lastZipPath = ''; })
                 Text('附带存档').fontSize(Font.caption).fontColor(TextToken.secondary)
               }
               Row({ space: 6 }) {
                 Toggle({ type: ToggleType.Checkbox, isOn: this.includeShaders })
-                  .selectedColor(Semantic.accent)
+                  .selectedColor(Semantic.success)
                   .onChange((v: boolean) => { this.includeShaders = v; this.lastZipPath = ''; })
                 Text('缺失着色器').fontSize(Font.caption).fontColor(TextToken.secondary)
               }
               if (this.inGame) {
                 Row({ space: 6 }) {
                   Toggle({ type: ToggleType.Checkbox, isOn: this.includeFrames })
-                    .selectedColor(Semantic.accent)
+                    .selectedColor(Semantic.success)
                     .onChange((v: boolean) => { this.includeFrames = v; })
                   Text('导出帧历史').fontSize(Font.caption).fontColor(TextToken.secondary)
                 }
@@ -224,18 +230,20 @@ export struct ReportSheet {
                   .layoutWeight(1)
                 Button('复制诊断码')
                   .fontSize(Font.caption)
-                  .fontColor(TextToken.inverse)
-                  .backgroundColor(Semantic.success)
-                  .borderRadius(Radius.sm)
+                  .fontWeight(FontWeight.Bold)
+                  .fontColor('#D1FAE5')
+                  .backgroundColor('rgba(16,185,129,0.22)')
+                  .border({ width: 1, color: 'rgba(52,211,153,0.42)', radius: Radius.full })
+                  .borderRadius(Radius.full)
                   .height(30)
-                  .padding({ left: 10, right: 10 })
+                  .padding({ left: 12, right: 12 })
                   .onClick(() => { copyToClipboard(this.diagCode); promptAction.showToast({ message: '已复制 ' + this.diagCode }); })
               }
               .width('100%')
               .padding(Space.s3)
-              .backgroundColor('rgba(16,185,129,0.12)')
-              .border({ width: 1, color: Semantic.success, radius: Radius.md })
-              .borderRadius(Radius.md)
+              .backgroundColor('rgba(16,185,129,0.10)')
+              .border({ width: 1, color: 'rgba(52,211,153,0.34)', radius: 14 })
+              .borderRadius(14)
             }
 
             if (this.statusMsg.length > 0) {
@@ -248,43 +256,49 @@ export struct ReportSheet {
             Row({ space: Space.s2 }) {
               Button(this.busy ? '处理中…' : '保存到文件 (.zip)')
                 .layoutWeight(1)
-                .height(40)
-                .fontSize(Font.label)
-                .fontColor(TextToken.inverse)
-                .backgroundColor(Semantic.accent)
-                .borderRadius(Radius.md)
+                .height(38)
+                .fontSize(Font.caption + 1)
+                .fontWeight(FontWeight.Bold)
+                .fontColor('#05070B')
+                .backgroundColor('#F8FAFC')
+                .borderRadius(Radius.full)
                 .enabled(!this.busy)
                 .onClick(() => { this.doExportFile(); })
 
               Button('上传获取诊断码')
                 .layoutWeight(1)
-                .height(40)
-                .fontSize(Font.label)
+                .height(38)
+                .fontSize(Font.caption + 1)
                 .fontColor(TextToken.primary)
-                .backgroundColor(Bg.card)
-                .border({ width: 1, color: Semantic.borderSubtle, radius: Radius.md })
-                .borderRadius(Radius.md)
+                .backgroundColor('rgba(255,255,255,0.08)')
+                .border({ width: 1, color: 'rgba(255,255,255,0.14)', radius: Radius.full })
+                .borderRadius(Radius.full)
                 .enabled(!this.busy)
                 .onClick(() => { this.doUpload(); })
             }.width('100%')
 
             Button('复制 GitHub Issue 诊断摘要')
               .width('100%')
-              .height(36)
+              .height(34)
               .fontSize(Font.caption)
               .fontColor(TextToken.secondary)
-              .backgroundColor('rgba(255,255,255,0.06)')
-              .borderRadius(Radius.md)
+              .backgroundColor('rgba(255,255,255,0.05)')
+              .borderRadius(Radius.full)
               .enabled(!this.busy)
               .onClick(() => { this.doCopyIssue(); })
           }
-          .padding(Space.s5)
+          .padding({ left: 22, right: 22, top: 18, bottom: 16 })
         }
-        .width('86%')
-        .constraintSize({ maxWidth: 520, maxHeight: '88%' })
-        .backgroundColor(Bg.elevated)
-        .border({ width: 1, color: Semantic.borderSubtle, radius: Radius.lg })
-        .borderRadius(Radius.lg)
+        .width('90%')
+        .constraintSize({ maxWidth: 620, maxHeight: '90%' })
+        .linearGradient({
+          angle: 160,
+          colors: [['rgba(26,32,46,0.94)', 0.0], ['rgba(11,14,22,0.96)', 1.0]]
+        })
+        .backgroundBlurStyle(BlurStyle.Thick, { colorMode: ThemeColorMode.DARK })
+        .border({ width: 1, color: 'rgba(255,255,255,0.14)', radius: 26 })
+        .borderRadius(26)
+        .shadow({ radius: 56, color: 'rgba(0,0,0,0.72)', offsetX: 0, offsetY: 18 })
       }
       .width('100%')
       .height('100%')

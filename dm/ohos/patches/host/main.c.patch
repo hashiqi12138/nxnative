@@ -1,3 +1,5 @@
+diff --git a/host/main.c b/host/main.c
+index 1d2e93166..b9fc4b0e8 100644
 --- a/host/main.c
 +++ b/host/main.c
 @@ -11,14 +11,17 @@
@@ -19,7 +21,7 @@
      guest_gate_stack(0);   // the guest code runs on this thread's own stack: its SVCs get a stack of their own
      { void dm_oodle_serve_maybe(int); dm_oodle_serve_maybe(0); }   // DM_OODLE_SERVE tool mode: the game's own Oodle decoder over stdin / stdout (hle_oodle.c, exits when the input ends)
      uint32_t hmain = svc_thread_main_init();   // Main thread handle: x0 of nnosInitialize (stored in an sdk global, used by ThreadManagerImplByHorizon); x1 = pointer to the argument area
-@@ -68,6 +71,21 @@
+@@ -68,6 +71,21 @@ static void guest_main(void) {
      LOG(">>> nnMain"); ((fn0)req("nnMain"))();
      LOG("nnMain returned");
  }
@@ -41,18 +43,7 @@
  
  struct dm_flags g_flag;
  uint64_t g_t0_ns;
-@@ -86,8 +104,9 @@
-     return age > 0 ? mono - (uint64_t)age : mono;
- }
- 
--#ifdef DM_GAME_MULTI
-+#if defined(DM_GAME_MULTI) && !defined(DM_GAME_RT)
- // A host over the programs of a multi-program application (game.py header_multi): the profile of the program DM_PROGRAM names, program 0 without it. One run is one program (hle_oe.c)
-+// A runtime host's table is filled from the pack (OHOS P4.1): game_profile_rt.c owns dm_game_cur there.
- const dm_game_t *dm_game_cur(void) {
-     static const dm_game_t *g;
-     if (!g) {
-@@ -130,6 +149,21 @@
+@@ -120,6 +138,21 @@ static void host_preload(int argc, char **argv) {
      flags_init();
      { void dm_diag_samplers_start(void); dm_diag_samplers_start(); }   // DM_MEMSTAT / DM_THRCPU (memstat.m): after the iOS front end has set the env files' switches
      if (argc < 2) die("usage: dmhost <dir> [mod...] [-- game arguments...]");

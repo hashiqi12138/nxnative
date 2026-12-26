@@ -60,8 +60,8 @@ DBG = [] if a.release else ['-g']
 obj = out / 'obj'; gen = out / 'gen'; obj.mkdir(parents=True, exist_ok=True); (gen / NAME).mkdir(parents=True, exist_ok=True)
 
 # ---- generated headers ---------------------------------------------------------------------------------------------------------------------
-subprocess.run([sys.executable, str(DM / 'games/game.py'), 'header', a.game or '-', str(gen / NAME / 'game_profile.h')]
-               + (['--runtime'] if a.profile == 'runtime' else []), check=True)
+stale_gp = gen / NAME / 'game_profile.h'
+if stale_gp.exists(): stale_gp.unlink()
 subprocess.run([sys.executable, str(DM / 'tools/gen_arm32_bridges.py'), str(gen / NAME / 'arm32_bridges_gen.h')], check=True)
 if a.profile == 'runtime' and a.game:   # the rows a pack carries; kept beside the library so a device test can push it
     subprocess.run([sys.executable, str(DM / 'games/game.py'), 'profile', a.game, str(out / 'profile.tsv')], check=True)
@@ -86,7 +86,7 @@ for sh in sorted((DM / 'gfx/vk/shaders').glob('*.*')):
     hdr.write_text(f'// generated from dm/gfx/vk/shaders/{sh.name} by build_ohos.py (glslc)\nstatic const uint32_t {sh.stem}_{sh.suffix[1:]}_spv[] = {{{words}}};\n')
 
 def srcs(*globs): return [p for g in globs for p in sorted(DM.glob(g))]
-HOST = [p for p in srcs('host/*.c') if p.name not in ('hle_movie_avc.c', 'hle_movie_av1.c')]   # OHOS stubs in dm/ohos: movie_avc_ohos.c, movie_av1_stub_ohos.c; hle_cheats.c runs natively on OHOS
+HOST = [p for p in srcs('host/*.c') if p.name not in ('hle_movie_avc.c', 'hle_movie_av1.c', 'game_profile_rt.c')]   # OHOS stubs in dm/ohos: movie_avc_ohos.c, movie_av1_stub_ohos.c; game_profile.c is upstream's runtime profile loader
 GFX = srcs('gfx/*.c', 'gfx/nvn/*.c', 'gfx/tex/*.c')
 # the platform-neutral Vulkan replay backend (dm/gfx/vk); only its present/window file is OHOS-specific (dm/ohos/gfx_vk_present_ohos.c)
 VKB = srcs('gfx/vk/gfx_common.c', 'gfx/vk/gfx_vk_core.c', 'gfx/vk/gfx_vk_exec.c', 'gfx/vk/gfx_vk_shader.c', 'gfx/vk/gfx_vk_tex.c')
@@ -200,6 +200,7 @@ if failed and not a.keep_going: sys.exit(1)
 if a.only_compile: sys.exit(1 if failed else 0)
 
 LIBS = ['-lvulkan', '-lEGL', '-lGLESv3', '-lhilog_ndk.z', '-lohaudio', '-lnative_window', '-lnative_buffer', '-lnative_vsync', '-lace_napi.z', '-lace_ndk.z',
+        '-lnative_media_vdec', '-lnative_media_codecbase', '-lnative_media_core',
         # qos: OH_QoS_SetThreadQoS, the platform's thread scheduling class (compat/darwin_compat.c maps Mach's
         # time-constraint policy onto it; without it every frame thread ran at the default priority)
         '-lqos',

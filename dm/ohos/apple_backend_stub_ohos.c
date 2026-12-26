@@ -110,13 +110,7 @@ void mtl_b2tq_release(mtl_b2tq *t, uint64_t fence) { (void)t; (void)fence; }
 void mtl_set_vrr_fps(int fps) { (void)fps; }
 void mtl_frame_pacing_times(uint64_t *present, uint64_t *submit) { if (present) *present = 0; if (submit) *submit = 0; }
 
-// ---- the H.264 picture handoff (hle_movie_avc.c) ----
-// No decoder on this port yet (movie_avc_ohos.c says the same), so there is never a picture to take.
-struct mavc;
-int mavc_take_picture(struct mavc *a, uint8_t *nv12, int w, int h, int64_t *pts_us) {
-    (void)a; (void)nv12; (void)w; (void)h; (void)pts_us;
-    return 0;
-}
+// mavc_take_picture is implemented in movie_avc_ohos.c alongside the OH_VideoDecoder backend.
 
 // ---- the LAN hooks table (hle_net_backend.c, dm_lan_peers.h) ----
 // dm_lan_peers.h declares this as a FUNCTION returning the table, not a table: the real one lives in

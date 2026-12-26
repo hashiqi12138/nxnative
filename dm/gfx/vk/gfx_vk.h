@@ -73,7 +73,7 @@ typedef struct {
     VkInstance inst; VkPhysicalDevice pd; VkDevice dev; VkQueue q; uint32_t qf;
     VkPhysicalDeviceProperties props; VkPhysicalDeviceMemoryProperties mem;
     VkPipelineCache pcache;
-    int has_bc, has_astc, has_gs, has_depth_clip_ctl, has_custom_border, has_robust2, has_xfb, has_imageless, has_dtiming, has_dynrender, has_timeline, has_bda;
+    int has_bc, has_astc, has_gs, has_depth_clip_ctl, has_custom_border, has_robust2, has_xfb, has_imageless, has_dtiming, has_dynrender, has_timeline, has_bda, has_viewport_index;
 #if defined(DM_OHOS)
     int dev_ext_ohos_memory;   // VK_OHOS_external_memory enabled: the pool import path (ohos_vk_platform.h) may run
     int has_desc_idx, has_desc_idx_img;   // Vulkan 1.2 NonUniform descriptor indexing for bindless pools

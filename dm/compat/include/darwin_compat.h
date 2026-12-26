@@ -107,4 +107,11 @@ struct rusage_info_v4 { uint64_t ri_diskio_bytesread, ri_pageins, ri_logical_wri
 #ifndef _CS_DARWIN_USER_TEMP_DIR
 #define _CS_DARWIN_USER_TEMP_DIR 0xFFFF
 #endif
+#ifndef MIN
+#define MIN(a, b) (((a) < (b)) ? (a) : (b))
+#endif
+#ifndef MAX
+#define MAX(a, b) (((a) > (b)) ? (a) : (b))
+#endif
+#include <mach-o/dyld.h>
 #endif

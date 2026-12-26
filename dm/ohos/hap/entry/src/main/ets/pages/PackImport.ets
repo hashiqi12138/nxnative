@@ -84,8 +84,16 @@ function tarString(h: Uint8Array, off: number, len: number): string {
   return s;
 }
 
-/** Read an octal field from a 512-byte ustar header. */
+/** Read an octal or GNU base-256 numeric field from a 512-byte ustar/GNU tar header. */
 function tarOctal(h: Uint8Array, off: number, len: number): number {
+  if (len > 0 && (h[off] & 0x80) !== 0) {
+    // GNU base-256 (used for file sizes >= 8 GiB): high bit 0x80 marks base-256, 0x40 is sign (0 for sizes).
+    let v: number = h[off] & 0x3f;
+    for (let i = 1; i < len; i++) {
+      v = v * 256 + h[off + i];
+    }
+    return v;
+  }
   let v: number = 0;
   for (let i = 0; i < len; i++) {
     const c: number = h[off + i];
@@ -202,7 +210,7 @@ export async function importPack(path: string, root: string, info: PackInfo,
       const full: string = longName.length ? longName : (prefix.length ? prefix + '/' + name : name);
       longName = '';
       // '0' or NUL: a regular file; '5': a directory; others (links, pax) are skipped by their size
-      if (type === 0 || type === 0x30) {
+      if ((type === 0 || type === 0x30) && full.length > 0 && !full.endsWith('/')) {
         const dst: string = root + '/' + full;
         const dir: string = dst.substring(0, dst.lastIndexOf('/'));
         if (!madeDirs.has(dir)) {

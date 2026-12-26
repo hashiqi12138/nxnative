@@ -58,6 +58,7 @@ export struct ControllerPage {
   @State lastRawEvent: string = '尚未收到手柄输入，请按任意键或推动摇杆';
 
   private toastTimer: number = -1;
+  private contentScroller: Scroller = new Scroller();
   private deviceChangeCb?: Callback<inputDevice.DeviceListener>;
   private lsCtx: CanvasRenderingContext2D = new CanvasRenderingContext2D(new RenderingContextSettings(true));
   private rsCtx: CanvasRenderingContext2D = new CanvasRenderingContext2D(new RenderingContextSettings(true));
@@ -388,28 +389,29 @@ export struct ControllerPage {
         Text(label)
           .fontSize(Font.label)
           .fontWeight(this.group === idx ? FontWeight.Bold : FontWeight.Regular)
-          .fontColor(this.group === idx ? TextToken.primary : TextToken.secondary)
+          .fontColor(this.group === idx ? '#FFFFFF' : TextToken.secondary)
         Blank()
         if (badge.length > 0) {
           Text(badge)
             .fontSize(Font.micro)
-            .fontColor(this.group === idx ? Semantic.accent : TextToken.tertiary)
+            .fontColor(this.group === idx ? '#E2E8F0' : TextToken.tertiary)
         }
       }
       .width('100%')
       .padding({ left: Space.s3, right: Space.s3 })
     }
-    .backgroundColor(this.group === idx ? Control.railActiveBg : 'rgba(0,0,0,0)')
+    .backgroundColor(this.group === idx ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0)')
     .border({
-      width: 1,
-      color: this.group === idx ? Control.railActiveBorder : 'rgba(0,0,0,0)',
-      radius: Radius.md
+      width: this.group === idx ? 1 : 0,
+      color: this.group === idx ? 'rgba(255,255,255,0.16)' : 'rgba(0,0,0,0)',
+      radius: Radius.full
     })
-    .borderRadius(Radius.md)
-    .height(42)
+    .borderRadius(Radius.full)
+    .height(40)
     .width('100%')
     .onClick(() => {
       this.group = idx;
+      this.contentScroller.scrollTo({ xOffset: 0, yOffset: 0 });
       this.requestRootFocus();
     })
   }
@@ -431,8 +433,8 @@ export struct ControllerPage {
       Button('−')
         .fontSize(Font.body)
         .fontColor(TextToken.primary)
-        .backgroundColor('rgba(255,255,255,0.10)')
-        .borderRadius(Radius.sm)
+        .backgroundColor('rgba(255,255,255,0.09)')
+        .borderRadius(Radius.full)
         .width(38)
         .height(34)
         .onClick(onMinus)
@@ -445,8 +447,8 @@ export struct ControllerPage {
       Button('+')
         .fontSize(Font.body)
         .fontColor(TextToken.primary)
-        .backgroundColor('rgba(255,255,255,0.10)')
-        .borderRadius(Radius.sm)
+        .backgroundColor('rgba(255,255,255,0.09)')
+        .borderRadius(Radius.full)
         .width(38)
         .height(34)
         .onClick(onPlus)
@@ -461,12 +463,19 @@ export struct ControllerPage {
       .height(28)
       .fontSize(Font.caption)
       .fontWeight(currentSlot === targetSlot ? FontWeight.Bold : FontWeight.Regular)
-      .fontColor(currentSlot === targetSlot ? TextToken.inverse : TextToken.secondary)
+      .fontColor(currentSlot === targetSlot
+        ? (targetSlot < 0 ? '#FFE4E6' : '#05070B')
+        : TextToken.secondary)
       .backgroundColor(currentSlot === targetSlot
-        ? (targetSlot < 0 ? Semantic.danger : Semantic.accent)
-        : Bg.elevated)
-      .borderRadius(Radius.sm)
-      .padding({ left: 10, right: 10 })
+        ? (targetSlot < 0 ? 'rgba(244,63,94,0.32)' : '#F8FAFC')
+        : 'rgba(255,255,255,0.06)')
+      .border({
+        width: 1,
+        color: currentSlot === targetSlot && targetSlot < 0 ? 'rgba(251,113,133,0.44)' : 'rgba(255,255,255,0.08)',
+        radius: Radius.full
+      })
+      .borderRadius(Radius.full)
+      .padding({ left: 11, right: 11 })
       .onClick(() => this.assignSlot(devName, targetSlot))
   }
 
@@ -475,15 +484,16 @@ export struct ControllerPage {
     Text(label)
       .fontSize(Font.caption)
       .fontWeight(this.isBitActive(bit) ? FontWeight.Bold : FontWeight.Medium)
-      .fontColor(this.isBitActive(bit) ? TextToken.inverse : TextToken.secondary)
-      .backgroundColor(this.isBitActive(bit) ? Semantic.accent : Bg.elevated)
+      .fontColor(this.isBitActive(bit) ? '#05070B' : TextToken.secondary)
+      .backgroundColor(this.isBitActive(bit) ? '#F8FAFC' : 'rgba(255,255,255,0.06)')
       .border({
         width: 1,
-        color: this.isBitActive(bit) ? Semantic.accentHover : Surface.hairlineSoft,
-        radius: Radius.sm
+        color: this.isBitActive(bit) ? '#FFFFFF' : 'rgba(255,255,255,0.09)',
+        radius: Radius.full
       })
-      .borderRadius(Radius.sm)
-      .padding({ left: 12, right: 12, top: 6, bottom: 6 })
+      .borderRadius(Radius.full)
+      .padding({ left: 12, right: 12, top: 5, bottom: 5 })
+      .margin({ right: 6, bottom: 6 })
       .textAlign(TextAlign.Center)
   }
 
@@ -569,7 +579,7 @@ export struct ControllerPage {
             .border({ width: { right: 1 }, color: Surface.hairlineSoft })
           }
 
-          Scroll() {
+          Scroll(this.contentScroller) {
             Column({ space: Space.s3 }) {
               // ============ Group 0: Connected Gamepads ============
               if (!this.landscape || this.group === 0) {
@@ -613,9 +623,14 @@ export struct ControllerPage {
                         Text(dev.slot >= 0 ? `玩家 ${dev.slot + 1}` : '已禁用')
                           .fontSize(Font.caption)
                           .fontWeight(FontWeight.Bold)
-                          .fontColor(dev.slot >= 0 ? Semantic.accent : Semantic.danger)
+                          .fontColor(dev.slot >= 0 ? '#E2E8F0' : '#FDA4AF')
                           .padding({ left: 10, right: 10, top: 4, bottom: 4 })
-                          .backgroundColor(dev.slot >= 0 ? Semantic.accentSoft : Semantic.dangerSoft)
+                          .backgroundColor(dev.slot >= 0 ? 'rgba(255,255,255,0.10)' : 'rgba(244,63,94,0.18)')
+                          .border({
+                            width: 1,
+                            color: dev.slot >= 0 ? 'rgba(255,255,255,0.16)' : 'rgba(251,113,133,0.34)',
+                            radius: Radius.full
+                          })
                           .borderRadius(Radius.full)
                       }
                       .width('100%')
@@ -651,10 +666,11 @@ export struct ControllerPage {
                     Button(this.showAllDevices ? '收起' : '展开查看')
                       .fontSize(Font.caption)
                       .fontColor(TextToken.secondary)
-                      .backgroundColor(Bg.elevated)
-                      .borderRadius(Radius.sm)
+                      .backgroundColor('rgba(255,255,255,0.07)')
+                      .border({ width: 1, color: 'rgba(255,255,255,0.12)', radius: Radius.full })
+                      .borderRadius(Radius.full)
                       .height(28)
-                      .padding({ left: 10, right: 10 })
+                      .padding({ left: 12, right: 12 })
                       .onClick(() => { this.showAllDevices = !this.showAllDevices; })
                   }
                   .width('100%')
@@ -718,9 +734,9 @@ export struct ControllerPage {
                       .height(36)
                       .fontSize(Font.caption)
                       .fontWeight(this.cfg.faceLayout === 'nintendo' ? FontWeight.Bold : FontWeight.Regular)
-                      .fontColor(this.cfg.faceLayout === 'nintendo' ? TextToken.inverse : TextToken.secondary)
-                      .backgroundColor(this.cfg.faceLayout === 'nintendo' ? Semantic.accent : Bg.elevated)
-                      .borderRadius(Radius.sm)
+                      .fontColor(this.cfg.faceLayout === 'nintendo' ? '#05070B' : TextToken.secondary)
+                      .backgroundColor(this.cfg.faceLayout === 'nintendo' ? '#F8FAFC' : 'rgba(255,255,255,0.06)')
+                      .borderRadius(Radius.full)
                       .onClick(() => this.setFaceLayout('nintendo'))
 
                     Button('Xbox / 通用互换')
@@ -728,9 +744,9 @@ export struct ControllerPage {
                       .height(36)
                       .fontSize(Font.caption)
                       .fontWeight(this.cfg.faceLayout === 'xbox' ? FontWeight.Bold : FontWeight.Regular)
-                      .fontColor(this.cfg.faceLayout === 'xbox' ? TextToken.inverse : TextToken.secondary)
-                      .backgroundColor(this.cfg.faceLayout === 'xbox' ? Semantic.coral : Bg.elevated)
-                      .borderRadius(Radius.sm)
+                      .fontColor(this.cfg.faceLayout === 'xbox' ? '#05070B' : TextToken.secondary)
+                      .backgroundColor(this.cfg.faceLayout === 'xbox' ? '#F8FAFC' : 'rgba(255,255,255,0.06)')
+                      .borderRadius(Radius.full)
                       .onClick(() => this.setFaceLayout('xbox'))
                   }
                   .width('100%')
@@ -766,21 +782,24 @@ export struct ControllerPage {
                   Row({ space: Space.s2 }) {
                     Button('自动淡出')
                       .layoutWeight(1).height(34).fontSize(Font.caption)
-                      .fontColor(this.cfg.autoHideVirtualPad === 'dim' ? TextToken.inverse : TextToken.secondary)
-                      .backgroundColor(this.cfg.autoHideVirtualPad === 'dim' ? Semantic.accent : Bg.elevated)
-                      .borderRadius(Radius.sm)
+                      .fontWeight(this.cfg.autoHideVirtualPad === 'dim' ? FontWeight.Bold : FontWeight.Regular)
+                      .fontColor(this.cfg.autoHideVirtualPad === 'dim' ? '#05070B' : TextToken.secondary)
+                      .backgroundColor(this.cfg.autoHideVirtualPad === 'dim' ? '#F8FAFC' : 'rgba(255,255,255,0.06)')
+                      .borderRadius(Radius.full)
                       .onClick(() => this.setAutoHide('dim'))
                     Button('完全隐藏')
                       .layoutWeight(1).height(34).fontSize(Font.caption)
-                      .fontColor(this.cfg.autoHideVirtualPad === 'hide' ? TextToken.inverse : TextToken.secondary)
-                      .backgroundColor(this.cfg.autoHideVirtualPad === 'hide' ? Semantic.accent : Bg.elevated)
-                      .borderRadius(Radius.sm)
+                      .fontWeight(this.cfg.autoHideVirtualPad === 'hide' ? FontWeight.Bold : FontWeight.Regular)
+                      .fontColor(this.cfg.autoHideVirtualPad === 'hide' ? '#05070B' : TextToken.secondary)
+                      .backgroundColor(this.cfg.autoHideVirtualPad === 'hide' ? '#F8FAFC' : 'rgba(255,255,255,0.06)')
+                      .borderRadius(Radius.full)
                       .onClick(() => this.setAutoHide('hide'))
                     Button('保持显示')
                       .layoutWeight(1).height(34).fontSize(Font.caption)
-                      .fontColor(this.cfg.autoHideVirtualPad === 'keep' ? TextToken.inverse : TextToken.secondary)
-                      .backgroundColor(this.cfg.autoHideVirtualPad === 'keep' ? Semantic.accent : Bg.elevated)
-                      .borderRadius(Radius.sm)
+                      .fontWeight(this.cfg.autoHideVirtualPad === 'keep' ? FontWeight.Bold : FontWeight.Regular)
+                      .fontColor(this.cfg.autoHideVirtualPad === 'keep' ? '#05070B' : TextToken.secondary)
+                      .backgroundColor(this.cfg.autoHideVirtualPad === 'keep' ? '#F8FAFC' : 'rgba(255,255,255,0.06)')
+                      .borderRadius(Radius.full)
                       .onClick(() => this.setAutoHide('keep'))
                   }
                   .width('100%')
@@ -814,13 +833,13 @@ export struct ControllerPage {
                     Row() {
                       Text('反转左摇杆 X').fontSize(Font.caption).fontColor(TextToken.secondary).layoutWeight(1)
                       Toggle({ type: ToggleType.Switch, isOn: this.cfg.invertLx })
-                        .selectedColor(Semantic.accent)
+                        .selectedColor(Semantic.success)
                         .onChange((v: boolean) => this.toggleInvert('lx', v))
                     }.layoutWeight(1)
                     Row() {
                       Text('反转左摇杆 Y').fontSize(Font.caption).fontColor(TextToken.secondary).layoutWeight(1)
                       Toggle({ type: ToggleType.Switch, isOn: this.cfg.invertLy })
-                        .selectedColor(Semantic.accent)
+                        .selectedColor(Semantic.success)
                         .onChange((v: boolean) => this.toggleInvert('ly', v))
                     }.layoutWeight(1)
                   }.width('100%')
@@ -829,13 +848,13 @@ export struct ControllerPage {
                     Row() {
                       Text('反转右摇杆 X').fontSize(Font.caption).fontColor(TextToken.secondary).layoutWeight(1)
                       Toggle({ type: ToggleType.Switch, isOn: this.cfg.invertRx })
-                        .selectedColor(Semantic.coral)
+                        .selectedColor(Semantic.success)
                         .onChange((v: boolean) => this.toggleInvert('rx', v))
                     }.layoutWeight(1)
                     Row() {
                       Text('反转右摇杆 Y').fontSize(Font.caption).fontColor(TextToken.secondary).layoutWeight(1)
                       Toggle({ type: ToggleType.Switch, isOn: this.cfg.invertRy })
-                        .selectedColor(Semantic.coral)
+                        .selectedColor(Semantic.success)
                         .onChange((v: boolean) => this.toggleInvert('ry', v))
                     }.layoutWeight(1)
                   }.width('100%')
@@ -857,11 +876,11 @@ export struct ControllerPage {
                   Blank()
                   Button('恢复默认映射')
                     .fontSize(Font.caption)
-                    .fontColor(this.customBindingCount() > 0 ? Semantic.coral : TextToken.tertiary)
-                    .backgroundColor(Bg.card)
+                    .fontColor(this.customBindingCount() > 0 ? '#FFE4E6' : TextToken.tertiary)
+                    .backgroundColor(this.customBindingCount() > 0 ? 'rgba(244,63,94,0.20)' : 'rgba(255,255,255,0.05)')
                     .border({
                       width: 1,
-                      color: this.customBindingCount() > 0 ? Semantic.coral : Semantic.borderSubtle,
+                      color: this.customBindingCount() > 0 ? 'rgba(251,113,133,0.40)' : 'rgba(255,255,255,0.10)',
                       radius: Radius.full
                     })
                     .borderRadius(Radius.full)
@@ -878,13 +897,13 @@ export struct ControllerPage {
                     Text(`正在录制「${this.capturingActionLabel}」— 请按下手柄任意按键…`)
                       .fontSize(Font.label)
                       .fontWeight(FontWeight.Bold)
-                      .fontColor(TextToken.primary)
+                      .fontColor('#FFFFFF')
                       .layoutWeight(1)
                     Button('取消')
                       .fontSize(Font.caption)
                       .fontColor(TextToken.primary)
-                      .backgroundColor(Bg.elevated)
-                      .borderRadius(Radius.sm)
+                      .backgroundColor('rgba(255,255,255,0.12)')
+                      .borderRadius(Radius.full)
                       .height(30)
                       .padding({ left: 12, right: 12 })
                       .onClick(() => {
@@ -894,9 +913,9 @@ export struct ControllerPage {
                   }
                   .width('100%')
                   .padding(Space.s3)
-                  .backgroundColor(Semantic.accentSoft)
-                  .border({ width: 1, color: Semantic.accent, radius: Radius.md })
-                  .borderRadius(Radius.md)
+                  .backgroundColor('rgba(255,255,255,0.09)')
+                  .border({ width: 1, color: 'rgba(255,255,255,0.28)', radius: 14 })
+                  .borderRadius(14)
                 }
 
                 Column({ space: Space.s1 }) {
@@ -909,10 +928,10 @@ export struct ControllerPage {
 
                       Text(keyCodeName(effectiveKeyCodeForAction(act.id, this.cfg)))
                         .fontSize(Font.caption)
-                        .fontColor(this.cfg.customBindings[act.id] !== undefined ? Semantic.accent : TextToken.secondary)
+                        .fontColor(this.cfg.customBindings[act.id] !== undefined ? '#FFFFFF' : TextToken.secondary)
                         .padding({ left: 10, right: 10, top: 4, bottom: 4 })
-                        .backgroundColor(Bg.elevated)
-                        .borderRadius(Radius.sm)
+                        .backgroundColor('rgba(255,255,255,0.07)')
+                        .borderRadius(Radius.full)
 
                       if (this.cfg.customBindings[act.id] !== undefined) {
                         Button('重置')
@@ -926,18 +945,19 @@ export struct ControllerPage {
 
                       Button(this.capturingActionId === act.id ? '等待按键…' : '改键')
                         .fontSize(Font.caption)
-                        .fontColor(this.capturingActionId === act.id ? TextToken.inverse : TextToken.primary)
-                        .backgroundColor(this.capturingActionId === act.id ? Semantic.accent : Bg.card)
-                        .border({ width: 1, color: Surface.hairlineTop, radius: Radius.sm })
-                        .borderRadius(Radius.sm)
+                        .fontWeight(this.capturingActionId === act.id ? FontWeight.Bold : FontWeight.Regular)
+                        .fontColor(this.capturingActionId === act.id ? '#05070B' : TextToken.primary)
+                        .backgroundColor(this.capturingActionId === act.id ? '#F8FAFC' : 'rgba(255,255,255,0.08)')
+                        .border({ width: 1, color: this.capturingActionId === act.id ? '#FFFFFF' : 'rgba(255,255,255,0.14)', radius: Radius.full })
+                        .borderRadius(Radius.full)
                         .height(30)
                         .padding({ left: 12, right: 12 })
                         .onClick(() => this.startCapture(act))
                     }
                     .width('100%')
                     .padding({ left: Space.s3, right: Space.s3, top: 7, bottom: 7 })
-                    .backgroundColor(Control.cardBg)
-                    .borderRadius(Radius.sm)
+                    .backgroundColor('rgba(255,255,255,0.035)')
+                    .borderRadius(12)
                   }, (act: SwitchActionDef) => `${act.id}_${effectiveKeyCodeForAction(act.id, this.cfg)}_${this.capturingActionId === act.id ? '1' : '0'}`)
                 }
                 .width('100%')
@@ -953,7 +973,7 @@ export struct ControllerPage {
                     Column({ space: Space.s1 }) {
                       Text('左摇杆 (LS)')
                         .fontSize(Font.caption)
-                        .fontColor(Semantic.accent)
+                        .fontColor(TextToken.secondary)
                       Canvas(this.lsCtx)
                         .width(124)
                         .height(124)
@@ -968,7 +988,7 @@ export struct ControllerPage {
                     Column({ space: Space.s1 }) {
                       Text('右摇杆 (RS)')
                         .fontSize(Font.caption)
-                        .fontColor(Semantic.coral)
+                        .fontColor(TextToken.secondary)
                       Canvas(this.rsCtx)
                         .width(124)
                         .height(124)
@@ -988,24 +1008,24 @@ export struct ControllerPage {
                       Row() {
                         Text('ZL 扳机').fontSize(Font.caption).fontColor(TextToken.secondary)
                         Blank()
-                        Text(`${Math.round(this.liveZlVal * 100)}%`).fontSize(Font.caption).fontColor(Semantic.accent)
+                        Text(`${Math.round(this.liveZlVal * 100)}%`).fontSize(Font.caption).fontColor(TextToken.primary)
                       }.width('100%')
                       Progress({ value: Math.round(this.liveZlVal * 100), total: 100, type: ProgressType.Linear })
                         .width('100%')
-                        .color(Semantic.accent)
-                        .backgroundColor(Semantic.track)
+                        .color('#F8FAFC')
+                        .backgroundColor('rgba(255,255,255,0.12)')
                     }.layoutWeight(1)
 
                     Column({ space: 4 }) {
                       Row() {
                         Text('ZR 扳机').fontSize(Font.caption).fontColor(TextToken.secondary)
                         Blank()
-                        Text(`${Math.round(this.liveZrVal * 100)}%`).fontSize(Font.caption).fontColor(Semantic.coral)
+                        Text(`${Math.round(this.liveZrVal * 100)}%`).fontSize(Font.caption).fontColor(TextToken.primary)
                       }.width('100%')
                       Progress({ value: Math.round(this.liveZrVal * 100), total: 100, type: ProgressType.Linear })
                         .width('100%')
-                        .color(Semantic.coral)
-                        .backgroundColor(Semantic.track)
+                        .color('#F8FAFC')
+                        .backgroundColor('rgba(255,255,255,0.12)')
                     }.layoutWeight(1)
                   }
                   .width('100%')

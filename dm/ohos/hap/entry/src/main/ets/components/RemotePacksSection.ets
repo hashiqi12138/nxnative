@@ -134,43 +134,58 @@ export struct RemotePacksSection {
   build() {
     Column({ space: Space.s3 }) {
       if (!this.source.length) {
+        // Calm glass radar card matching v3 prototype (zero raw IP/port jargon or text walls)
         Column({ space: Space.s4 }) {
-          Text(this.scanning ? '正在自动发现电脑端…' : (this.discovered.length > 0 ? '已发现电脑端 nx2ohos Studio' : '未找到电脑端 nx2ohos Studio'))
-            .fontSize(Font.title)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(TextToken.primary)
-          Text(this.status.length > 0 ? this.status : '确保手机与电脑在同一 Wi-Fi 下，并在电脑端开启「局域网分发」即可自动发现。')
-            .fontSize(Font.body)
-            .fontColor(TextToken.secondary)
-            .textAlign(TextAlign.Center)
-            .constraintSize({ maxWidth: 480 })
-          if (this.discovered.length === 0) {
-            Column({ space: Space.s2 }) {
-              Text('三步无线导入引导')
-                .fontSize(Font.caption)
-                .fontWeight(FontWeight.Bold)
-                .fontColor(Semantic.accent)
-                .width('100%')
-              Text('1. 在电脑打开 nx2ohos Studio（启动即自动开启无线分发）')
-                .fontSize(Font.caption)
-                .fontColor(TextToken.secondary)
-                .width('100%')
-              Text('2. 在电脑端「无线分发」添加 .nxpk 游戏包，或打包生成新游戏')
-                .fontSize(Font.caption)
-                .fontColor(TextToken.secondary)
-                .width('100%')
-              Text('3. 手机与电脑连接同一 Wi-Fi，点击下方「重新扫描」即可自动发现并下载')
-                .fontSize(Font.caption)
-                .fontColor(TextToken.secondary)
-                .width('100%')
+          Row({ space: Space.s4 }) {
+            Stack({ alignContent: Alignment.Center }) {
+              Circle({ width: 54, height: 54 })
+                .stroke(this.scanning ? 'rgba(56,189,248,0.48)' : 'rgba(255,255,255,0.16)')
+                .strokeWidth(1.2)
+                .fill('rgba(0,0,0,0)')
+              Circle({ width: 34, height: 34 })
+                .stroke(this.scanning ? 'rgba(52,211,153,0.48)' : 'rgba(255,255,255,0.12)')
+                .strokeWidth(1.2)
+                .fill('rgba(0,0,0,0)')
+              Circle({ width: 12, height: 12 })
+                .fill(this.scanning ? Semantic.accent : (this.discovered.length > 0 ? Semantic.success : TextToken.tertiary))
             }
-            .width('100%')
-            .constraintSize({ maxWidth: 480 })
-            .padding(Space.s4)
-            .backgroundColor(Bg.card)
-            .border({ width: 1, color: Semantic.borderSubtle, radius: Radius.lg })
-            .borderRadius(Radius.lg)
+            .width(54)
+            .height(54)
+            .flexShrink(0)
+
+            Column({ space: 4 }) {
+              Text(this.scanning ? '正在搜索同一 Wi-Fi 下的电脑…'
+                : (this.discovered.length > 0 ? '已发现电脑端 nx2ohos Studio' : '等待连接电脑端 Studio'))
+                .fontSize(Font.body + 1)
+                .fontWeight(FontWeight.Bold)
+                .fontColor('#FFFFFF')
+              Text(this.scanning ? '手机与电脑连同一 Wi-Fi 即可自动配对'
+                : (this.discovered.length > 0 ? '点击下方设备即可直接无线传包' : '打开电脑端 nx2ohos Studio 后点「重新扫描」'))
+                .fontSize(Font.caption)
+                .fontColor(TextToken.secondary)
+            }
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Start)
+
+            Button(this.scanning ? '扫描中' : '重新扫描')
+              .height(36)
+              .padding({ left: Space.s4, right: Space.s4 })
+              .fontSize(Font.caption)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#05070B')
+              .backgroundColor('#F8FAFC')
+              .borderRadius(Radius.full)
+              .enabled(!this.scanning)
+              .onClick(() => this.scanLan(true))
           }
+          .width('100%')
+          .constraintSize({ maxWidth: 680 })
+          .padding({ left: Space.s5, right: Space.s5, top: Space.s4, bottom: Space.s4 })
+          .backgroundColor('rgba(255,255,255,0.045)')
+          .border({ width: 1, color: 'rgba(255,255,255,0.09)', radius: 22 })
+          .borderRadius(22)
+          .alignItems(VerticalAlign.Center)
+
           if (this.discovered.length > 0) {
             Column({ space: Space.s2 }) {
               ForEach(this.discovered, (srv: DiscoveredServer) => {
@@ -181,62 +196,58 @@ export struct RemotePacksSection {
                       .fontSize(Font.body)
                       .fontWeight(FontWeight.Bold)
                       .fontColor(TextToken.primary)
-                    Text(`${srv.ip}:${srv.port} · ${srv.packs} 个游戏包`)
+                    Text(`${srv.packs} 个游戏包 · 同一 Wi-Fi`)
                       .fontSize(Font.caption)
                       .fontColor(TextToken.secondary)
                   }
                   .layoutWeight(1)
                   .alignItems(HorizontalAlign.Start)
 
-                  Button('立即直连')
+                  Button('连接')
                     .height(34)
-                    .padding({ left: Space.s4, right: Space.s4 })
+                    .padding({ left: Space.s5, right: Space.s5 })
                     .fontSize(Font.caption)
                     .fontWeight(FontWeight.Bold)
-                    .fontColor(TextToken.inverse)
-                    .backgroundColor(Semantic.accent)
+                    .fontColor('#05070B')
+                    .backgroundColor('#F8FAFC')
                     .borderRadius(Radius.full)
                     .onClick(() => this.connectDiscovered(srv))
                 }
                 .width('100%')
-                .constraintSize({ maxWidth: 460 })
-                .padding(Space.s3)
-                .backgroundColor(Bg.card)
-                .border({ width: 1, color: Semantic.accent, radius: Radius.lg })
-                .borderRadius(Radius.lg)
+                .constraintSize({ maxWidth: 680 })
+                .padding(Space.s4)
+                .backgroundColor('rgba(255,255,255,0.04)')
+                .border({ width: 1, color: 'rgba(52,211,153,0.36)', radius: 18 })
+                .borderRadius(18)
               }, (srv: DiscoveredServer) => srv.url)
             }
-          }
-          Row({ space: Space.s3 }) {
-            Button(this.scanning ? '正在扫描…' : '重新扫描')
-              .height(Size.buttonMd)
-              .padding({ left: Space.s6, right: Space.s6 })
-              .fontSize(Font.label)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(TextToken.inverse)
-              .backgroundColor(Semantic.accent)
-              .borderRadius(Radius.full)
-              .enabled(!this.scanning)
-              .onClick(() => this.scanLan(true))
           }
         }
         .width('100%')
         .layoutWeight(1)
         .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
       } else {
-        // 顶部服务器连接胶囊
+        // 顶部服务器连接胶囊（隐藏底层 IP/端口，仅展示设备名与自然状态）
         Row({ space: Space.s3 }) {
-          Circle({ width: 9, height: 9 })
-            .fill(this.listing ? Semantic.warning : (this.failed ? Semantic.danger : Semantic.success))
+          Stack({ alignContent: Alignment.Center }) {
+            Circle({ width: 22, height: 22 })
+              .fill(this.listing ? 'rgba(245,158,11,0.18)'
+                : (this.failed ? 'rgba(239,68,68,0.18)' : 'rgba(34,197,94,0.18)'))
+            Circle({ width: 9, height: 9 })
+              .fill(this.listing ? Semantic.warning : (this.failed ? Semantic.danger : Semantic.success))
+          }
+          .width(22)
+          .height(22)
           Column({ space: 2 }) {
-            Text(this.hostName.length > 0 ? `${this.hostName} (${this.source.replace(/^https?:\/\//, '')})` : this.source.replace(/^https?:\/\//, ''))
+            Text(this.hostName.length > 0 ? `已连接 ${this.hostName}` : '已连接电脑端')
               .fontSize(Font.body)
               .fontWeight(FontWeight.Medium)
               .fontColor(TextToken.primary)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
             Text(this.listing ? '正在拉取游戏清单…'
-              : (this.failed ? this.status : `自动发现已连接 · 共 ${this.rows.length} 个游戏包`))
+              : (this.failed ? '连接暂时中断，请检查同一 Wi-Fi' : `同一 Wi-Fi 自动配对 · 共 ${this.rows.length} 个游戏包`))
               .fontSize(Font.caption)
               .fontColor(this.failed ? Semantic.dangerHover : TextToken.secondary)
               .maxLines(1)
@@ -248,20 +259,20 @@ export struct RemotePacksSection {
           Button(this.scanning ? '扫描中' : '重新扫描')
             .height(34)
             .fontSize(Font.caption)
-            .fontColor(Semantic.accent)
-            .backgroundColor(Bg.elevated)
-            .border({ width: 1, color: Semantic.accent, radius: Radius.full })
+            .fontColor(TextToken.primary)
+            .backgroundColor('rgba(255,255,255,0.07)')
+            .border({ width: 1, color: 'rgba(255,255,255,0.14)', radius: Radius.full })
             .borderRadius(Radius.full)
             .padding({ left: Space.s3, right: Space.s3 })
             .enabled(!this.scanning)
             .onClick(() => this.scanLan(true))
 
-          Button(this.listing ? '刷新中…' : '刷新清单')
+          Button(this.listing ? '刷新中…' : '刷新')
             .height(34)
             .fontSize(Font.caption)
             .fontWeight(FontWeight.Medium)
-            .fontColor(TextToken.inverse)
-            .backgroundColor(Semantic.accent)
+            .fontColor('#05070B')
+            .backgroundColor('#F8FAFC')
             .borderRadius(Radius.full)
             .padding({ left: Space.s4, right: Space.s4 })
             .enabled(!this.listing)
@@ -269,9 +280,9 @@ export struct RemotePacksSection {
         }
         .width('100%')
         .padding(Space.s4)
-        .backgroundColor(Bg.card)
-        .borderRadius(Radius.lg)
-        .border({ width: 1, color: Semantic.borderSubtle })
+        .backgroundColor('rgba(255,255,255,0.045)')
+        .borderRadius(20)
+        .border({ width: 1, color: 'rgba(255,255,255,0.09)' })
 
         if (this.discovered.length > 0) {
           Column({ space: Space.s2 }) {
@@ -283,7 +294,7 @@ export struct RemotePacksSection {
                     .fontSize(Font.caption)
                     .fontWeight(FontWeight.Bold)
                     .fontColor(TextToken.primary)
-                  Text(`${srv.ip}:${srv.port} · ${srv.packs} 个游戏包`)
+                  Text(`${srv.packs} 个游戏包 · 同一 Wi-Fi`)
                     .fontSize(Font.micro)
                     .fontColor(TextToken.secondary)
                 }
@@ -295,17 +306,17 @@ export struct RemotePacksSection {
                   .padding({ left: Space.s3, right: Space.s3 })
                   .fontSize(Font.micro)
                   .fontWeight(FontWeight.Bold)
-                  .fontColor(TextToken.inverse)
-                  .backgroundColor(Semantic.accent)
+                  .fontColor(srv.url === this.source ? TextToken.tertiary : '#05070B')
+                  .backgroundColor(srv.url === this.source ? 'rgba(255,255,255,0.06)' : '#F8FAFC')
                   .borderRadius(Radius.full)
                   .enabled(srv.url !== this.source)
                   .onClick(() => this.connectDiscovered(srv))
               }
               .width('100%')
               .padding(Space.s3)
-              .backgroundColor(Bg.elevated)
-              .border({ width: 1, color: Semantic.accent, radius: Radius.md })
-              .borderRadius(Radius.md)
+              .backgroundColor('rgba(255,255,255,0.04)')
+              .border({ width: 1, color: 'rgba(255,255,255,0.14)', radius: 16 })
+              .borderRadius(16)
             }, (srv: DiscoveredServer) => srv.url)
           }
           .width('100%')
@@ -335,7 +346,7 @@ export struct RemotePacksSection {
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
                       Text(r.state === PackState.Failed
                         ? ('失败：' + r.note)
-                        : `${r.pack.name} · ${r.pack.title} · ${sizeLabel(r.pack.bytes)}`)
+                        : sizeLabel(r.pack.bytes))
                         .fontSize(Font.caption)
                         .fontColor(r.state === PackState.Failed ? Semantic.dangerHover : TextToken.tertiary)
                         .maxLines(1)
@@ -348,30 +359,37 @@ export struct RemotePacksSection {
                       Button(r.total > 0 ? (`暂停 ${Math.floor(r.got * 100 / r.total)}%`) : '暂停')
                         .height(36)
                         .fontSize(Font.caption)
-                        .fontColor(Semantic.warning)
-                        .backgroundColor(Semantic.warningSoft)
+                        .fontColor('#FCD34D')
+                        .backgroundColor('rgba(245,158,11,0.14)')
+                        .border({ width: 1, color: 'rgba(245,158,11,0.34)', radius: Radius.full })
                         .borderRadius(Radius.full)
                         .padding({ left: Space.s4, right: Space.s4 })
                         .onClick(() => { RemoteDownloads.cancel(r.pack.title); })
                     } else if (r.state === PackState.Importing) {
                       Text('正在解包导入…')
                         .fontSize(Font.label)
-                        .fontColor(Semantic.accent)
+                        .fontColor(TextToken.secondary)
                     } else if (r.state === PackState.Installed) {
                       Text('✓ 已安装')
                         .fontSize(Font.label)
                         .fontWeight(FontWeight.Medium)
                         .fontColor(Semantic.success)
                         .padding({ left: Space.s3, right: Space.s3, top: 6, bottom: 6 })
-                        .backgroundColor(Semantic.successSoft)
+                        .backgroundColor('rgba(16,185,129,0.14)')
+                        .border({ width: 1, color: 'rgba(52,211,153,0.32)', radius: Radius.full })
                         .borderRadius(Radius.full)
                     } else {
                       Button(r.state === PackState.Failed ? '重试' : '下载')
                         .height(36)
-                        .fontSize(Font.label)
-                        .fontWeight(FontWeight.Medium)
-                        .fontColor(TextToken.inverse)
-                        .backgroundColor(r.state === PackState.Failed ? Semantic.coral : Semantic.accent)
+                        .fontSize(Font.label - 1)
+                        .fontWeight(FontWeight.Bold)
+                        .fontColor(r.state === PackState.Failed ? '#FFE4E6' : '#05070B')
+                        .backgroundColor(r.state === PackState.Failed ? 'rgba(244,63,94,0.28)' : '#F8FAFC')
+                        .border({
+                          width: 1,
+                          color: r.state === PackState.Failed ? 'rgba(251,113,133,0.44)' : '#FFFFFF',
+                          radius: Radius.full
+                        })
                         .borderRadius(Radius.full)
                         .padding({ left: Space.s5, right: Space.s5 })
                         .onClick(() => { this.download(r.pack.title); })
@@ -383,8 +401,8 @@ export struct RemotePacksSection {
                     Progress({ value: r.total > 0 ? r.got : 0, total: r.total > 0 ? r.total : 1, type: ProgressType.Linear })
                       .width('100%')
                       .height(4)
-                      .color(Semantic.accent)
-                      .backgroundColor(Semantic.track)
+                      .color('#F8FAFC')
+                      .backgroundColor('rgba(255,255,255,0.12)')
                     Row() {
                       Text(`${sizeLabel(r.got)} / ${sizeLabel(r.total > 0 ? r.total : r.pack.bytes)}`)
                         .fontSize(Font.caption)
@@ -392,16 +410,16 @@ export struct RemotePacksSection {
                       Blank()
                       Text(this.paceLabel(r))
                         .fontSize(Font.caption)
-                        .fontColor(Semantic.accent)
+                        .fontColor(TextToken.primary)
                     }
                     .width('100%')
                   }
                 }
                 .width('100%')
                 .padding(Space.s4)
-                .backgroundColor(Bg.card)
-                .borderRadius(Radius.md)
-                .border({ width: 1, color: Semantic.borderSubtle })
+                .backgroundColor('rgba(255,255,255,0.045)')
+                .borderRadius(20)
+                .border({ width: 1, color: 'rgba(255,255,255,0.09)' })
               }
             }, (r: PackProgress) => `${r.pack.title}:${r.state}:${r.got}`)
           }

@@ -166,6 +166,12 @@ void dm_ohos_game_start(const char *root, const char *save, const char *temp) {
     }
     mkdirs(temp); setenv("DM_TEMP", temp, 1);
     snprintf(g_buf[1], sizeof g_buf[1], "%s/shaders.dmsv", root); setenv("DM_VK_SHADERS", g_buf[1], 1);
+    {
+        static char prof_buf[1200];
+        snprintf(prof_buf, sizeof prof_buf, "%s/profile.tsv", root);
+        if (access(prof_buf, R_OK) != 0) snprintf(prof_buf, sizeof prof_buf, "%s/game_profile.tsv", root);
+        setenv("DM_GAME_PROFILE", prof_buf, 0);
+    }
     // OHOS is a product that must have sound, as iOS: default to the real OHAudio renderer rather than the silent sink.
     // hle_audio.c's real_audio() defaults to TARGET_OS_IPHONE (0 here), so without this every output is silent. Set before
     // env.txt with no overwrite, so a pack may still choose DM_AUDIO=0 (tests / replay).

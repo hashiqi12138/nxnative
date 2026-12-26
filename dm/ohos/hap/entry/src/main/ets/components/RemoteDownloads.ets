@@ -224,9 +224,22 @@ class Registry {
         writeStamp(dst, info.stamp);
         try { fs.unlinkSync(tmp); } catch (e) { }
       } catch (impErr) {
-        // A failed import means the cached .nxpk is corrupt or stitched from mismatched stamps; drop it so Retry re-downloads cleanly.
-        try { fs.unlinkSync(tmp); } catch (e) { }
-        it.got = 0;
+        // Keep the downloaded .nxpk if its header, stamp, and size match the server's pack:
+        // failures like ENOSPC or an importer fix after a HAP update can then retry import without re-downloading GBs.
+        let keepCache: boolean = false;
+        try {
+          const chk: PackInfo = readPackHeader(tmp);
+          const sz: number = fs.statSync(tmp).size;
+          const stampOk: boolean = it.pack.stamp.length === 0 || chk.stamp === it.pack.stamp;
+          const sizeOk: boolean = (it.pack.bytes <= 0 || sz === it.pack.bytes) && sz >= 80 + chk.tarSize;
+          keepCache = stampOk && sizeOk;
+        } catch (e) {
+          keepCache = false;
+        }
+        if (!keepCache) {
+          try { fs.unlinkSync(tmp); } catch (e) { }
+          it.got = 0;
+        }
         const impErrObj: Error = impErr instanceof Error ? impErr : new Error(JSON.stringify(impErr));
         throw impErrObj;
       }

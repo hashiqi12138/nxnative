@@ -750,6 +750,83 @@ static VkDescriptorSetLayout shader_layout(const VkDescriptorSetLayoutBinding *b
 // which dm/gfx/vk never populates and which always return their fallback value / no-op.
 // When no OpConvertUToPtr/OpConvertPtrToU exists outside those helpers, stub them out and switch the
 // module back to Logical addressing so Maleoon compiles them cleanly.
+#if defined(DM_OHOS)
+// Strip SPV_EXT_shader_viewport_index_layer when the device lacks shaderOutputViewportIndex/Layer
+// (Maleoon 910 Vulkan 1.2): redirect BuiltIn Layer/ViewportIndex outputs to Private variables.
+static void spv_strip_viewport_layer(uint32_t **pw, uint32_t *pnw) {
+    uint32_t *w = *pw, nw = *pnw;
+    if (nw < 5) return;
+    int has_cap = 0;
+    uint32_t vps[16], elem[16]; int nv = 0;
+    for (uint32_t i = 5; i < nw;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if (!n || i + n > nw) return;
+        if (op == 17 && n == 2 && w[i + 1] == 5254) has_cap = 1;
+        else if (op == 71 && n >= 4 && w[i + 2] == 11 && (w[i + 3] == 9 || w[i + 3] == 10)) {
+            if (nv < 16) { vps[nv] = w[i + 1]; elem[nv] = 0; nv++; }
+        }
+        i += n;
+    }
+    if (!has_cap && !nv) return;
+    for (uint32_t i = 5; i < nw;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if (!n || i + n > nw) break;
+        if (op == 59 && n >= 4 && w[i + 3] == 3) {
+            for (int k = 0; k < nv; k++) if (vps[k] == w[i + 2]) {
+                uint32_t pt = w[i + 1];
+                for (uint32_t j = 5; j < nw;) {
+                    uint32_t m = w[j] >> 16, sop = w[j] & 0xffff;
+                    if (!m || j + m > nw) break;
+                    if (sop == 32 && m == 4 && w[j + 1] == pt && w[j + 2] == 3) { elem[k] = w[j + 3]; break; }
+                    j += m;
+                }
+            }
+        }
+        i += n;
+    }
+    uint32_t *out = malloc(((size_t)nw + (size_t)nv * 4) * 4);
+    if (!out) return;
+    memcpy(out, w, 5 * 4);
+    uint32_t o = 5, bound = out[3];
+    for (uint32_t i = 5; i < nw;) {
+        uint32_t n = w[i] >> 16, op = w[i] & 0xffff;
+        if (!n || i + n > nw) { while (i < nw) out[o++] = w[i++]; break; }
+        if (op == 17 && n == 2 && w[i + 1] == 5254) { i += n; continue; }
+        if (op == 10 && n >= 10 && !memcmp(&w[i + 1], "SPV_EXT_shader_viewport_index_layer", 36)) { i += n; continue; }
+        if (op == 71 && n >= 4 && w[i + 2] == 11 && (w[i + 3] == 9 || w[i + 3] == 10)) {
+            int drop = 0; for (int k = 0; k < nv; k++) if (vps[k] == w[i + 1]) { drop = 1; break; }
+            if (drop) { i += n; continue; }
+        }
+        if (op == 15 && n >= 4 && nv) {
+            uint32_t j = 3;
+            while (j < n && (w[i + j] & 0xff) && (w[i + j] & 0xff00) && (w[i + j] & 0xff0000) && (w[i + j] & 0xff000000u)) j++;
+            if (j < n) j++;
+            uint32_t base_o = o;
+            for (uint32_t k = 0; k < j && k < n; k++) out[o++] = w[i + k];
+            for (uint32_t k = j; k < n; k++) {
+                int drop = 0; for (int m = 0; m < nv; m++) if (vps[m] == w[i + k]) { drop = 1; break; }
+                if (!drop) out[o++] = w[i + k];
+            }
+            out[base_o] = ((o - base_o) << 16) | op;
+            i += n; continue;
+        }
+        if (op == 59 && n >= 4 && w[i + 3] == 3) {
+            uint32_t el = 0; for (int k = 0; k < nv; k++) if (vps[k] == w[i + 2]) { el = elem[k]; break; }
+            if (el) {
+                uint32_t nptr = bound++;
+                out[o++] = (4u << 16) | 32; out[o++] = nptr; out[o++] = 6; out[o++] = el;
+                out[o++] = (4u << 16) | 59; out[o++] = nptr; out[o++] = w[i + 2]; out[o++] = 6;
+                i += n; continue;
+            }
+        }
+        for (uint32_t k = 0; k < n; k++) out[o++] = w[i + k];
+        i += n;
+    }
+    out[3] = bound;
+    free(w); *pw = out; *pnw = o;
+}
+#endif
+
 static uint32_t spv_strip_sparse_psb(uint32_t *w, uint32_t nw) {
     int has_psb = 0;
     uint32_t fn_load = 0, fn_store = 0, cur_fn = 0;
@@ -1214,6 +1291,7 @@ vkshader_t *vk_shader(uint64_t key, int stage) {
         nw = o; } }
 #if defined(DM_OHOS)
     nw = spv_strip_sparse_psb(w, nw);
+    if (!V.has_viewport_index && stage != 1 && stage != 5) spv_strip_viewport_layer(&w, &nw);
     spv_nminmax(w, nw);
     if (stage == 5) {
         spv_halve_cs_local_y(&w, &nw, s->local, &s->y_mul, key);

@@ -1,13 +1,19 @@
 // The HAP's native module (libdmhost.so) and the only place ArkTS talks to the game host: the XComponent's surface, the start call,
 // the virtual gamepad feed, and (later) lifecycle. Everything else lives in the host itself (dm/host, dm/gfx) and in front_ohos.c.
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <napi/native_api.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include "dm_input.h"
 
@@ -454,11 +460,373 @@ static void logi(const char *m, ...) {
     dm_ohos_logv("%s", b);
 }
 
+// removeTree(path: string): Promise<boolean> — async recursive POSIX delete on a libuv worker thread.
+// Avoids ArkTS THREAD_BLOCK_6S watchdogs on multi-GB packs (40k+ files), never round-trips raw OS byte
+// filenames through JS UTF-16 (survives corrupted non-UTF-8 entries), and uses O_NOFOLLOW/AT_SYMLINK_NOFOLLOW
+// so symlink loops can never escape the sandbox or overflow the stack.
+#define REMOVE_TREE_MAX_DEPTH 64
+
+typedef struct {
+    napi_async_work work;
+    napi_deferred deferred;
+    char path[4096];
+    int ok;
+    unsigned long long removed;
+    long long elapsed_ms;
+    int err;
+} remove_tree_ctx_t;
+
+static int is_safe_game_tree_path(const char *path) {
+    if (!path || path[0] != '/') return 0;
+    const char *marker = strstr(path, "/files/games/");
+    if (!marker) return 0;
+    const char *tail = marker + strlen("/files/games/");
+    if (!tail[0] || strcmp(tail, ".") == 0 || strcmp(tail, "..") == 0) return 0;
+    if (strstr(path, "/../") != NULL) return 0;
+    size_t len = strlen(path);
+    if (len >= 3 && strcmp(path + len - 3, "/..") == 0) return 0;
+    return 1;
+}
+
+static long long mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000LL);
+}
+
+static int remove_dir_fd(int dfd, const char *name, int depth, unsigned long long *removed, int *first_err) {
+    if (depth > REMOVE_TREE_MAX_DEPTH) {
+        if (*first_err == 0) *first_err = ELOOP;
+        return -1;
+    }
+    int subfd = openat(dfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (subfd < 0 && (errno == EACCES || errno == EPERM)) {
+        fchmodat(dfd, name, 0700, 0);
+        subfd = openat(dfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    }
+    if (subfd < 0) {
+        if (errno == ENOENT) return 0;
+        if (*first_err == 0) *first_err = errno;
+        return -1;
+    }
+    DIR *dir = fdopendir(subfd);
+    if (!dir) {
+        int e = errno;
+        close(subfd);
+        if (*first_err == 0) *first_err = e;
+        return -1;
+    }
+    // Re-scan up to 3 passes in case a filesystem drops entries when unlinking concurrently with readdir().
+    for (int pass = 0; pass < 3; pass++) {
+        if (pass > 0) rewinddir(dir);
+        struct dirent *de;
+        int saw_any = 0;
+        while ((de = readdir(dir)) != NULL) {
+            if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+            saw_any = 1;
+            int is_dir = 0;
+            if (de->d_type == DT_DIR) {
+                is_dir = 1;
+            } else if (de->d_type == DT_UNKNOWN) {
+                struct stat st;
+                if (fstatat(subfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode))
+                    is_dir = 1;
+            }
+            if (is_dir) {
+                remove_dir_fd(subfd, de->d_name, depth + 1, removed, first_err);
+            } else {
+                if (unlinkat(subfd, de->d_name, 0) != 0) {
+                    if (errno == EISDIR) {
+                        remove_dir_fd(subfd, de->d_name, depth + 1, removed, first_err);
+                    } else if (errno == EACCES || errno == EPERM) {
+                        fchmodat(subfd, de->d_name, 0600, 0);
+                        if (unlinkat(subfd, de->d_name, 0) == 0) (*removed)++;
+                        else if (errno != ENOENT && *first_err == 0) *first_err = errno;
+                    } else if (errno != ENOENT && *first_err == 0) {
+                        *first_err = errno;
+                    }
+                } else {
+                    (*removed)++;
+                }
+            }
+        }
+        if (unlinkat(dfd, name, AT_REMOVEDIR) == 0) {
+            (*removed)++;
+            closedir(dir);
+            return 0;
+        }
+        if (errno == ENOENT) {
+            closedir(dir);
+            return 0;
+        }
+        if (errno != ENOTEMPTY || !saw_any) {
+            if (*first_err == 0) *first_err = errno;
+            break;
+        }
+    }
+    closedir(dir);
+    return -1;
+}
+
+static void remove_tree_exec(napi_env env, void *data) {
+    (void)env;
+    remove_tree_ctx_t *ctx = (remove_tree_ctx_t *)data;
+    long long t0 = mono_ms();
+    if (!is_safe_game_tree_path(ctx->path)) {
+        ctx->ok = 0;
+        ctx->err = EINVAL;
+        ctx->elapsed_ms = mono_ms() - t0;
+        return;
+    }
+    char parent[4096];
+    strncpy(parent, ctx->path, sizeof(parent) - 1);
+    parent[sizeof(parent) - 1] = 0;
+    size_t plen = strlen(parent);
+    while (plen > 1 && parent[plen - 1] == '/') parent[--plen] = 0;
+    char *slash = strrchr(parent, '/');
+    if (!slash || !slash[1]) {
+        ctx->ok = 0;
+        ctx->err = EINVAL;
+        ctx->elapsed_ms = mono_ms() - t0;
+        return;
+    }
+    const char *base = slash + 1;
+    *slash = 0;
+    int pfd = open(parent[0] ? parent : "/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (pfd < 0) {
+        ctx->ok = 0;
+        ctx->err = errno;
+        ctx->elapsed_ms = mono_ms() - t0;
+        return;
+    }
+    struct stat st;
+    if (fstatat(pfd, base, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        ctx->ok = 0;
+        ctx->err = errno;
+        close(pfd);
+        ctx->elapsed_ms = mono_ms() - t0;
+        return;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        remove_dir_fd(pfd, base, 0, &ctx->removed, &ctx->err);
+    } else if (unlinkat(pfd, base, 0) == 0) {
+        ctx->removed++;
+    } else {
+        ctx->err = errno;
+    }
+    int still_there = (fstatat(pfd, base, &st, AT_SYMLINK_NOFOLLOW) == 0);
+    close(pfd);
+    ctx->ok = !still_there;
+    ctx->elapsed_ms = mono_ms() - t0;
+}
+
+static void remove_tree_done(napi_env env, napi_status status, void *data) {
+    (void)status;
+    remove_tree_ctx_t *ctx = (remove_tree_ctx_t *)data;
+    logi("napi: removeTree %s -> %d (%lld ms, %llu entries, err=%d)",
+         ctx->path, ctx->ok, ctx->elapsed_ms, ctx->removed, ctx->err);
+    napi_value out;
+    napi_get_boolean(env, ctx->ok != 0, &out);
+    napi_resolve_deferred(env, ctx->deferred, out);
+    napi_delete_async_work(env, ctx->work);
+    free(ctx);
+}
+
+static napi_value js_remove_tree(napi_env env, napi_callback_info info) {
+    napi_value argv[1] = {0};
+    size_t argc = 1;
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    remove_tree_ctx_t *ctx = (remove_tree_ctx_t *)calloc(1, sizeof *ctx);
+    napi_value promise = NULL;
+    if (!ctx || napi_create_promise(env, &ctx->deferred, &promise) != napi_ok) {
+        free(ctx);
+        napi_value f;
+        napi_get_boolean(env, false, &f);
+        return f;
+    }
+    if (argc < 1 || arg_str(env, argv[0], ctx->path, sizeof ctx->path) || !ctx->path[0]) {
+        napi_value f;
+        napi_get_boolean(env, false, &f);
+        napi_resolve_deferred(env, ctx->deferred, f);
+        free(ctx);
+        return promise;
+    }
+    napi_value wname = NULL;
+    napi_create_string_utf8(env, "dmhost.removeTree", NAPI_AUTO_LENGTH, &wname);
+    if (napi_create_async_work(env, NULL, wname, remove_tree_exec, remove_tree_done, ctx, &ctx->work) != napi_ok ||
+        napi_queue_async_work(env, ctx->work) != napi_ok) {
+        napi_value f;
+        napi_get_boolean(env, false, &f);
+        napi_resolve_deferred(env, ctx->deferred, f);
+        if (ctx->work) napi_delete_async_work(env, ctx->work);
+        free(ctx);
+        return promise;
+    }
+    return promise;
+}
+
+// treeSize(path: string): Promise<number> — async recursive POSIX size calculation on a libuv worker thread.
+// Avoids blocking the ArkTS UI thread on 300k+ file games (e.g. TOTK), never truncates to a misleading partial
+// sum, handles raw non-UTF-8 byte filenames safely, and uses O_NOFOLLOW/AT_SYMLINK_NOFOLLOW against symlink loops.
+typedef struct {
+    napi_async_work work;
+    napi_deferred deferred;
+    char path[4096];
+    int64_t bytes;
+    unsigned long long entries;
+    long long elapsed_ms;
+    int err;
+} tree_size_ctx_t;
+
+static int is_safe_tree_size_path(const char *path) {
+    if (!path || path[0] != '/') return 0;
+    if (strstr(path, "/../") != NULL) return 0;
+    size_t len = strlen(path);
+    if (len >= 3 && strcmp(path + len - 3, "/..") == 0) return 0;
+    return strstr(path, "/files/games") != NULL || strstr(path, "/files/save") != NULL;
+}
+
+static int sum_dir_fd(int dfd, const char *name, int depth, uint64_t *total, unsigned long long *entries, int *first_err) {
+    if (depth > REMOVE_TREE_MAX_DEPTH) {
+        if (*first_err == 0) *first_err = ELOOP;
+        return -1;
+    }
+    int subfd = openat(dfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (subfd < 0) {
+        if (errno == ENOENT) return 0;
+        if (*first_err == 0) *first_err = errno;
+        return -1;
+    }
+    DIR *dir = fdopendir(subfd);
+    if (!dir) {
+        int e = errno;
+        close(subfd);
+        if (*first_err == 0) *first_err = e;
+        return -1;
+    }
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        (*entries)++;
+        struct stat st;
+        if (fstatat(subfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            if (sum_dir_fd(subfd, de->d_name, depth + 1, total, entries, first_err) != 0 && *first_err == ELOOP) {
+                closedir(dir);
+                return -1;
+            }
+        } else if (S_ISREG(st.st_mode) && st.st_size > 0) {
+            *total += (uint64_t)st.st_size;
+        }
+    }
+    closedir(dir);
+    return 0;
+}
+
+static void tree_size_exec(napi_env env, void *data) {
+    (void)env;
+    tree_size_ctx_t *ctx = (tree_size_ctx_t *)data;
+    long long t0 = mono_ms();
+    if (!is_safe_tree_size_path(ctx->path)) {
+        ctx->bytes = -1;
+        ctx->err = EINVAL;
+        ctx->elapsed_ms = mono_ms() - t0;
+        return;
+    }
+    char parent[4096];
+    strncpy(parent, ctx->path, sizeof(parent) - 1);
+    parent[sizeof(parent) - 1] = 0;
+    size_t plen = strlen(parent);
+    while (plen > 1 && parent[plen - 1] == '/') parent[--plen] = 0;
+    char *slash = strrchr(parent, '/');
+    if (!slash || !slash[1]) {
+        ctx->bytes = -1;
+        ctx->err = EINVAL;
+        ctx->elapsed_ms = mono_ms() - t0;
+        return;
+    }
+    const char *base = slash + 1;
+    *slash = 0;
+    int pfd = open(parent[0] ? parent : "/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (pfd < 0) {
+        ctx->bytes = -1;
+        ctx->err = errno;
+        ctx->elapsed_ms = mono_ms() - t0;
+        return;
+    }
+    struct stat st;
+    if (fstatat(pfd, base, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        ctx->bytes = (errno == ENOENT) ? 0 : -1;
+        ctx->err = errno;
+        close(pfd);
+        ctx->elapsed_ms = mono_ms() - t0;
+        return;
+    }
+    uint64_t total = 0;
+    if (S_ISDIR(st.st_mode)) {
+        int rc = sum_dir_fd(pfd, base, 0, &total, &ctx->entries, &ctx->err);
+        ctx->bytes = (rc == 0 || ctx->err != ELOOP) ? (int64_t)total : -1;
+    } else if (S_ISREG(st.st_mode) && st.st_size > 0) {
+        ctx->entries = 1;
+        ctx->bytes = (int64_t)st.st_size;
+    } else {
+        ctx->bytes = 0;
+    }
+    close(pfd);
+    ctx->elapsed_ms = mono_ms() - t0;
+}
+
+static void tree_size_done(napi_env env, napi_status status, void *data) {
+    (void)status;
+    tree_size_ctx_t *ctx = (tree_size_ctx_t *)data;
+    logi("napi: treeSize %s -> %lld bytes (%lld ms, %llu entries, err=%d)",
+         ctx->path, (long long)ctx->bytes, ctx->elapsed_ms, ctx->entries, ctx->err);
+    napi_value out;
+    napi_create_double(env, (double)ctx->bytes, &out);
+    napi_resolve_deferred(env, ctx->deferred, out);
+    napi_delete_async_work(env, ctx->work);
+    free(ctx);
+}
+
+static napi_value js_tree_size(napi_env env, napi_callback_info info) {
+    napi_value argv[1] = {0};
+    size_t argc = 1;
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    tree_size_ctx_t *ctx = (tree_size_ctx_t *)calloc(1, sizeof *ctx);
+    napi_value promise = NULL;
+    if (!ctx || napi_create_promise(env, &ctx->deferred, &promise) != napi_ok) {
+        free(ctx);
+        napi_value errv;
+        napi_create_double(env, -1.0, &errv);
+        return errv;
+    }
+    if (argc < 1 || arg_str(env, argv[0], ctx->path, sizeof ctx->path) || !ctx->path[0]) {
+        napi_value errv;
+        napi_create_double(env, -1.0, &errv);
+        napi_resolve_deferred(env, ctx->deferred, errv);
+        free(ctx);
+        return promise;
+    }
+    napi_value wname = NULL;
+    napi_create_string_utf8(env, "dmhost.treeSize", NAPI_AUTO_LENGTH, &wname);
+    if (napi_create_async_work(env, NULL, wname, tree_size_exec, tree_size_done, ctx, &ctx->work) != napi_ok ||
+        napi_queue_async_work(env, ctx->work) != napi_ok) {
+        napi_value errv;
+        napi_create_double(env, -1.0, &errv);
+        napi_resolve_deferred(env, ctx->deferred, errv);
+        if (ctx->work) napi_delete_async_work(env, ctx->work);
+        free(ctx);
+        return promise;
+    }
+    return promise;
+}
+
 EXTERN_C_START
 static napi_value dmhost_init(napi_env env, napi_value exports) {
     struct { const char *name; napi_callback fn; } fns[] = {
         {"setSurfaceId", js_set_surface}, {"surfaceLost", js_surface_lost}, {"startGame", js_start},
         {"startDemo", js_demo}, {"stopDemo", js_demo_stop}, {"stopGame", js_stop}, {"prepareExit", js_prepare_exit},
+        {"removeTree", js_remove_tree}, {"treeSize", js_tree_size},
         {"setPad", js_set_pad}, {"setPadPlayer", js_set_pad_player}, {"setPadPlayers", js_set_pad_players}, {"log", js_log},
         {"getFps", js_get_fps}, {"setAudioVolume", js_set_audio_volume}, {"setAudioMuted", js_set_audio_muted},
         {"setOpMode", js_set_op_mode},

@@ -186,13 +186,14 @@ export struct CheatsSheet {
                 Text('金手指 (Atmosphère)')
                   .fontSize(Font.title)
                   .fontWeight(FontWeight.Bold)
-                  .fontColor(TextToken.primary)
+                  .fontColor('#FFFFFF')
                 Text(cheatsSummaryBadge(this.state))
                   .fontSize(Font.micro)
-                  .fontWeight(FontWeight.Bold)
-                  .fontColor(this.state.master ? Semantic.accent : Semantic.warning)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.state.master ? '#E2E8F0' : Semantic.warning)
                   .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-                  .backgroundColor(this.state.master ? Semantic.accentSoft : Semantic.warningSoft)
+                  .backgroundColor(this.state.master ? 'rgba(255,255,255,0.09)' : Semantic.warningSoft)
+                  .border({ width: 1, color: this.state.master ? 'rgba(255,255,255,0.14)' : 'rgba(245,158,11,0.34)', radius: Radius.full })
                   .borderRadius(Radius.full)
               }
               Text(`${this.gameTitle}${this.state.buildId.length > 0 ? ' · Build ' + this.state.buildId : ''}${this.state.version.length > 0 ? ' (' + this.state.version + ')' : ''}`)
@@ -204,15 +205,17 @@ export struct CheatsSheet {
             .layoutWeight(1)
             .alignItems(HorizontalAlign.Start)
 
-            Button('关闭')
-              .fontSize(Font.caption)
-              .fontColor(TextToken.primary)
-              .backgroundColor(Bg.elevated)
-              .border({ width: 1, color: Surface.hairlineTop, radius: Radius.full })
+            Button('✕')
+              .fontSize(Font.label)
+              .fontColor(TextToken.secondary)
+              .backgroundColor('rgba(255,255,255,0.08)')
+              .border({ width: 1, color: 'rgba(255,255,255,0.12)', radius: Radius.full })
               .borderRadius(Radius.full)
-              .height(32)
-              .padding({ left: 14, right: 14 })
+              .width(34)
+              .height(34)
+              .padding(0)
               .onClick(() => this.onClose())
+              .accessibilityText('关闭')
           }
           .width('100%')
 
@@ -223,36 +226,37 @@ export struct CheatsSheet {
                 .fontSize(Font.caption)
                 .fontColor(TextToken.secondary)
               Toggle({ type: ToggleType.Switch, isOn: this.state.master })
-                .selectedColor(Semantic.accent)
+                .selectedColor(Semantic.success)
                 .onChange((isOn: boolean) => {
                   dmhost.setCheatsMaster(isOn);
                   this.refresh();
                 })
             }
-            .padding({ left: 10, right: 10, top: 4, bottom: 4 })
-            .backgroundColor(Bg.card)
-            .borderRadius(Radius.md)
-            .border({ width: 1, color: Surface.hairlineSoft })
+            .padding({ left: 12, right: 10, top: 4, bottom: 4 })
+            .backgroundColor('rgba(255,255,255,0.05)')
+            .borderRadius(Radius.full)
+            .border({ width: 1, color: 'rgba(255,255,255,0.10)', radius: Radius.full })
 
             Button(this.busy ? '导入中…' : '+ 导入 .txt')
               .fontSize(Font.caption)
               .fontWeight(FontWeight.Bold)
-              .fontColor(TextToken.inverse)
-              .backgroundColor(Semantic.accent)
-              .borderRadius(Radius.md)
+              .fontColor('#05070B')
+              .backgroundColor('#F8FAFC')
+              .borderRadius(Radius.full)
               .height(34)
-              .padding({ left: 12, right: 12 })
+              .padding({ left: 14, right: 14 })
               .enabled(!this.busy && this.resolvedCheatsDir().length > 0)
+              .opacity(this.resolvedCheatsDir().length > 0 ? 1 : 0.45)
               .onClick(() => this.importTxt())
 
             Button('重新加载')
               .fontSize(Font.caption)
               .fontColor(TextToken.primary)
-              .backgroundColor(Bg.card)
-              .border({ width: 1, color: Surface.hairlineTop, radius: Radius.md })
-              .borderRadius(Radius.md)
+              .backgroundColor('rgba(255,255,255,0.07)')
+              .border({ width: 1, color: 'rgba(255,255,255,0.14)', radius: Radius.full })
+              .borderRadius(Radius.full)
               .height(34)
-              .padding({ left: 12, right: 12 })
+              .padding({ left: 14, right: 14 })
               .onClick(() => {
                 dmhost.reloadCheats();
                 this.refresh();
@@ -268,15 +272,16 @@ export struct CheatsSheet {
             Row({ space: Space.s2 }) {
               Text('上次运行非正常退出，已进入安全模式（全部暂停）。')
                 .fontSize(Font.caption)
-                .fontColor(Semantic.warning)
+                .fontColor('#FCD34D')
                 .layoutWeight(1)
               Button('恢复启用')
                 .fontSize(Font.caption)
-                .fontColor(TextToken.inverse)
-                .backgroundColor(Semantic.warning)
-                .borderRadius(Radius.sm)
+                .fontWeight(FontWeight.Bold)
+                .fontColor('#05070B')
+                .backgroundColor('#FCD34D')
+                .borderRadius(Radius.full)
                 .height(28)
-                .padding({ left: 10, right: 10 })
+                .padding({ left: 12, right: 12 })
                 .onClick(() => {
                   dmhost.restoreCheatsSafe();
                   this.refresh();
@@ -284,16 +289,16 @@ export struct CheatsSheet {
                 })
             }
             .width('100%')
-            .padding(Space.s2)
-            .backgroundColor(Semantic.warningSoft)
-            .border({ width: 1, color: Semantic.warning, radius: Radius.md })
-            .borderRadius(Radius.md)
+            .padding({ left: Space.s3, right: Space.s3, top: Space.s2, bottom: Space.s2 })
+            .backgroundColor('rgba(245,158,11,0.12)')
+            .border({ width: 1, color: 'rgba(245,158,11,0.34)', radius: 14 })
+            .borderRadius(14)
           }
 
           if (this.statusMsg.length > 0) {
             Text(this.statusMsg)
               .fontSize(Font.caption)
-              .fontColor(Semantic.accentHover)
+              .fontColor(TextToken.secondary)
               .width('100%')
               .textAlign(TextAlign.Start)
           }
@@ -304,9 +309,11 @@ export struct CheatsSheet {
               .fontSize(Font.caption)
               .fontColor(TextToken.primary)
               .placeholderColor(TextToken.tertiary)
-              .backgroundColor(Bg.card)
-              .borderRadius(Radius.md)
-              .height(36)
+              .backgroundColor('rgba(255,255,255,0.06)')
+              .border({ width: 1, color: 'rgba(255,255,255,0.12)', radius: Radius.full })
+              .borderRadius(Radius.full)
+              .padding({ left: Space.s4, right: Space.s4 })
+              .height(38)
               .width('100%')
               .onChange((v: string) => { this.search = v; })
           }
@@ -341,9 +348,9 @@ export struct CheatsSheet {
                 }
                 .width('100%')
                 .padding(Space.s4)
-                .backgroundColor(Control.cardBg)
-                .border({ width: 1, color: Control.cardBorder, radius: Radius.md })
-                .borderRadius(Radius.md)
+                .backgroundColor('rgba(255,255,255,0.04)')
+                .border({ width: 1, color: 'rgba(255,255,255,0.08)', radius: 16 })
+                .borderRadius(16)
                 .alignItems(HorizontalAlign.Start)
               } else {
                 ForEach(this.filteredCheats(), (c: CheatRowItem) => {
@@ -352,7 +359,8 @@ export struct CheatsSheet {
                     Text(c.name)
                       .fontSize(Font.caption)
                       .fontWeight(FontWeight.Bold)
-                      .fontColor(Semantic.accent)
+                      .fontColor(TextToken.secondary)
+                      .letterSpacing(0.4)
                       .width('100%')
                       .padding({ left: Space.s2, top: Space.s2, bottom: 2 })
                   } else {
@@ -371,10 +379,11 @@ export struct CheatsSheet {
                               Text('MASTER')
                                 .fontSize(Font.micro)
                                 .fontWeight(FontWeight.Bold)
-                                .fontColor(Semantic.accent)
-                                .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-                                .backgroundColor(Semantic.accentSoft)
-                                .borderRadius(Radius.sm)
+                                .fontColor('#E2E8F0')
+                                .padding({ left: 7, right: 7, top: 2, bottom: 2 })
+                                .backgroundColor('rgba(255,255,255,0.10)')
+                                .border({ width: 1, color: 'rgba(255,255,255,0.16)', radius: Radius.full })
+                                .borderRadius(Radius.full)
                             }
                           }
                           .width('100%')
@@ -398,7 +407,7 @@ export struct CheatsSheet {
 
                         if (c.kind === 0) {
                           Toggle({ type: ToggleType.Switch, isOn: c.on })
-                            .selectedColor(Semantic.accent)
+                            .selectedColor(Semantic.success)
                             .onChange(() => {
                               dmhost.toggleCheat(c.index);
                               this.refresh();
@@ -406,7 +415,7 @@ export struct CheatsSheet {
                         } else if (c.kind === 1) {
                           Text('常驻')
                             .fontSize(Font.caption)
-                            .fontColor(Semantic.accent)
+                            .fontColor(Semantic.success)
                         } else {
                           Text('不可用')
                             .fontSize(Font.caption)
@@ -426,22 +435,31 @@ export struct CheatsSheet {
                           Row({ space: Space.s2 }) {
                             TextInput({ text: this.editingText, placeholder: c.bounds.length > 0 ? c.bounds : '输入数值' })
                               .fontSize(Font.caption)
+                              .fontColor(TextToken.primary)
+                              .placeholderColor(TextToken.tertiary)
+                              .backgroundColor('rgba(255,255,255,0.06)')
+                              .border({ width: 1, color: 'rgba(255,255,255,0.14)', radius: Radius.full })
+                              .borderRadius(Radius.full)
+                              .padding({ left: Space.s3, right: Space.s3 })
                               .height(32)
                               .layoutWeight(1)
                               .onChange((v: string) => { this.editingText = v; })
                             Button('应用')
                               .fontSize(Font.caption)
-                              .fontColor(TextToken.inverse)
-                              .backgroundColor(Semantic.accent)
-                              .borderRadius(Radius.sm)
+                              .fontWeight(FontWeight.Bold)
+                              .fontColor('#05070B')
+                              .backgroundColor('#F8FAFC')
+                              .borderRadius(Radius.full)
                               .height(30)
+                              .padding({ left: 12, right: 12 })
                               .onClick(() => this.applyValueEdit(c.index))
                             Button('取消')
                               .fontSize(Font.caption)
                               .fontColor(TextToken.secondary)
-                              .backgroundColor(Bg.elevated)
-                              .borderRadius(Radius.sm)
+                              .backgroundColor('rgba(255,255,255,0.07)')
+                              .borderRadius(Radius.full)
                               .height(30)
+                              .padding({ left: 12, right: 12 })
                               .onClick(() => { this.editingIndex = -1; })
                           }
                           .width('100%')
@@ -453,11 +471,12 @@ export struct CheatsSheet {
                               .layoutWeight(1)
                             Button('修改数值')
                               .fontSize(Font.micro)
-                              .fontColor(Semantic.accent)
-                              .backgroundColor(Semantic.accentSoft)
-                              .borderRadius(Radius.sm)
+                              .fontColor(TextToken.primary)
+                              .backgroundColor('rgba(255,255,255,0.08)')
+                              .border({ width: 1, color: 'rgba(255,255,255,0.14)', radius: Radius.full })
+                              .borderRadius(Radius.full)
                               .height(26)
-                              .padding({ left: 8, right: 8 })
+                              .padding({ left: 10, right: 10 })
                               .onClick(() => {
                                 this.editingIndex = c.index;
                                 this.editingText = c.value;
@@ -469,13 +488,13 @@ export struct CheatsSheet {
                     }
                     .width('100%')
                     .padding({ left: Space.s3, right: Space.s3, top: Space.s2, bottom: Space.s2 })
-                    .backgroundColor(c.on ? 'rgba(56,189,248,0.08)' : Control.cardBg)
+                    .backgroundColor(c.on ? 'rgba(255,255,255,0.08)' : 'rgba(255,255,255,0.035)')
                     .border({
                       width: 1,
-                      color: c.on ? 'rgba(56,189,248,0.32)' : Surface.hairlineSoft,
-                      radius: Radius.md
+                      color: c.on ? 'rgba(255,255,255,0.20)' : 'rgba(255,255,255,0.07)',
+                      radius: 14
                     })
-                    .borderRadius(Radius.md)
+                    .borderRadius(14)
                   }
                 }, (c: CheatRowItem) => `${c.index}_${c.name}_${c.on ? '1' : '0'}_${c.value}_${this.editingIndex === c.index ? 'e' : 'v'}`)
               }
@@ -489,9 +508,14 @@ export struct CheatsSheet {
         .height('84%')
         .constraintSize({ maxWidth: 680 })
         .padding(Space.s5)
-        .backgroundColor(Bg.base)
-        .border({ width: 1, color: Surface.hairlineTop, radius: Radius.lg })
-        .borderRadius(Radius.lg)
+        .linearGradient({
+          angle: 160,
+          colors: [['rgba(26,32,46,0.94)', 0.0], ['rgba(11,14,22,0.96)', 1.0]]
+        })
+        .backgroundBlurStyle(BlurStyle.Thick, { colorMode: ThemeColorMode.DARK })
+        .border({ width: 1, color: 'rgba(255,255,255,0.14)', radius: 26 })
+        .borderRadius(26)
+        .shadow({ radius: 56, color: 'rgba(0,0,0,0.72)', offsetX: 0, offsetY: 18 })
       }
       .width('100%')
       .height('100%')
