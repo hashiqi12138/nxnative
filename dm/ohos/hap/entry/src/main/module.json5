@@ -43,7 +43,7 @@
         "startWindowBackground": "$color:start_window_background",
         "exported": true,
         "recoverable": true,
-        "orientation": "landscape",
+        "orientation": "auto_rotation_landscape",
         "skills": [
           {
             "entities": [
