@@ -54,6 +54,26 @@ General host changes first needed here; each applies to every game:
 - **Priority handoff when starting a same-core child**, found during the audit but not the cause of this game's hang: [Starting a higher-priority thread on the caller's core](../../../docs/reference/threads.md#starting-a-higher-priority-thread-on-the-callers-core).
 - **Explicit CPU texture writes clearing GPU-written ownership on small / misaligned spans** (`mtl_tex_storage_cpu_written`, `gws_clear`): [Explicit CPU texture writes over small or misaligned GPU-written storage](../../../docs/reference/nvn-objects.md#explicit-cpu-texture-writes-over-small-or-misaligned-gpu-written-storage).
 
+## OHOS (nxohos)
+
+Tested on a Mate 80 Pro (Maleoon 935) with the nxohos 0.8.8 host plus the local FFT runtime fixes, game update 1.5.1 (\`v524288\`).
+
+**Status: playable.** Boots through title and save select into the world map and battles.
+
+Advantages on this device:
+
+- Native ARM64 execution: the world map and ordinary battles reach 60 fps (menus 45-60 fps; the heaviest battles are GPU-bound at ~18.6 ms a frame, ~30 fps).
+- The HAP manifest declares \`auto_rotation_landscape\` (\`dm/ohos/hap/entry/src/main/module.json5\`): the landscape frame follows the device sensor between the two landscape orientations instead of staying locked to one.
+- No host decoders are needed: \`.tex\` files, CRI Mana USM movies and ADX audio all run in the game's own guest code.
+
+Open issues:
+
+- **World map atlas garble on some first entries** (details below).
+- **Loading time:** entering the world map can stay on a black screen for tens of seconds to a few minutes (CPU-written texture page tracking overhead; being reduced).
+- **Heaviest battles** are capped at ~30 fps by Maleoon 935 GPU time.
+
+**World map atlas first-entry garble.** The 3840x2288 BC7 atlas is loaded from \`resources_nx/release/master/ui/ffto/worldmap/texture/ui_wm_map_uitx.tex\` (9,830,400-byte payload, byte-identical to the complete texture): one \`nn::fs::ReadFile\` reads it into a staging buffer, then a single \`memcpy\` at \`main+0x474110\` (the sdk memcpy loop at \`sdk+0x59c600\`, on worker thread \`0x100b Thread_0\`) copies it into the texture pool. On some first entries, when the map is first drawn, that copy has only reached 86-290 of the 640 15 KB units (1.3-4.5 MB); the rest holds deterministic stale pool data and the copy never resumes, so the lower part of the map garbles. A page-protection probe saw the probe page written once and never again, and the same unit profile repeats across runs, so it is not the host upload timing. Returning to the title and entering the world map again loads the atlas complete and clean.
+
 ## Open
 
 - No source gives an iPhone measurement (frame rate, footprint); development.md says only "playable on an iPhone".
