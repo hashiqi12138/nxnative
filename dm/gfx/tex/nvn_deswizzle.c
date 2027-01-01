@@ -7,6 +7,8 @@
 // Level / layer start offsets and the actual block height and block depth of this level come from nvn_tex.c; here we only do intra-level addressing and copying.
 #include "nvn_deswizzle.h"
 #include <string.h>
+#include <stdlib.h>
+static int old_swz(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_OLD_SWZ"); v = e && atoi(e); } return v; }
 
 static uint32_t gob_off(uint32_t x, uint32_t y, int switch2) {
     if (switch2) return (x % 64 / 32) * 256 + (y % 8 / 4) * 128 + (x % 32 / 16) * 64 + (y % 4 / 2) * 32 + (y % 2) * 16 + x % 16;
@@ -22,12 +24,37 @@ static const gob_segments g_segments[2] = {
 
 // Copy one row using constant-sized operations, leaving a short segment only at a clipped edge.
 static inline void move_bl_row(uint8_t *bl, uint8_t *lin, uint32_t bytes, uint64_t block, const uint16_t x[4], int to_linear) {
-    uint32_t nfull = bytes >> 4, tail = bytes & 15;
+    uint32_t nfull = bytes >> 4, tail = bytes & 15, j = 0;
+    if (old_swz()) {
+        if (to_linear) for (; j < nfull; j++) memcpy(lin + (j << 4), bl + (j >> 2) * block + x[j & 3], 16);
+        else for (; j < nfull; j++) memcpy(bl + (j >> 2) * block + x[j & 3], lin + (j << 4), 16);
+        if (tail) { if (to_linear) memcpy(lin + (nfull << 4), bl + (nfull >> 2) * block + x[nfull & 3], tail); else memcpy(bl + (nfull >> 2) * block + x[nfull & 3], lin + (nfull << 4), tail); }
+        return;
+    }
+    // r8fix15: 每 4 个 16 字节段共享同一个 GOB（(j>>2)*block），按组展开把循环指令摊到每段 2~3 条（重场景贴图
+    // 重上传时 deswizzle 的 move 占回放线程约 20% 采样）。
     if (to_linear) {
-        for (uint32_t j = 0; j < nfull; j++) memcpy(lin + (j << 4), bl + (j >> 2) * block + x[j & 3], 16);
+        uint8_t *dst = lin; const uint8_t *src = bl;
+        for (; j + 4 <= nfull; j += 4, dst += 64, src += block) {
+            // r8fix17: 提前预取后续 GOB 的两条缓存行（源内存跨 512B 步进、每 GOB 只用 2 行，串行读延迟主导）
+            __builtin_prefetch(src + 2 * block + x[0], 0, 0); __builtin_prefetch(src + 2 * block + x[2], 0, 0);
+            __builtin_prefetch(src + 4 * block + x[0], 0, 0); __builtin_prefetch(src + 4 * block + x[2], 0, 0);
+            memcpy(dst,      src + x[0], 16);
+            memcpy(dst + 16, src + x[1], 16);
+            memcpy(dst + 32, src + x[2], 16);
+            memcpy(dst + 48, src + x[3], 16);
+        }
+        for (; j < nfull; j++) memcpy(lin + (j << 4), bl + (j >> 2) * block + x[j & 3], 16);
         if (tail) memcpy(lin + (nfull << 4), bl + (nfull >> 2) * block + x[nfull & 3], tail);
     } else {
-        for (uint32_t j = 0; j < nfull; j++) memcpy(bl + (j >> 2) * block + x[j & 3], lin + (j << 4), 16);
+        const uint8_t *src = lin; uint8_t *dst = bl;
+        for (; j + 4 <= nfull; j += 4, src += 64, dst += block) {
+            memcpy(dst + x[0], src, 16);
+            memcpy(dst + x[1], src + 16, 16);
+            memcpy(dst + x[2], src + 32, 16);
+            memcpy(dst + x[3], src + 48, 16);
+        }
+        for (; j < nfull; j++) memcpy(bl + (j >> 2) * block + x[j & 3], lin + (j << 4), 16);
         if (tail) memcpy(bl + (nfull >> 2) * block + x[nfull & 3], lin + (nfull << 4), tail);
     }
 }
@@ -112,6 +139,17 @@ int nvn_deswizzle_region(const nvn_texdesc *d, unsigned level, unsigned layer, c
                 memcpy(out, r + (s >> 2) * block + gob->x[s & 3] + in, n);
                 x += n; out += n;
             }
+            for (; end - x >= 16 && (old_swz() || (x & 63)); x += 16, out += 16) {   // r8fix15: 先对齐到 64 字节 GOB 组，再按 4 段展开
+                uint32_t s = x >> 4;
+                memcpy(out, r + (s >> 2) * block + gob->x[s & 3], 16);
+            }
+            for (; !old_swz() && end - x >= 64; x += 64, out += 64) {
+                uint32_t s = x >> 4; const uint8_t *q = r + (s >> 2) * block;
+                memcpy(out,      q + gob->x[0], 16);
+                memcpy(out + 16, q + gob->x[1], 16);
+                memcpy(out + 32, q + gob->x[2], 16);
+                memcpy(out + 48, q + gob->x[3], 16);
+            }
             for (; end - x >= 16; x += 16, out += 16) {
                 uint32_t s = x >> 4;
                 memcpy(out, r + (s >> 2) * block + gob->x[s & 3], 16);
@@ -127,6 +165,66 @@ int nvn_deswizzle_region(const nvn_texdesc *d, unsigned level, unsigned layer, c
 int nvn_swizzle(const nvn_texdesc *d, unsigned level, unsigned layer, const void *src, size_t src_pitch, void *dst) {
     return move(d, level, layer, (uint8_t *)dst, 0, (uint8_t *)src, src_pitch, 0);
 }
+
+// r8fix17: 按 64 字节 GOB 组 4 段展开的区域写入（WriteTexels 的热路径：原 write_region_bl 每 16 字节调用一次
+// nvn_bl_offset 含多次除法且跨编译单元不能内联，重场景 acquire 线程顶格）。
+int nvn_swizzle_region(const nvn_texdesc *d, unsigned level, unsigned layer, unsigned slice, const void *src_linear, size_t src_pitch,
+                       uint32_t x0, uint32_t y0, uint32_t wb, uint32_t hb, void *dst_storage) {
+    uint32_t row_bytes, rows, slices, bpb; uint64_t base; unsigned th, td;
+    if (nvn_deswizzle_geom(d, level, layer, &row_bytes, &rows, &slices, &base, &th, &td, &bpb)) return -1;
+    if (x0 > row_bytes || wb > row_bytes - x0 || y0 > rows || hb > rows - y0 || slice >= slices) return -1;
+    if (!wb || !hb) return 0;
+    uint32_t lb = nvn_tex_level_gobs(d, level) * 64; if (lb < row_bytes) lb = row_bytes;
+    const gob_segments *gob = &g_segments[nvn_gob_order(d) != 0];
+    uint32_t bh = 1u << th, bd = 1u << td;
+    uint64_t block = 512ull * bh * bd, gobs_x = (uint64_t)(lb + 63) >> 6, blocks_y = ((uint64_t)rows + 8 * bh - 1) >> (3 + th);
+    uint8_t *bl = (uint8_t *)dst_storage + base;
+    uint32_t z = slice;
+    uint64_t zb = (uint64_t)(z >> td) * gobs_x * blocks_y * block + (uint64_t)(z & (bd - 1)) * bh * 512;
+    const uint8_t *src = (const uint8_t *)src_linear;
+    if (old_swz()) {
+        for (uint32_t j = 0; j < hb; j++) { uint32_t y = y0 + j;
+            uint8_t *r = bl + zb + (uint64_t)(y >> (3 + th)) * gobs_x * block + (uint64_t)((y & (8 * bh - 1)) >> 3) * 512 + gob->y[y & 7];
+            const uint8_t *in = src + (size_t)j * src_pitch;
+            for (uint32_t xx = 0; xx < wb; ) { uint32_t x = x0 + xx, s = x >> 4, o = x & 15, n = 16 - o; if (n > wb - xx) n = wb - xx;
+                memcpy(r + (s >> 2) * block + gob->x[s & 3] + o, in + xx, n); xx += n; } }
+        return 0;
+    }
+    for (uint32_t j = 0; j < hb; j++) {
+        uint32_t y = y0 + j;
+        uint8_t *r = bl + zb + (uint64_t)(y >> (3 + th)) * gobs_x * block + (uint64_t)((y & (8 * bh - 1)) >> 3) * 512 + gob->y[y & 7];
+        const uint8_t *in = src + (size_t)j * src_pitch;
+        uint32_t x = x0, end = x0 + wb;
+        if (x < end && (x & 15)) {
+            uint32_t n = 16 - (x & 15); if (n > end - x) n = end - x;
+            uint32_t s = x >> 4;
+            memcpy(r + (s >> 2) * block + gob->x[s & 3] + (x & 15), in + (x - x0), n);
+            x += n;
+        }
+        for (; x + 16 <= end && (x & 63); x += 16) {
+            uint32_t s = x >> 4;
+            memcpy(r + (s >> 2) * block + gob->x[s & 3], in + (x - x0), 16);
+        }
+        for (; x + 64 <= end; x += 64) {
+            uint32_t s = x >> 4; uint8_t *q = r + (s >> 2) * block; const uint8_t *p = in + (x - x0);
+            __builtin_prefetch(q + 2 * block + gob->x[0], 1, 0); __builtin_prefetch(q + 2 * block + gob->x[2], 1, 0);
+            memcpy(q + gob->x[0], p, 16);
+            memcpy(q + gob->x[1], p + 16, 16);
+            memcpy(q + gob->x[2], p + 32, 16);
+            memcpy(q + gob->x[3], p + 48, 16);
+        }
+        for (; x + 16 <= end; x += 16) {
+            uint32_t s = x >> 4;
+            memcpy(r + (s >> 2) * block + gob->x[s & 3], in + (x - x0), 16);
+        }
+        if (x < end) {
+            uint32_t s = x >> 4;
+            memcpy(r + (s >> 2) * block + gob->x[s & 3], in + (x - x0), end - x);
+        }
+    }
+    return 0;
+}
+
 
 // Every step-th block of every step-th block row of a level and layer (2D, one slice), from half a step in: the block in the middle of each step x step cell. nx x ny blocks, rows of
 // nx blocks in dst. A block lies in one 16-byte piece of the storage, so only block sizes of 1, 2, 4, 8 and 16 bytes (-1 for others, and what nvn_deswizzle refuses)

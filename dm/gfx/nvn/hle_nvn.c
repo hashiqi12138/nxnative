@@ -36,6 +36,8 @@
 #include <mach/mach.h>
 #include <TargetConditionals.h>
 #include <unistd.h>
+#include <dirent.h>
+#include <time.h>
 #include <sys/mman.h>
 #include <errno.h>
 #if TARGET_OS_OSX
@@ -388,6 +390,9 @@ static void ft_flush(const uint8_t *a, uint64_t n);
 NVN(nvnMemoryPoolFlushMappedRange, void, const NVNmemoryPool *p, ptrdiff_t off, size_t n) {   // see ft_add and nvn_flushed
     const pool_t *o = (const pool_t *)p;
     if (!o->mem) return;
+    { static int fn; static const void *lm[128]; static ptrdiff_t lo_[128]; static size_t ln_[128];
+      int seen = 0; for (int i = 0; i < 128 && lm[i]; i++) if (lm[i] == (void *)o->mem && lo_[i] == off && ln_[i] == n) { seen = 1; break; }
+      if (!seen && n >= (64u << 10) && fn < 128) { lm[fn] = (void *)o->mem; lo_[fn] = off; ln_[fn] = n; fn++; LOG("poolflush: mem=%p off=%td n=%zu (pool %llu)", (void *)o->mem, off, n, (unsigned long long)o->size); } }
     if (!(o->flags & 0x200)) fl_add(o->mem + off, n);
     ft_flush(o->mem + off, n);
 }
@@ -680,6 +685,7 @@ enum {
     FT_POLL_BYTES = 128u << 20,
     FT_HOT_POLL_BYTES = 64u << 10,
     FT_HOT_EDGE_THRESH = 2,
+    FT_NP_GAP_NS = 200000000ull,   // noprot content hash: at most once per 200 ms per storage (a 38 MB atlas hash is not free)
 };
 typedef struct {
     const uint8_t *mem;
@@ -698,6 +704,9 @@ typedef struct {
     uint8_t hot_edge;
     uint8_t interior_only;
     uint8_t aux_kind;   // 0 = cell-indexed, 1 = g_ft_large, 2 = g_ft_nospan
+    uint8_t noprot;     // huge texture: no page protection; CPU writes detected by a content hash at first use and by a round-robin poll
+    uint64_t base_h;    // content hash at registration (noprot)
+    uint64_t np_next;   // noprot: earliest next content-hash time (CLOCK_MONOTONIC ns; bounds the polling cost per storage)
 } flush_tex;
 typedef struct { flush_tex **items; uint32_t n, cap; } ft_cell;
 static flush_tex **g_ft; static size_t g_nft, g_cft;
@@ -706,7 +715,8 @@ static flush_tex **g_ft_nospan; static size_t g_nft_nospan, g_cft_nospan;
 static flush_tex **g_ft_hot; static size_t g_nft_hot, g_cft_hot;
 static flush_tex **g_ft_pend; static size_t g_nft_pend, g_cft_pend;
 static nvn_hmap g_ft_by_ser = {.klen = 8}, g_ft_cells = {.klen = 8};
-static _Atomic size_t g_ft_n, g_ft_hot_n, g_ft_pend_n;
+static _Atomic size_t g_ft_n, g_ft_hot_n, g_ft_pend_n, g_ft_noprot;
+static uint64_t g_ft_np_tick;
 static pthread_mutex_t g_ft_mu = PTHREAD_MUTEX_INITIALIZER;
 // Serializes nvn_ft_poll / ft_flush / nvn_ft_written's out-of-lock rewrite pass with nvnMemoryPoolFinalize (ft_drop_pool), so a pass never reads freed pool memory or resurrects g_cpu_pools after finalize. Lock order: g_ft_poll_mu → g_ft_mu / g_smu
 static pthread_mutex_t g_ft_poll_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -745,6 +755,7 @@ static void ft_edge_ranges(const uint8_t *mem, uint64_t size, uintptr_t r[2][2],
 }
 static uint64_t ft_hash(uintptr_t lo, uintptr_t hi) { return nvn_ft_hash((const uint8_t *)lo, hi - lo); }   // nvn_ft_hash.h: eight chains, as a hot edge is hashed at every submission
 static void ft_prot_span(const flush_tex *f, uintptr_t *plo, uintptr_t *phi) {
+    if (f->noprot) { *plo = *phi = 0; return; }
     uintptr_t r[2][2], ia, ie;
     ft_edge_ranges(f->mem, f->size, r, &ia, &ie);
     if (f->interior_only) { *plo = ia; *phi = ie; return; }
@@ -761,6 +772,31 @@ static void ft_edges_take(flush_tex *f) {   // right after the stamp and the pro
     for (int i = 0; i < 2; i++) f->edge_h[i] = r[i][1] > r[i][0] ? ft_hash(r[i][0], r[i][1]) : 0;
     uintptr_t plo, phi; ft_prot_span(f, &plo, &phi);
     f->edged = (phi <= plo) || !nvn_dirty_since_span(f->span, (const void *)plo, phi - plo, f->stamp);
+}
+static uint64_t ft_now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
+// noprot entries kept after their first-use classification (GPU-owned storage) are protected again: page faults track later CPU
+// writes through the normal dirty-page path, so the periodic content hash of their megabytes stops (registered under g_ft_mu)
+static uint64_t g_np_ret[64]; static int g_np_ret_n;
+static void ft_np_retire_push(const flush_tex *f) { if (g_np_ret_n < 64) g_np_ret[g_np_ret_n++] = f->t.serial; }
+// Called without g_ft_mu: protect each retired range (stamp before protect, then the edge hashes are taken again)
+static void ft_np_retire_flush(void) {
+    uint64_t ser[64]; int n;
+    pthread_mutex_lock(&g_ft_mu);
+    n = g_np_ret_n; for (int i = 0; i < n; i++) ser[i] = g_np_ret[i]; g_np_ret_n = 0;
+    pthread_mutex_unlock(&g_ft_mu);
+    for (int i = 0; i < n; i++) {
+        pthread_mutex_lock(&g_ft_mu);
+        flush_tex *f = nvn_hm_get(&g_ft_by_ser, &ser[i]);
+        uintptr_t plo = 0, phi = 0;
+        if (f) ft_prot_span(f, &plo, &phi);
+        pthread_mutex_unlock(&g_ft_mu);
+        if (!f) continue;
+        if (phi > plo) { nvn_dirty_site(NVN_SITE_FT_POLL); nvn_dirty_protect((const void *)plo, phi - plo); nvn_dirty_site(NVN_SITE_OTHER); }
+        pthread_mutex_lock(&g_ft_mu);
+        f = nvn_hm_get(&g_ft_by_ser, &ser[i]);
+        if (f) ft_edges_take(f);
+        pthread_mutex_unlock(&g_ft_mu);
+    }
 }
 static void ft_vec_push(flush_tex ***vec, size_t *n, size_t *cap, flush_tex *f, uint32_t *pos_out) {
     if (*n == *cap) {
@@ -864,6 +900,7 @@ static void ft_remove_locked(flush_tex *f) {   // g_ft_mu held
     flush_tex *last = g_ft[--g_nft];
     if (p < g_nft) { g_ft[p] = last; last->all_pos = p; }
     atomic_store_explicit(&g_ft_n, g_nft, memory_order_release);
+    if (f->noprot) atomic_fetch_sub_explicit(&g_ft_noprot, 1, memory_order_relaxed);
     free(f);
 }
 static int ft_hot_changed(const flush_tex *f, uint64_t *bytes_out) {
@@ -879,6 +916,13 @@ static int ft_hot_changed(const flush_tex *f, uint64_t *bytes_out) {
 }
 static uint64_t g_ft_edge_skips;
 static int ft_written(flush_tex *f) {   // g_ft_mu held: the CPU wrote the texture's bytes since its stamp. Only its edge pages written, with its bytes there unchanged: stamped again (or demoted to g_ft_hot), 0
+    if (f->noprot) {   // huge storage without page protection: a full content hash, throttled (its cost grows with the texture's size)
+        uint64_t now = ft_now_ns();
+        if (now < f->np_next) return 0;
+        if (ft_hash((uintptr_t)f->mem, (uintptr_t)f->mem + f->size) != f->base_h) return 1;
+        f->np_next = now + FT_NP_GAP_NS;
+        return 0;
+    }
     if (ft_hot_changed(f, NULL)) return 1;
     uintptr_t plo, phi;
     ft_prot_span(f, &plo, &phi);
@@ -902,13 +946,19 @@ static int ft_written(flush_tex *f) {   // g_ft_mu held: the CPU wrote the textu
     }
     ft_prot_span(f, &plo, &phi);
     uint64_t st = nvn_dirty_now();
-    if (phi > plo) nvn_dirty_protect((const void *)plo, phi - plo);   // take the stamp, protect, then read: a later write is seen at the next check
+    if (phi > plo) { nvn_dirty_site(NVN_SITE_FT_HOTCHG); nvn_dirty_protect((const void *)plo, phi - plo); nvn_dirty_site(NVN_SITE_OTHER); }   // take the stamp, protect, then read: a later write is seen at the next check
     if (ie > ia && nvn_dirty_since_span(f->span, (const void *)ia, ie - ia, f->stamp)) return 1;
     for (int i = 0; i < 2; i++) if (r[i][1] > r[i][0] && ft_hash(r[i][0], r[i][1]) != f->edge_h[i]) return 1;
     f->stamp = st;
     if (++g_ft_edge_skips <= 4) LOG("[nvn] registered texture: only the pages it shares with other data were written, its bytes there unchanged: not taken as written (ser=%llu %ux%u format %#x, %llu so far)",
                                     (unsigned long long)f->t.serial, f->t.d.width, f->t.d.height, f->t.d.format, (unsigned long long)g_ft_edge_skips);
     return 0;
+}
+// DM_NOPROT_MIN_MB=<n> (start-up, default 8): textures of this many megabytes and larger skip page protection.
+static unsigned ft_np_min_bytes(void) {
+    static unsigned mb = 8; static int done;
+    if (!done) { done = 1; const char *e = getenv("DM_NOPROT_MIN_MB"); if (e) { long v = atol(e); if (v < 0) v = 0; if (v > 4096) v = 4096; mb = (unsigned)v; } }
+    return mb << 20;
 }
 static void ft_add(const tex_t *t) {
     // Buffer textures are views onto the pool buffer the GPU reads directly (tex_mtl in nvn_mtl.m); an upload would push Age of Calamity's 1,048,576-texel R32F one through tex_desc, past Metal's 2D limit
@@ -924,13 +974,34 @@ static void ft_add(const tex_t *t) {
     // An uncompressed IMAGE texture is registered too: the CPU may fill one that is only sampled. Whether the GPU owns it is asked when its pages were written (mtl_tex_cpu_rewritten).
     flush_tex *f = calloc(1, sizeof *f);
     if (!f) die("flush_tex allocation failed");
+    if (t->d.width >= 3000) { static int fal; if (fal++ < 60) LOG("ft_add: ser=%llu %ux%u fmt=%#x mem=%p size=%llu pool=%p", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, (const void *)t->mem, (unsigned long long)t->L.size, (const void *)t->pool); }
     f->mem = t->mem; f->size = t->L.size; f->t = *t; f->stamp = nvn_dirty_now();
-    if (du) nvn_dirty_protect(t->mem, t->L.size);   // see nvn_ft_written
+    // A huge CPU-filled texture (FFT's 9.8 MB world map atlas): a page fault per written page (SIGSEGV + signal chain
+    // logging + mprotect, milliseconds each on the phone) made the game's fill take hundreds of ms and the map's first
+    // draw caught only its first rows; detected by content hash instead, the fill runs at memory speed.
+    // DM_NOPROT_MIN_MB=<n> (start-up): the size under which textures still take the page-fault path. The default 8 MB kept
+    // the fault storm to FFT's atlas; BRAVELY DEFAULT II (UE 4.24) faults ~265 times a second from its smaller streaming
+    // textures under it — a first-use content hash covers those too, so the threshold is a knob for games like it.
+    if (du && t->L.size >= ft_np_min_bytes()) {
+        f->noprot = 1; f->base_h = ft_hash((uintptr_t)t->mem, (uintptr_t)t->mem + t->L.size);
+        atomic_fetch_add_explicit(&g_ft_noprot, 1, memory_order_relaxed);
+    }
+    if (du && !f->noprot) { nvn_dirty_site(NVN_SITE_FT_ADD); nvn_dirty_protect(t->mem, t->L.size); nvn_dirty_site(NVN_SITE_OTHER); }   // see nvn_ft_written
     f->span = nvn_dirty_span(t->mem, t->L.size);
     if (du) ft_edges_take(f);
     pthread_mutex_lock(&g_ft_mu);
     ft_insert_locked(f);
     pthread_mutex_unlock(&g_ft_mu);
+    {   // diagnostic probe: protect the first 8 KB of the world map atlas so the first guest write faults and reports its PC/thread
+        extern void nvn_dirty_probe_set(const void *lo, size_t len); extern void nvn_dirty_probe_arm(void);
+        const char *pe = getenv("DM_NVN_ATLAS_PROBE");
+        if (pe && atoi(pe) && t->d.width == 3840 && t->d.format == 0x4d && t->mem) {
+            const char *off = getenv("DM_NVN_ATLAS_PROBE_OFF"); size_t po = off && atoi(off) > 0 ? (size_t)atoi(off) * 15360 : 350 * 15360;
+            if (po + 4096 > t->L.size) po = 0;
+            nvn_dirty_probe_set((const uint8_t *)t->mem + po, 4096); nvn_dirty_protect((const uint8_t *)t->mem + po, 4096); nvn_dirty_probe_arm();
+            LOG("[probe] armed on ser=%llu mem=%p page=%p (offset unit %zu)", (unsigned long long)t->serial, (const void *)t->mem, (const void *)((const uint8_t *)t->mem + po), po / 15360);
+        }
+    }
 }
 static void ft_del(uint64_t serial) {
     if ((!flush_upload_on() && !dirty_upload_on()) || !serial || !atomic_load_explicit(&g_ft_n, memory_order_acquire)) return;
@@ -964,6 +1035,8 @@ static void ft_apply_rewrite_locked(flush_tex *f, int how, uint64_t st) {   // g
         }
         f->stamp = st;
         if (!f->interior_only) ft_edges_take(f);
+        // Kept (GPU-owned): protect the huge storage again and stop the periodic content hash; later CPU writes fault again
+        if (f->noprot) { f->noprot = 0; atomic_fetch_sub_explicit(&g_ft_noprot, 1, memory_order_relaxed); ft_np_retire_push(f); }
     } else {
         ft_remove_locked(f);
     }
@@ -971,6 +1044,7 @@ static void ft_apply_rewrite_locked(flush_tex *f, int how, uint64_t st) {   // g
 // First-use dirty check (tex_mtl_resolve / mtl_read_texels): a registered texture written by the CPU since registration without a flush is classified through mtl_tex_cpu_rewritten
 // so GPU-owned storage (gws_owned) and unresolved all-zero writes stay GPU textures while real CPU writes upload cleanly.
 int nvn_ft_written(const tex_t *t) {
+    if (t && t->d.width >= 3000) { static int fwn; if (fwn++ < 30) LOG("ft_written call: ser=%llu %ux%u", (unsigned long long)t->serial, t->d.width, t->d.height); }
     if (!dirty_upload_on() || !t->serial || !atomic_load_explicit(&g_ft_n, memory_order_acquire)) return 0;
     pthread_mutex_lock(&g_ft_mu);
     flush_tex *f = nvn_hm_get(&g_ft_by_ser, &t->serial);
@@ -987,12 +1061,12 @@ int nvn_ft_written(const tex_t *t) {
     pthread_mutex_unlock(&g_ft_mu);
     if (!still) { pthread_mutex_unlock(&g_ft_poll_mu); return 0; }
     uint64_t st = nvn_dirty_now();
-    if (phi > plo) nvn_dirty_protect((const void *)plo, phi - plo);
+    if (phi > plo) { nvn_dirty_site(NVN_SITE_FT_WRITTEN); nvn_dirty_protect((const void *)plo, phi - plo); nvn_dirty_site(NVN_SITE_OTHER); }
     int how = mtl_tex_cpu_rewritten(&snap);
     if (how == MTL_REWRITE_PENDING) {
         mtl_gpu_write_wait_tex(&snap);
         st = nvn_dirty_now();
-        if (phi > plo) nvn_dirty_protect((const void *)plo, phi - plo);
+        if (phi > plo) { nvn_dirty_site(NVN_SITE_FT_WRITTEN); nvn_dirty_protect((const void *)plo, phi - plo); nvn_dirty_site(NVN_SITE_OTHER); }
         how = mtl_tex_cpu_rewritten(&snap);
     }
     pthread_mutex_lock(&g_ft_mu);
@@ -1000,6 +1074,7 @@ int nvn_ft_written(const tex_t *t) {
     if (f) ft_apply_rewrite_locked(f, how, st);
     pthread_mutex_unlock(&g_ft_mu);
     pthread_mutex_unlock(&g_ft_poll_mu);
+    ft_np_retire_flush();
     return how == MTL_REWRITE_UPLOADED;
 }
 int nvn_ft_tracked(uint64_t serial) {   // registered and not resolved yet: its storage holds whatever the CPU has written, and the GPU's writes (nvn_mtl.m gsb_store)
@@ -1015,6 +1090,7 @@ static int ft_pg_cmp(const void *a, const void *b) {
 }
 typedef struct { tex_t t; uintptr_t plo, phi; int how; } ft_poll_hit;
 static void ft_poll_hit_push(ft_poll_hit **hit, size_t *nhit, size_t *chit, const flush_tex *f) {
+    if (f->t.d.width >= 3000) { static int phn; if (phn++ < 200) LOG("ft_poll big hit: ser=%llu %ux%u", (unsigned long long)f->t.serial, f->t.d.width, f->t.d.height); }
     if (*nhit == *chit) {
         size_t next = *chit ? *chit * 2 : 64;
         ft_poll_hit *grown = realloc(*hit, next * sizeof **hit);
@@ -1025,17 +1101,150 @@ static void ft_poll_hit_push(ft_poll_hit **hit, size_t *nhit, size_t *chit, cons
     ft_prot_span(f, &(*hit)[*nhit].plo, &(*hit)[*nhit].phi);
     (*nhit)++;
 }
+// ---- atlas fill diagnostics (DM_NVN_ATLAS_DIAG=1): follows the sequential CPU copy into the world map atlas and logs which guest threads burn CPU meanwhile ----
+#include <dirent.h>
+#include <time.h>
+typedef struct { const uint8_t *mem; size_t size, units, frontier, last_vc, last_fb; uint64_t serial, last_h0; double first_t, last_change_t; int stopped, done; } atlas_diag_t;
+static atlas_diag_t g_atlas_diag[4];
+static int atlas_diag_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_ATLAS_DIAG"); v = e && atoi(e) != 0; } return v; }
+static double ad_mono(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (double)ts.tv_sec + ts.tv_nsec * 1e-9; }
+static int ad_unit_valid(const uint8_t *u) { uint32_t nv = 0; for (size_t k = 0; k + 16 <= 15360; k += 16) if (u[k]) nv++; return nv * 100 >= 960 * 90; }
+typedef struct { int tid; char comm[24]; char state; unsigned long long ticks, pc, sp; } ad_thr_t;
+static ad_thr_t ad_prev[160]; static int ad_nprev; static double ad_next_thr; static int ad_thr_lines, ad_thr_stall_lines;
+static int ad_read_threads(ad_thr_t *cur, int cap) {
+    DIR *d = opendir("/proc/self/task"); if (!d) return 0;
+    int n = 0; struct dirent *e;
+    while ((e = readdir(d)) && n < cap) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        char p[64]; snprintf(p, sizeof p, "/proc/self/task/%s/stat", e->d_name);
+        FILE *f = fopen(p, "r"); if (!f) continue;
+        char b[512]; size_t ln = fread(b, 1, sizeof b - 1, f); fclose(f); if (!ln) continue; b[ln] = 0;
+        char *lp = strchr(b, '('), *rp = strrchr(b, ')'); if (!lp || !rp) continue;
+        ad_thr_t *t = &cur[n]; t->tid = atoi(e->d_name); t->pc = t->sp = 0;
+        size_t cl = (size_t)(rp - lp - 1); if (cl > sizeof t->comm - 1) cl = sizeof t->comm - 1; memcpy(t->comm, lp + 1, cl); t->comm[cl] = 0;
+        unsigned long ut = 0, st = 0; t->state = '?';
+        if (sscanf(rp + 2, " %c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu", &t->state, &ut, &st) < 3) { t->ticks = 0; continue; }
+        t->ticks = ut + st;
+        // the kernel's syscall file ends with sp and pc for a task in a syscall ("nr a0..a5 sp pc") and for one running in user space ("-1 sp pc"); empty when it exits mid-read
+        snprintf(p, sizeof p, "/proc/self/task/%s/syscall", e->d_name);
+        f = fopen(p, "r");
+        if (f) { char s[200]; size_t l2 = fread(s, 1, sizeof s - 1, f); fclose(f); if (l2) {
+            s[l2] = 0; { static int nsl; if (nsl < 8) { nsl++; char sv[120]; snprintf(sv, sizeof sv, "%s", s); for (char *q = sv; *q; q++) if (*q == '\n' || *q == '\r') *q = ' '; LOG("atlas diag syscall: raw tid=%d %s [%s]", t->tid, t->comm, sv); } }
+            char *tok[16]; int nt = 0; char *z = s;
+            while (nt < 16) { char *v = strtok(z, " \t\r\n"); if (!v) break; tok[nt++] = v; z = NULL; }
+            if (nt >= 3 && strcmp(tok[0], "running")) { t->sp = strtoull(tok[nt - 2], 0, 16); t->pc = strtoull(tok[nt - 1], 0, 16); }
+        } else { static int nel; if (nel < 4) { nel++; LOG("atlas diag syscall: empty read tid=%d %s", t->tid, t->comm); } } }
+        else { static int nol; if (nol < 4) { nol++; LOG("atlas diag syscall: open failed tid=%d errno=%d %s", t->tid, errno, strerror(errno)); } }
+        n++;
+    }
+    closedir(d);
+    return n;
+}
+static void ad_sample_threads(double now, int stall) {
+    ad_thr_t cur[160]; int ncur = ad_read_threads(cur, 160);
+    if (ad_nprev == 0) { memcpy(ad_prev, cur, (size_t)ncur * sizeof *cur); ad_nprev = ncur; return; }
+    long long topd = 0; int topi = -1;
+    for (int i = 0; i < ncur; i++) {
+        ad_thr_t *t = &cur[i]; unsigned long long pt = 0; int found = 0;
+        for (int k = 0; k < ad_nprev; k++) if (ad_prev[k].tid == t->tid) { pt = ad_prev[k].ticks; found = 1; break; }
+        if (!found) continue;
+        long long dt = (long long)(t->ticks - pt);
+        if (dt > topd) { topd = dt; topi = i; }
+        // past the fill window only the worker threads and the top burner still print, with their pc: a thread burning ticks without
+        // moving the frontier is the stall itself, and its pc names the loop it is stuck in
+        if (stall) {
+            if (dt >= 2 && ad_thr_stall_lines < 240 && (!strncmp(t->comm, "0x10", 4) || i == topi)) {
+                ad_thr_stall_lines++;
+                if (t->pc) LOG("atlas diag stall: t=%.3f tid=%d %s state=%c +%lld ticks (total %llu) pc=%#llx sp=%#llx", now, t->tid, t->comm, t->state, dt, t->ticks, t->pc, t->sp);
+                else LOG("atlas diag stall: t=%.3f tid=%d %s state=%c +%lld ticks (total %llu)", now, t->tid, t->comm, t->state, dt, t->ticks);
+            }
+        } else if (dt >= 3 && ad_thr_lines < 120) { ad_thr_lines++;
+            if (t->pc) LOG("atlas diag thr: t=%.3f tid=%d %s state=%c +%lld ticks (total %llu) pc=%#llx sp=%#llx", now, t->tid, t->comm, t->state, dt, t->ticks, t->pc, t->sp);
+            else LOG("atlas diag thr: t=%.3f tid=%d %s state=%c +%lld ticks (total %llu)", now, t->tid, t->comm, t->state, dt, t->ticks); }
+    }
+    if (topi >= 0 && topd >= 1) { static int last_top; if (cur[topi].tid != last_top) { last_top = cur[topi].tid;
+        if (cur[topi].pc) LOG("atlas diag top: t=%.3f tid=%d %s +%lld ticks pc=%#llx", now, cur[topi].tid, cur[topi].comm, topd, cur[topi].pc);
+        else LOG("atlas diag top: t=%.3f tid=%d %s +%lld ticks", now, cur[topi].tid, cur[topi].comm, topd); } }
+    memcpy(ad_prev, cur, (size_t)ncur * sizeof *cur); ad_nprev = ncur;
+}
+static void atlas_diag_poll(void) {
+    { extern void nvn_fault_probe_report(void); static int pv = -1; if (pv < 0) { const char *e = getenv("DM_NVN_ATLAS_PROBE"); pv = e && atoi(e); } if (pv) nvn_fault_probe_report(); }
+    if (!atlas_diag_on()) return;
+    double now = ad_mono();
+    { extern void nvn_dirty_protect(const void *addr, size_t len);
+      const char *off = getenv("DM_NVN_ATLAS_PROBE_OFF"); size_t po = off && atoi(off) > 0 ? (size_t)atoi(off) * 15360 : 350 * 15360;
+      for (int k = 0; k < 4; k++) { atlas_diag_t *d = &g_atlas_diag[k]; if (d->mem && !d->done) nvn_dirty_protect(d->mem + po, 4096); } }
+    pthread_mutex_lock(&g_ft_mu);
+    for (size_t i = 0; i < g_nft; i++) {
+        flush_tex *f = g_ft[i];
+        if (!f->noprot || !f->mem || f->size < (8u << 20) || f->t.d.width != 3840 || f->t.d.format != 0x4d) continue;
+        int found = -1, freei = -1;
+        for (int k = 0; k < 4; k++) {
+            if (g_atlas_diag[k].mem == f->mem && g_atlas_diag[k].serial == f->t.serial) { found = k; break; }
+            if (g_atlas_diag[k].mem == f->mem && g_atlas_diag[k].serial != f->t.serial) { memset(&g_atlas_diag[k], 0, sizeof g_atlas_diag[k]); freei = k; break; }
+            if (!g_atlas_diag[k].mem && freei < 0) freei = k;
+        }
+        if (found >= 0) continue;
+        if (freei < 0) continue;
+        atlas_diag_t *d = &g_atlas_diag[freei]; memset(d, 0, sizeof *d);
+        d->mem = (const uint8_t *)f->mem; d->size = f->size; d->units = f->size / 15360; d->serial = f->t.serial; d->first_t = now; d->last_change_t = now;
+        ad_thr_stall_lines = 0;
+        LOG("atlas diag: registered ser=%llu mem=%p size=%zu (%zu units) at %.3f", (unsigned long long)d->serial, (const void *)d->mem, d->size, d->units, now);
+    }
+    pthread_mutex_unlock(&g_ft_mu);
+    int active = 0, stall = 0;
+    for (int k = 0; k < 4; k++) {
+        atlas_diag_t *d = &g_atlas_diag[k];
+        if (!d->mem || d->done) continue;
+        size_t fr = d->frontier;
+        while (fr < d->units && ad_unit_valid(d->mem + fr * 15360)) fr++;
+        if (fr != d->frontier) {
+            LOG("atlas diag: ser=%llu t=%.3f frontier %zu -> %zu (+%zu) / %zu units", (unsigned long long)d->serial, now, d->frontier, fr, fr - d->frontier, d->units);
+            d->frontier = fr; d->last_change_t = now; d->stopped = 0;
+        } else if (!d->stopped && d->frontier > 0 && now - d->last_change_t > 0.2) {
+            d->stopped = 1;
+            LOG("atlas diag: ser=%llu t=%.3f STOPPED at frontier %zu/%zu (unchanged %.0f ms)", (unsigned long long)d->serial, now, fr, d->units, (now - d->last_change_t) * 1e3);
+        }
+        { static int pv2 = -1; if (pv2 < 0) { const char *e = getenv("DM_NVN_ATLAS_DIAG_STATE"); pv2 = e && atoi(e); }
+          if (pv2) {
+              size_t vc = 0, fb = d->units; uint64_t h0 = 1469598103934665603ull;
+              for (size_t ui = 0; ui < d->units; ui++) {
+                  const uint8_t *u = d->mem + ui * 15360; uint32_t nv = 0;
+                  for (size_t k = 0; k + 16 <= 15360; k += 16) { if (u[k]) nv++; if (ui == 0 && k < 256) h0 = (h0 ^ u[k]) * 1099511628211ull; }
+                  if (nv * 100 >= 960 * 90) vc++; else if (fb == d->units) fb = ui;
+              }
+              if (vc != d->last_vc || fb != d->last_fb || h0 != d->last_h0) {
+                  static int nst; if (nst++ < 300) {
+                      d->last_vc = vc; d->last_fb = fb; d->last_h0 = h0;
+                      LOG("atlas st: ser=%llu t=%.3f valid=%zu first_bad=%zu frontier=%zu h0=%016llx", (unsigned long long)d->serial, now, vc, fb, fr, (unsigned long long)h0);
+                  }
+              }
+              { static int nscan; if (nscan < 120 && !d->done) { nscan++;
+                  LOG("atlas scan: ser=%llu t=%.3f valid=%zu first_bad=%zu frontier=%zu", (unsigned long long)d->serial, now, vc, fb, fr); } }
+          } }
+        if (now - d->first_t > 360.0 || d->frontier >= d->units * 9 / 10 || (d->stopped && now - d->last_change_t > 2.0)) {
+            d->done = 1;
+            LOG("atlas diag: ser=%llu t=%.3f done at frontier %zu/%zu", (unsigned long long)d->serial, now, fr, d->units);
+        } else if (now - d->last_change_t < 0.8 || now - d->first_t < 30.0) active = 1;
+          else if (now - d->first_t < 120.0) stall = 1;   // the fill stopped moving but this atlas is young: keep sampling (1 s cadence) — the stall itself is what to watch
+    }
+    if (active) { if (now >= ad_next_thr) { ad_next_thr = now + 0.05; ad_sample_threads(now, 0); } }
+    else if (stall) { if (now >= ad_next_thr) { ad_next_thr = now + 1.0; ad_sample_threads(now, 1); } }
+    else ad_nprev = 0;
+}
 // Later writes (DM_NVN_DIRTY_UPLOAD): once per submission, inspect registered textures whose pages appeared in the dirty-page log ring (or whose demoted hot edge slice changed),
 // falling back to a bounded FT_POLL_BYTES scan on ring overflow.
 void nvn_ft_poll(void) {
+    atlas_diag_poll();
     if (!dirty_upload_on() || !atomic_load_explicit(&g_ft_n, memory_order_acquire)) return;
     static uint64_t checked_dirty, dlog_cur, poll_seq;
     static size_t full_cur, full_left, hot_cur;
+    int tick = atomic_load_explicit(&g_ft_noprot, memory_order_relaxed) != 0 && ((++g_ft_np_tick & 31) == 0);
     uint64_t dirty = nvn_dirty_now(), log_now = nvn_dirty_log_now();
     int need_dirty = dirty != checked_dirty || log_now != dlog_cur || full_left != 0;
     int need_hot = atomic_load_explicit(&g_ft_hot_n, memory_order_acquire) != 0;
     int need_pend = atomic_load_explicit(&g_ft_pend_n, memory_order_acquire) != 0;
-    if (!need_dirty && !need_hot && !need_pend) return;
+    if (!need_dirty && !need_hot && !need_pend && !tick) return;
     static ft_poll_hit *hit; static size_t chit; size_t nhit = 0;
     enum { FT_DLOG_BATCH = 512 };
     uintptr_t pgs[FT_DLOG_BATCH];
@@ -1061,6 +1270,21 @@ void nvn_ft_poll(void) {
             if (f->poll_mark == seq) continue;
             f->poll_mark = seq;
             if (ft_written(f)) ft_poll_hit_push(&hit, &nhit, &chit, f);
+        }
+    }
+    // 0b. Bounded content hash check of the huge unprotected entries (no page faults on their CPU writes): one due entry per
+    // round-robin tick (each storage at most every FT_NP_GAP_NS), so their cost stays off the frame. Entries kept at their
+    // first-use classification (GPU-owned) are protected again and leave this set (ft_apply_rewrite_locked / ft_np_retire_flush).
+    if (tick) {
+        static size_t np_rr;
+        size_t start = g_nft ? (size_t)(np_rr++ % g_nft) : 0;
+        for (size_t k = 0; k < g_nft; k++) {
+            flush_tex *f = g_ft[(start + k) % g_nft];
+            if (!f->noprot || f->poll_mark == seq) continue;
+            if (ft_now_ns() < f->np_next) continue;
+            f->poll_mark = seq;
+            if (ft_written(f)) ft_poll_hit_push(&hit, &nhit, &chit, f);
+            break;
         }
     }
     // 1. Bounded hash check of demoted hot shared edge slices (zero faults, zero mprotect).
@@ -1149,7 +1373,7 @@ void nvn_ft_poll(void) {
     nhit = alive;
     if (!nhit) { pthread_mutex_unlock(&g_ft_poll_mu); return; }
     uint64_t st = nvn_dirty_now();
-    for (size_t i = 0; i < nhit; i++) if (hit[i].phi > hit[i].plo) nvn_dirty_protect((const void *)hit[i].plo, hit[i].phi - hit[i].plo);
+    for (size_t i = 0; i < nhit; i++) if (hit[i].phi > hit[i].plo) { nvn_dirty_site(NVN_SITE_FT_POLL); nvn_dirty_protect((const void *)hit[i].plo, hit[i].phi - hit[i].plo); nvn_dirty_site(NVN_SITE_OTHER); }
     static uint64_t up, kept;
     for (size_t i = 0; i < nhit; i++) {   // outside g_ft_mu: the question takes the serial table's and the storage spans' locks
         const tex_t *t = &hit[i].t;
@@ -1168,6 +1392,7 @@ void nvn_ft_poll(void) {
     }
     pthread_mutex_unlock(&g_ft_mu);
     pthread_mutex_unlock(&g_ft_poll_mu);
+    ft_np_retire_flush();
 }
 static void ft_flush(const uint8_t *a, uint64_t n) {
     if (!flush_upload_on() || !a || !n || !atomic_load_explicit(&g_ft_n, memory_order_acquire)) return;
@@ -2654,6 +2879,7 @@ static p_copy_b2t *rec_copy(NVNcommandBuffer *c, uint32_t op) {
 }
 NVN(nvnCommandBufferCopyBufferToTexture, void, NVNcommandBuffer *c, NVNbufferAddress src, const NVNtexture *t, const NVNtextureView *v,
     const NVNcopyRegion *r, int flags) {
+    { static int cn; if (t && r && CTX(t)->d.width >= 1024 && cn++ < 300) LOG("copyb2t: ser=%llu %ux%u fmt=%#x region %d,%d %dx%d flags=%d", (unsigned long long)CTX(t)->serial, CTX(t)->d.width, CTX(t)->d.height, CTX(t)->d.format, r->xoffset, r->yoffset, r->width, r->height, flags); }
     p_copy_b2t *o = rec_copy(c, OP_COPY_B2T); o->src = src; o->tex = tex_snap(o, SNAP_OFF(p_copy_b2t), 0, t, (uint64_t)__builtin_return_address(0)); copy_view(&o->view, &o->has_view, v); o->r = *r; o->flags = flags;
     if (o->tex) mtl_tex_gpu_written(o->tex);
 }
@@ -2924,6 +3150,14 @@ __attribute__((constructor)) static void nvn_nops_register(void) {
     LOG("[nvn] null device: %u names, %u implemented (%u semantic + %u empty, %u of them on the large host stack), the other %u go to the red-reporting stub",
         NVN_NFUNC, g_nsem + nnop, g_nsem, nnop, nbig, NVN_NFUNC - g_nsem - nnop);
 }
+// r8fix17 (OHOS): 本库的构造函数早于 env.txt 载入，DM_NVN_PROF 通过 env.txt 设置时构造函数里取不到；由 front_ohos 在 env_file 之后调用这里补装计时包装
+void nvn_prof_install(void) {
+    static int done; if (done || !getenv("DM_NVN_PROF")) return; done = 1;
+    unsigned n = 0;
+    for (unsigned i = 0; i < NVN_NFUNC; i++)
+        if (nvn_slot[i].fn != (void *)nvn_unimpl_entry && nvn_slot[i].fn != (void *)nvn_prof_entry && strcmp(nvn_names[i], "nvnQueuePresentTexture")) { nvn_real[i] = nvn_slot[i].fn; nvn_slot[i].fn = (void *)nvn_prof_entry; n++; }
+    LOG("[nvn] DM_NVN_PROF: timing wrapper installed on %u functions after env.txt", n);
+}
 
 // ---------- Window / present ----------
 #define WB(b) ((win_builder_t *)(b))
@@ -2962,6 +3196,9 @@ NVN(nvnWindowInitialize, NVNboolean, NVNwindow *w, const NVNwindowBuilder *b) {
     memcpy(o->tex, s->tex, sizeof o->tex);
     LOG("[nvn] WindowInitialize %sswap chain %d textures (%d active), interval %d, first %dx%d format %#x", o->offscreen ? "off-screen " : "", o->ntex, window_active(o), o->interval,
         o->ntex && o->tex[0] ? (int)CTX(o->tex[0])->d.width : 0, o->ntex && o->tex[0] ? (int)CTX(o->tex[0])->d.height : 0, o->ntex && o->tex[0] ? CTX(o->tex[0])->d.format : 0);
+    for (int wi = 0; wi < o->ntex && wi < 4; wi++) { const tex_t *wt = o->tex[wi] ? CTX(o->tex[wi]) : NULL;   // r5 diag: identify each swap-chain texture
+        if (wt) LOG("[nvn] window tex[%d]: ser=%llu %ux%u fmt=%#x mem=%p pool=%p off=%#llx", wi, (unsigned long long)wt->serial, (int)wt->d.width, (int)wt->d.height, wt->d.format,
+                    (void *)wt->mem, (void *)(wt->pool ? wt->pool->mem : NULL), (long long)wt->off); }
     return 1;
 }
 static int window_interval(const win_t *o);
@@ -3536,6 +3773,10 @@ static void tsummary(uint64_t frame) {
         o += snprintf(line + o, sizeof line - o, " %s p50 %.2f / p95 %.2f / max %.2f ms (%u frames);", g_tname[k], v[n / 2], v[(n * 95) / 100 < n ? (n * 95) / 100 : n - 1], v[n - 1], n);
     }
     LOG("[nvn] timing up to frame %llu:%s", frame, line);
+    { static uint64_t pf; uint64_t gs = atomic_exchange(&nq_guest_sub_ns, 0), rs = atomic_exchange(&nq_replay_sub_ns, 0);
+      double nf = pf && frame > pf ? (double)(frame - pf) : (g_tn[0] ? (double)g_tn[0] : 300.0);
+      LOG("[nvn] submit split up to frame %llu: guest flatten %.2f ms + worker replay %.2f ms = %.2f ms a frame (sum over frame time = overlap)", frame, gs / 1e6 / nf, rs / 1e6 / nf, (gs + rs) / 1e6 / nf);
+      pf = frame; }
     { static uint64_t pic; uint64_t ic = atomic_load(&g_itv_changes);   // the game's own pacing at work: a game that drops to its half rate and back does it here
       if (ic != pic) LOG("[nvn] present interval up to frame %llu: the game changed it %llu times (%llu since the start)", frame, (unsigned long long)(ic - pic), (unsigned long long)ic); pic = ic; }
     { void mtl_pso_line(char *, size_t); char pl[1024]; mtl_pso_line(pl, sizeof pl); LOG("[nvn] pipelines up to frame %llu: %s", frame, pl); }
@@ -3579,6 +3820,7 @@ static void tsummary(uint64_t frame) {
     { uint64_t sh, st, sm; mtl_spare_stats(&sh, &st, &sm); LOG("[nvn] packaged textures' spares: held %llu, retired idle or at memory pressure %llu, %llu MB", (unsigned long long)sh, (unsigned long long)st, (unsigned long long)sm); }
     char mib[64]; pkg_miss_fmt(mib, sizeof mib);
     LOG("[nvn] packaged textures: first uploads %llu, re-uploads on pool content change %llu, sub-region blits %llu (%llu KB), writes beside a texture only (not re-uploaded) %llu, edge snapshots %llu (%llu KB, peak %llu KB, failed %llu / %llu KB); write-protection faults %llu, pages unprotected before host writes %llu, opened for pool buffers %llu (changed while open %llu); %s; CPU-written textures alive %u", up, re, (unsigned long long)wtb, (unsigned long long)(wtn >> 10), es, (unsigned long long)ea, (unsigned long long)(eb >> 10), (unsigned long long)(ep >> 10), (unsigned long long)ef, (unsigned long long)(efb >> 10), fa, pr, op, oc, mib, mtl_cpu_tex_count());
+    nvn_dirty_report();   // P1.4: top faulting ranges + protect pages by call site
     memset(g_tn, 0, sizeof g_tn);
 }
 // DM_SLOWFRAME=1 (test switch, read over the log port on a real device): per-frame timings are first stored in a ring of the last 16 frames; dropped frames are judged 8 frames late (GPU / on-screen present times are back by then),
@@ -3675,10 +3917,12 @@ static void rt_tick(rt_thr *t, uint64_t period_ns) {
     if (f != t->r.frame) {
         uint64_t cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID), ins, cyc; thr_counts(&ins, &cyc);
         if (t->r.frame && f > t->r.frame) {
-            thread_extended_info_data_t xi; mach_msg_type_number_t xc = THREAD_EXTENDED_INFO_COUNT;
-            if (thread_info(t->port, THREAD_EXTENDED_INFO, (thread_info_t)&xi, &xc) == KERN_SUCCESS) {
-                atomic_store(&t->pri, xi.pth_curpri); atomic_store(&t->base, xi.pth_priority); atomic_store(&t->pol, xi.pth_policy);
-                if (declared && xi.pth_curpri < 97) atomic_fetch_add(&t->demoted, 1);   // 97: BASEPRI_RTQUEUES, where a time-constraint thread runs
+            if ((f & 3) == 0) {   // r8fix14: thread_info 每 4 帧采一次（原先每帧 acquire+replay 两次调用约占回放线程 2.5% CPU）
+                thread_extended_info_data_t xi; mach_msg_type_number_t xc = THREAD_EXTENDED_INFO_COUNT;
+                if (thread_info(t->port, THREAD_EXTENDED_INFO, (thread_info_t)&xi, &xc) == KERN_SUCCESS) {
+                    atomic_store(&t->pri, xi.pth_curpri); atomic_store(&t->base, xi.pth_priority); atomic_store(&t->pol, xi.pth_policy);
+                    if (declared && xi.pth_curpri < 97) atomic_fetch_add(&t->demoted, 4);
+                }
             }
             atomic_fetch_add(&t->frames, 1); atomic_fetch_add(&t->cpu_ns, cpu - t->r.cpu); atomic_fetch_add(&t->cycles, cyc - t->cyc);
         }
@@ -6797,11 +7041,9 @@ static int write_region_bl(const tex_t *t, unsigned level, unsigned layer, unsig
         if (max_off > t->L.size) max_off = t->L.size;
         if (max_off > min_off) dm_guest_write_prepare(t->mem + min_off, (size_t)(max_off - min_off));
     }
-    for (size_t y = 0; y < hb; y++)
-        for (size_t x = 0; x < wb;) {   // 16-byte runs are contiguous within a GOB
-            uint32_t bx = x0 + (uint32_t)x; size_t n = 16 - bx % 16; if (n > wb - x) n = wb - x;
-            memcpy(t->mem + base + nvn_bl_offset(bx, y0 + (uint32_t)y, slice, lb, rows, th, td, nvn_gob_order(&t->d)), src + y * row + x, n); x += n;
-        }
+    // r8fix17: 用 nvn_swizzle_region（GOB 组 4 段展开）替代逐 16 字节调 nvn_bl_offset 的循环
+    if (nvn_swizzle_region(&t->d, level, layer, slice, src, row, x0, y0, (uint32_t)wb, (uint32_t)hb, t->mem)) return -1;
+    (void)x1; (void)lb;
     return 0;
 }
 // The layer and slice a copy region's z-th image lands in: a 3D texture's region steps through the depth slices of its one layer (a view's layers do not apply, as in the Metal copy),
@@ -6818,6 +7060,7 @@ static void write_texels(const tex_t *t, const view_t *v, const NVNcopyRegion *r
     unsigned levels = t->d.levels ? t->d.levels : 1;
     int is3d = t->d.target == NVN_TEXTURE_TARGET_3D, one_d = t->d.target == NVN_TEXTURE_TARGET_1D || t->d.target == NVN_TEXTURE_TARGET_1D_ARRAY;
     int nz = r->depth ? r->depth : 1;
+    { static int wn; if (t->d.width >= 1024 && wn++ < 400) LOG("writetexels: ser=%llu %ux%u fmt=%#x region %d,%d %dx%d level=%u layer=%u mem=%p size=%llu", (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, r->xoffset, r->yoffset, r->width, r->height, level, layer0, (const void *)t->mem, (unsigned long long)t->L.size); }
     if (level >= levels || level >= 32 || r->xoffset < 0 || r->yoffset < 0 || r->zoffset < 0 || r->width < 0 || r->height < 0 || nz < 0) {
         ONCE_LOG("[RED] WriteTexels: invalid mip or region");
         return;

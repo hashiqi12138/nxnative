@@ -15,9 +15,7 @@
 #define BCDEC_BC4BC5_PRECISE
 #define BCDEC_IMPLEMENTATION
 #include "../third_party/bcdec/bcdec.h"
-
-void nvn_dirty_release(const void *addr, size_t len); uint64_t nvn_dirty_released(void); int nvn_dirty_runs(void);
-int nvn_ft_written(const tex_t *t);
+void nvn_dirty_release(const void *addr, size_t len); uint64_t nvn_dirty_released(void); int nvn_dirty_runs(void);int nvn_ft_written(const tex_t *t);
 
 // ---------------- formats ----------------
 enum { K_NONE, K_FLOAT, K_INT, K_SINT };
@@ -81,34 +79,41 @@ static void bc_target(vkfmt_t *o) {
     default: o->dec = 11; o->vk = rgba; o->dbpp = 4; break;   // BC7
     }
 }
+// Decodes one 4x4 BC block into t: 4 rows of 4 texels, up to 8 bytes each (BC6H decodes to RGB16F, widened to RGBA16F)
+static void bc_decode_block(const vkfmt_t *f, const uint8_t *b, uint8_t *t) {
+    switch (f->dec) {
+    case 1: case 2: bcdec_bc1(b, t, 16); if (f->dec == 1) for (int i = 0; i < 16; i++) t[i * 4 + 3] = 255; break;   // BC1 RGB: no alpha
+    case 3: bcdec_bc2(b, t, 16); break;
+    case 4: bcdec_bc3(b, t, 16); break;
+    case 5: {
+        uint8_t r[16]; bcdec_bc4(b, r, 4, 0);
+        for (int i = 0; i < 16; i++) { t[i * 4] = r[i]; t[i * 4 + 1] = 0; t[i * 4 + 2] = 0; t[i * 4 + 3] = 255; }
+        break; }
+    case 6: bcdec_bc4(b, t, 4, 1); break;
+    case 7: {
+        uint8_t rg[32]; bcdec_bc5(b, rg, 8, 0);
+        for (int i = 0; i < 16; i++) { t[i * 4] = rg[i * 2]; t[i * 4 + 1] = rg[i * 2 + 1]; t[i * 4 + 2] = 0; t[i * 4 + 3] = 255; }
+        break; }
+    case 8: bcdec_bc5(b, t, 8, 1); break;
+    case 9: case 10: {
+        uint16_t h3[16 * 3]; bcdec_bc6h_half(b, h3, 12, f->dec == 10);
+        for (int i = 0; i < 16; i++) { uint16_t px[4] = {h3[i * 3], h3[i * 3 + 1], h3[i * 3 + 2], 0x3c00}; memcpy(t + i * 8, px, 8); }   // alpha 1.0
+        break; }
+    default: bcdec_bc7(b, t, 16); break;
+    }
+}
+static void bc_put_block(const vkfmt_t *f, const uint8_t *t, uint8_t *dst, size_t row, uint32_t w, uint32_t h, uint32_t x0, uint32_t y0) {
+    uint32_t cw = w - x0 < 4 ? w - x0 : 4, ch = h - y0 < 4 ? h - y0 : 4;
+    for (uint32_t r = 0; r < ch; r++) memcpy(dst + (size_t)(y0 + r) * row + (size_t)x0 * f->dbpp, t + r * 4 * f->dbpp, (size_t)cw * f->dbpp);
+}
 // Decodes BC blocks (rows of whole blocks pitch bytes apart, (h + 3) / 4 rows a slice, z slices) into w x h x z texels of f->vk, rows of w * f->dbpp bytes
 static void bc_decode(const vkfmt_t *f, const uint8_t *src, size_t pitch, uint32_t w, uint32_t h, uint32_t z, uint8_t *dst) {
     uint32_t bx = (w + 3) / 4, by = (h + 3) / 4; size_t row = (size_t)w * f->dbpp;
-    uint8_t t[4 * 4 * 8];   // one decoded block: 4 rows of 4 texels, up to 8 bytes each (BC6H decodes to RGB16F, widened to RGBA16F)
+    uint8_t t[4 * 4 * 8];
     for (uint32_t s = 0; s < z; s++) for (uint32_t y = 0; y < by; y++) for (uint32_t x = 0; x < bx; x++) {
         const uint8_t *b = src + ((size_t)s * by + y) * pitch + (size_t)x * f->bpb;
-        switch (f->dec) {
-        case 1: case 2: bcdec_bc1(b, t, 16); if (f->dec == 1) for (int i = 0; i < 16; i++) t[i * 4 + 3] = 255; break;   // BC1 RGB: no alpha
-        case 3: bcdec_bc2(b, t, 16); break;
-        case 4: bcdec_bc3(b, t, 16); break;
-        case 5: {
-            uint8_t r[16]; bcdec_bc4(b, r, 4, 0);
-            for (int i = 0; i < 16; i++) { t[i * 4] = r[i]; t[i * 4 + 1] = 0; t[i * 4 + 2] = 0; t[i * 4 + 3] = 255; }
-            break; }
-        case 6: bcdec_bc4(b, t, 4, 1); break;
-        case 7: {
-            uint8_t rg[32]; bcdec_bc5(b, rg, 8, 0);
-            for (int i = 0; i < 16; i++) { t[i * 4] = rg[i * 2]; t[i * 4 + 1] = rg[i * 2 + 1]; t[i * 4 + 2] = 0; t[i * 4 + 3] = 255; }
-            break; }
-        case 8: bcdec_bc5(b, t, 8, 1); break;
-        case 9: case 10: {
-            uint16_t h3[16 * 3]; bcdec_bc6h_half(b, h3, 12, f->dec == 10);
-            for (int i = 0; i < 16; i++) { uint16_t px[4] = {h3[i * 3], h3[i * 3 + 1], h3[i * 3 + 2], 0x3c00}; memcpy(t + i * 8, px, 8); }   // alpha 1.0
-            break; }
-        default: bcdec_bc7(b, t, 16); break;
-        }
-        uint32_t x0 = x * 4, y0 = y * 4, cw = w - x0 < 4 ? w - x0 : 4, ch = h - y0 < 4 ? h - y0 : 4;
-        for (uint32_t r = 0; r < ch; r++) memcpy(dst + ((size_t)s * h + y0 + r) * row + (size_t)x0 * f->dbpp, t + r * 4 * f->dbpp, (size_t)cw * f->dbpp);
+        bc_decode_block(f, b, t);
+        bc_put_block(f, t, dst + (size_t)s * h * row, row, w, h, x * 4, y * 4);
     }
 }
 void vk_bc_decode(const vkfmt_t *f, const uint8_t *src, size_t pitch, uint32_t w, uint32_t h, uint32_t z, uint8_t *dst) { bc_decode(f, src, pitch, w, h, z, dst); }
@@ -389,11 +394,336 @@ void vk_tex_prepare(VkCommandBuffer cb, vkimg_t *im) {
 #endif
 // Upload a packaged texture from guest memory: each level and layer deswizzled into scratch memory, copied in by the upload command buffer
 uint64_t g_pkg_n, g_pkg_bytes, g_pkg_ns;   // packaged texture uploads: count, bytes, CPU time (the replay's per-frame line)
+uint64_t g_pkg_prot_ns, g_pkg_prot_n, g_pkg_desw_ns, g_pkg_copy_ns;   // diagnostic breakdown: nvn_dirty_protect, deswizzle, upload cmd recording
+uint64_t g_pkg_hash_ns, g_pkg_dec_ns;   // diagnostic breakdown: content hash in pkg_watch_add, bc_decode in pkg_upload_
+static inline uint64_t pkg_ns_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
+// Incremental CPU decode of a BC packaged texture (FFT battle: a 520x388 BC7 texture is rewritten and re-uploaded every few
+// frames; decoding its 12,610 blocks from scratch took ~8 ms an upload, 2-3 ms of the replay thread a frame). The image keeps
+// the source blocks and the decoded image of its last upload: on a re-upload only the blocks whose bytes differ are decoded
+// into the kept image, and a re-upload whose blocks are all unchanged is skipped (returns 2). For single-level single-layer
+// textures whose decoded image fits in 4 MB. 1 = decoded into *img_out, 0 = full decode (no cache / not applicable).
+static void bc_cache_reset(vkimg_t *im) { free(im->bc_src); free(im->bc_img); im->bc_src = im->bc_img = NULL; im->bc_src_len = 0; im->bc_w = im->bc_h = 0; }
+static int bc_decode_inc(vkimg_t *im, uint64_t ser, const vkfmt_t *f, const uint8_t *blocks, size_t pitch, uint32_t w, uint32_t h, size_t slab, size_t up_slab, uint8_t **img_out) {
+    if (!f->dec || !f->bpb) return 0;
+    if (!im->bc_src || im->bc_src_len != slab || im->bc_w != w || im->bc_h != h) {
+        if (slab > (16u << 20) || up_slab > (48u << 20)) return 0;   // big enough for FFT's 9.8 MB -> 35 MB BC7 world map atlas: re-uploads then decode only changed blocks
+        uint8_t *s = malloc(slab), *d = malloc(up_slab);
+        if (!s || !d) { free(s); free(d); return 0; }
+        bc_cache_reset(im);
+        im->bc_src = s; im->bc_img = d; im->bc_src_len = slab; im->bc_w = w; im->bc_h = h;
+        memcpy(s, blocks, slab);
+        uint64_t t0 = pkg_ns_now();
+        bc_decode(f, blocks, pitch, w, h, 1, d);
+        g_pkg_dec_ns += pkg_ns_now() - t0;
+        *img_out = d;
+        return 1;
+    }
+    uint8_t *prev = im->bc_src, *img = im->bc_img; uint32_t bx = (w + 3) / 4, by = (h + 3) / 4;
+    size_t bpb = f->bpb, row = (size_t)w * f->dbpp;
+    uint32_t changed = 0; uint8_t t[4 * 4 * 8];
+    uint64_t t0 = pkg_ns_now();
+    for (uint32_t y = 0; y < by; y++) for (uint32_t x = 0; x < bx; x++) {
+        const uint8_t *b = blocks + (size_t)y * pitch + (size_t)x * bpb;
+        uint8_t *pb = prev + (size_t)y * pitch + (size_t)x * bpb;
+        if (!memcmp(b, pb, bpb)) continue;
+        memcpy(pb, b, bpb); changed++;
+        bc_decode_block(f, b, t);
+        bc_put_block(f, t, img, row, w, h, x * 4, y * 4);
+    }
+    uint64_t dt = pkg_ns_now() - t0; g_pkg_dec_ns += dt;
+    static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_PKG_PROF"); on = e && atoi(e); }
+    if (on) { static int n, nu; if ((changed && n < 60) || (!changed && nu < 40)) {
+        if (changed) n++; else nu++;
+        VKLOG("pkg inc: ser=%llu %ux%u: %u of %u blocks changed, %.2f ms%s", (unsigned long long)ser, w, h, changed, bx * by, dt * 1e-6, changed ? "" : " (unchanged, upload skipped)"); } }
+    if (!changed) return 2;
+    *img_out = img;
+    return 1;
+}
+// DM_VK_PKG_PROF=1 (diagnostic): the packaged uploads of the last 300 presents by caller, with the costliest textures:
+// what a battle keeps re-uploading (and what slows the replay thread / flickers on screen) is named there.
+enum { PKG_WHY_FIRST = 0, PKG_WHY_SPARSE, PKG_WHY_BIND_DIRTY, PKG_WHY_WATCH_STAMP, PKG_WHY_WATCH_HASH, PKG_WHY_WATCH_BIG, PKG_WHY_N };
+static const char *const g_pkg_why_nm[PKG_WHY_N] = {"first", "sparse", "bind-dirty", "watch-stamp", "watch-hash", "watch-big"};
+enum { PKG_TOP = 16 };
+static uint64_t g_pw_n[PKG_WHY_N], g_pw_bytes[PKG_WHY_N], g_pw_ns[PKG_WHY_N];
+static struct { uint64_t ser, bytes, ns; uint32_t w, h, fmt, why, n; } g_ptop[PKG_TOP];
+static void pkg_prof_note(int why, const tex_t *t, uint64_t bytes, uint64_t ns) {
+    static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_PKG_PROF"); on = e && atoi(e); } if (!on || why < 0 || why >= PKG_WHY_N) return;
+    g_pw_n[why]++; g_pw_bytes[why] += bytes; g_pw_ns[why] += ns;
+    int slot = -1, worst = 0;
+    for (int i = 0; i < PKG_TOP; i++) {
+        if (g_ptop[i].ser == t->serial && g_ptop[i].ser) { slot = i; break; }
+        if (!g_ptop[i].ser) { slot = i; break; }
+        if (g_ptop[i].ns > g_ptop[worst].ns) worst = i;
+    }
+    if (slot < 0) { if (ns <= g_ptop[worst].ns) return; slot = worst; g_ptop[slot].ser = 0; }
+    if (g_ptop[slot].ser != t->serial) memset(&g_ptop[slot], 0, sizeof g_ptop[slot]);
+    g_ptop[slot].ser = t->serial; g_ptop[slot].w = t->d.width; g_ptop[slot].h = t->d.height; g_ptop[slot].fmt = t->d.format; g_ptop[slot].why = (uint32_t)why;
+    g_ptop[slot].n++; g_ptop[slot].bytes += bytes; g_ptop[slot].ns += ns;
+}
+static void pkg_prof_report(void) {
+    static int on = -1; if (on < 0) { const char *e = getenv("DM_VK_PKG_PROF"); on = e && atoi(e); } if (!on) return;
+    uint64_t any = 0; for (int k = 0; k < PKG_WHY_N; k++) any |= g_pw_n[k]; if (!any) return;
+    char b[512]; int o = 0;
+    for (int k = 0; k < PKG_WHY_N; k++) if (g_pw_n[k]) o += snprintf(b + o, sizeof b - (size_t)o, "%s%s: %.0f MB / %.1f ms (%llu)", o ? ", " : "", g_pkg_why_nm[k], g_pw_bytes[k] / 1048576.0, g_pw_ns[k] * 1e-6, (unsigned long long)g_pw_n[k]);
+    VKLOG("[pkg prof] uploads by caller: %s", b);
+    for (int i = 0; i < PKG_TOP; i++) if (g_ptop[i].ser && g_ptop[i].n >= 2)
+        VKLOG("[pkg prof]   ser=%llu %ux%u fmt %#x: %s, %u times, %.0f MB / %.1f ms", (unsigned long long)g_ptop[i].ser, g_ptop[i].w, g_ptop[i].h, g_ptop[i].fmt,
+             g_pkg_why_nm[g_ptop[i].why < PKG_WHY_N ? g_ptop[i].why : 0], g_ptop[i].n, g_ptop[i].bytes / 1048576.0, g_ptop[i].ns * 1e-6);
+    memset(g_pw_n, 0, sizeof g_pw_n); memset(g_pw_bytes, 0, sizeof g_pw_bytes); memset(g_pw_ns, 0, sizeof g_pw_ns); memset(g_ptop, 0, sizeof g_ptop);
+}
 static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f, int track_dirty);
-static void pkg_upload(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
+static void wt_flush_pending(void);
+static void wt_flush_key(const akey *k);
+static void pkg_upload(vkimg_t *im, const tex_t *t, const vkfmt_t *f, int why) {
     struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
     pkg_upload_(im, t, f, 1);
-    clock_gettime(CLOCK_MONOTONIC, &b); g_pkg_ns += (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec)); g_pkg_n++; g_pkg_bytes += t->L.size;
+    clock_gettime(CLOCK_MONOTONIC, &b); uint64_t dt = (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec));
+    g_pkg_ns += dt; g_pkg_n++; g_pkg_bytes += t->L.size;
+    pkg_prof_note(why, t, t->L.size, dt);
+}
+// Packaged textures drawn from CPU-written storage: the first upload can happen while the game is still writing the
+// texture's rows (FFT's world map atlas on Maleoon 935: only part of the rows were written at its first use, the rest
+// followed over the next frames). The per-bind re-upload check in vk_tex() only runs when the descriptor set is built,
+// which never happens again while the set memo holds (no new texture registration bumps g_tex_gen), so the missing
+// rows stayed stale on screen. Recently uploaded textures are watched here for a while and re-uploaded when their
+// source pages were written after the upload (the writes fault or go through prep_write, both stamp a new generation).
+enum { PKG_WATCH_SUBS = 7200, PKG_WATCH_MIN_BYTES = 256 << 10, PKG_BIG_BYTES = 8u << 20, PKG_BIG_GAP_SUBS = 8, PKG_BIG_REUP = 48 };
+// FFT's world map atlas is 9.8 MB and the game fills it in chunks of about 500 KB spread over seconds (only the parts it has
+// written contain the atlas; the rest still holds the pool's previous allocation, so a first upload caught mid-fill shows a
+// garbled map). A texture that big is registered without page protection (hle_nvn.c ft_add noprot: a fault per page made the
+// fill itself slow), so a write stamps nothing and nvn_dirty_since_span cannot see it: the content hash is the only witness,
+// and the generic cadence (every 8 + 4/MB submissions, two confirmations) reported the first change 6.7 s late. Big textures
+// are watched tightly instead: one hash every two submissions, a re-upload on the first difference, and the upload's own
+// content hash kept as the baseline, so the picture follows the fill within a frame or two.
+typedef struct { vkimg_t *im; tex_t t; const vkfmt_t *f; int left, reup, every, quiet, age, big, since_up; uint64_t hash, last, up_h; } pkgw_t;
+static pkgw_t *g_pkgw; static int g_pkgw_n, g_pkgw_cap;
+static pthread_mutex_t g_pkgw_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t pkg_watch_hash(const uint8_t *p, size_t n) {
+    // four independent multiply chains (the single chain's four dependent multiplies per 32 bytes ran at ~1 GB/s: the watch
+    // hashing of the 37 MB / 30 MB loading textures was ~3 ms of the replay thread's frame in FFT's battle)
+    uint64_t h0 = 1469598103934665603ull ^ (uint64_t)n, h1 = 0x9e3779b97f4a7c15ull, h2 = 0xc2b2ae3d27d4eb4full, h3 = 0x165667b19e3779f9ull;
+    size_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        uint64_t a, b, c, d; memcpy(&a, p + i, 8); memcpy(&b, p + i + 8, 8); memcpy(&c, p + i + 16, 8); memcpy(&d, p + i + 24, 8);
+        h0 = (h0 ^ a) * 1099511628211ull; h1 = (h1 ^ b) * 14029467366897019727ull; h2 = (h2 ^ c) * 11400714785074694791ull; h3 = (h3 ^ d) * 1609587929392839161ull;
+    }
+    uint64_t h = h0 ^ (h1 >> 1) ^ (h2 >> 2) ^ (h3 >> 3);
+    for (; i + 8 <= n; i += 8) { uint64_t a; memcpy(&a, p + i, 8); h = (h ^ a) * 1099511628211ull; }
+    for (; i < n; i++) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+// A huge CPU-decoded (BC) packaged texture can be drawn while the game is still writing its rows into the pool (FFT's
+// world map atlas on Maleoon 935: its first upload had 104 of 572 block rows and the screen showed a garbled map until
+// the rest arrived 8 s later and a watched re-upload replaced it). The first upload waits here until the source stops
+// changing, so the last frame stays on screen a little longer instead of a half-written texture; on timeout the
+// watched re-upload still catches a texture that keeps changing. DM_VK_PKG_SETTLE_MS=0 turns the wait off (default
+// 1.5 s, and 400 ms of quiet is enough to settle: a fill that keeps moving is followed by the watch instead).
+// Valid 15 KB units (one 3840-wide BC7 block row) of a big CPU-filled atlas: >= 90% of the 960 blocks have a non-zero first
+// byte (a valid BC7 mode), the same measure pkg_fill_profile reports.
+static size_t pkg_valid_units(const uint8_t *s, size_t n) {
+    enum { UNIT = 15360 };
+    size_t units = n / UNIT, good = 0;
+    for (size_t i = 0; i < units; i++) {
+        const uint8_t *u = s + i * UNIT; uint32_t nv = 0;
+        for (size_t k = 0; k + 16 <= UNIT; k += 16) if (u[k]) nv++;
+        if (nv * 100 >= 960 * 90) good++;
+    }
+    return good;
+}
+static vkimg_t *g_atlas_wait; static tex_t g_atlas_t; static const vkfmt_t *g_atlas_f;
+static int atlas_defer_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_VK_PKG_DEFER"); v = !e || atoi(e) != 0; } return v; }
+static int pkg_atlas_units(const tex_t *t, size_t *good_out) {
+    size_t units = t->L.size / 15360, good = units ? pkg_valid_units(t->mem, t->L.size) : 0;
+    if (good_out) *good_out = good;
+    return units == 0 || good >= units * 4 / 5;
+}
+static void pkg_settle_wait(const tex_t *t, const vkfmt_t *f) {
+    static int settle_ms = -1;   // longest wait (DM_VK_PKG_SETTLE_MS, default 8 s)
+    if (settle_ms < 0) { const char *e = getenv("DM_VK_PKG_SETTLE_MS"); settle_ms = e && atoi(e) >= 0 ? atoi(e) : 8000; }
+    if (settle_ms <= 0 || !t->mem || !t->L.size || !f->dec || t->L.size < (8u << 20)) return;
+    static int quiet_ms = -1;    // content quiet this long ends the wait (DM_VK_PKG_QUIET_MS, default 1000 ms)
+    if (quiet_ms < 0) { const char *e = getenv("DM_VK_PKG_QUIET_MS"); quiet_ms = e && atoi(e) > 0 ? atoi(e) : 1000; }
+    uint64_t h = pkg_watch_hash(t->mem, t->L.size), f0 = 0, p0 = 0, f1 = 0, p1 = 0;
+    nvn_dirty_stats(&f0, &p0);
+    // r8fix20: the 1 s quiet window used to be accepted before the fill had even started (first-entry log 2026-12-30:
+    // waited 1000 ms, content changed 0 times, only 158 of 640 units valid, first non-valid unit 0): the atlas was then drawn
+    // half-filled, and the game stops filling it once it has been drawn. Settle only after the fill has started: the content
+    // already holds at least 4/5 of the units as valid rows (512 of the world map atlas's 640 units; the clean first upload
+    // had 0..511 valid and 512 first non-valid), or it changed during this wait. Otherwise keep waiting (up to settle_ms);
+    // on timeout the big watch still follows the fill.
+    size_t units = t->L.size / 15360, min_valid = units * 4 / 5, good0 = pkg_valid_units(t->mem, t->L.size);
+    int started = units && good0 >= min_valid;
+    int unchanged = 0, changes = 0, waited = 0, settled = 0;
+    while (waited < settle_ms) {
+        struct timespec ts = {0, 20 * 1000000};
+        nanosleep(&ts, NULL); waited += 20;
+        uint64_t h2 = pkg_watch_hash(t->mem, t->L.size);
+        // The world map atlas is filled while the map loads and the fill stops once the map is drawn: wait for 1 s of quiet so
+        // the first upload has as much of the atlas as the game will ever write (r8fix7's 400 ms head start left 6 bad units).
+        if (h2 == h) {
+            if (started) { unchanged += 20; if (unchanged >= quiet_ms) { settled = 1; break; } }
+        } else { changes++; unchanged = 0; h = h2; started = 1; }
+    }
+    nvn_dirty_stats(&f1, &p1);
+    static int nlog; if (nlog++ < 24) VKLOG("pkg settle: ser=%llu %ux%u %u MB: waited %d ms, content changed %d times, valid units %zu/%zu (min %zu, started %d), faults +%llu, %s",
+        (unsigned long long)t->serial, t->d.width, t->d.height, (unsigned)(t->L.size >> 20), waited, changes, good0, units, min_valid, started,
+        (unsigned long long)(f1 - f0), settled ? "stable" : "TIMEOUT");
+}
+// Diagnostic for the big CPU-filled textures (FFT's world map atlas, BC7 3840x2288): a 15 KB unit is one 3840-wide BC7 block
+// row (960 blocks of 16 bytes); a block's mode is the lowest set bit of its first byte's low 3 bits, so a zero first byte is
+// an invalid mode (about half of the blocks of pool garbage are invalid, while real rows are ~all valid). Per upload: how many
+// units are >=90% valid blocks, the first non-valid unit, and how many units changed since the previous upload of the same
+// texture (a unit checksum). Tells whether the game ever finishes writing the atlas, and how much each re-upload added.
+static void pkg_fill_profile(const tex_t *t, size_t n, int tag) {
+    enum { UNIT = 15360, MAXU = 1024 };
+    if (!t->mem || n < UNIT) return;
+    size_t units = n / UNIT; if (units > MAXU) units = MAXU;
+    static uint64_t prev_h[MAXU]; static size_t prev_n; static uint64_t prev_ser; static int prev_tag;
+    size_t good = 0, part = 0, empty = 0, first_bad = units, changed = 0;
+    uint16_t nvs[MAXU];
+    for (size_t i = 0; i < units; i++) {
+        const uint8_t *s = t->mem + i * UNIT; uint32_t nv = 0; uint64_t h = 1469598103934665603ull;
+        for (size_t k = 0; k + 16 <= UNIT; k += 16) {
+            if (s[k]) nv++;
+            uint64_t a, b; memcpy(&a, s + k, 8); memcpy(&b, s + k + 8, 8); h = (h ^ a) * 1099511628211ull; h = (h ^ b) * 1099511628211ull;
+        }
+        nvs[i] = (uint16_t)nv;
+        int ok = nv * 100 >= 960 * 90;
+        if (ok) good++; else { if (first_bad == units) first_bad = i; if (nv * 100 < 960 * 10) empty++; else part++; }
+        if (prev_n == units && prev_ser == t->serial && prev_tag != tag && prev_h[i] != h) changed++;
+        prev_h[i] = h;
+    }
+    prev_n = units; prev_ser = t->serial; prev_tag = tag;
+    VKLOG("atlas bc7: ser=%llu %zu units: %zu valid(>=90%%), %zu partial, %zu empty(<10%%); first non-valid unit %zu; changed since last upload %s: %zu",
+        (unsigned long long)t->serial, units, good, part, empty, first_bad == units ? units : first_bad, tag ? "yes" : "no(first)", changed);
+    if (tag == 0 || units == 640) {   // the units around the first-entry hole (443..448) plus a sanity window
+        char b[512]; int o = 0; o += snprintf(b + o, sizeof b - (size_t)o, "atlas units valid/960:");
+        for (size_t i = 440; i < 456 && i < units; i++) o += snprintf(b + o, sizeof b - (size_t)o, " %zu:%u", i, nvs[i]);
+        for (size_t i = 508; i < 520 && i < units; i++) o += snprintf(b + o, sizeof b - (size_t)o, " %zu:%u", i, nvs[i]);
+        VKLOG("%s", b);
+        b[0] = 0; o = 0; o += snprintf(b + o, sizeof b - (size_t)o, "atlas bad units nv/960:");
+        int listed = 0;
+        for (size_t i = 0; i < units; i++) {
+            if (nvs[i] * 100 >= 960 * 90) continue;
+            if (listed >= 96) { o += snprintf(b + o, sizeof b - (size_t)o, " ..."); break; }
+            o += snprintf(b + o, sizeof b - (size_t)o, " %zu:%u", i, nvs[i]);
+            listed++;
+        }
+        VKLOG("%s", b);
+    }
+}
+static void pkg_watch_drop(vkimg_t *im) {
+    pthread_mutex_lock(&g_pkgw_mu);
+    for (int i = 0; i < g_pkgw_n; i++) if (g_pkgw[i].im == im) g_pkgw[i].im = NULL;
+    pthread_mutex_unlock(&g_pkgw_mu);
+}
+// Every freshly uploaded packaged texture gets an entry; a scene first use uploads a dozen at once, so the list grows and
+// entries only leave on expiry / image drop (a fixed size list evicted the world map atlas before its first hash check).
+static void pkg_watch_add(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {
+    if (!im->pkg_span || t->L.size < PKG_WATCH_MIN_BYTES) return;
+    // Only the big CPU-decoded textures (registered without page protection in hle_nvn.c, so their writes stamp nothing) need
+    // a content hash. Every other watched texture is protected: its writes fault or go through prep_write, and the page-stamp
+    // check above sees them. Hashing all of them (every upload, and every few submissions) cost ~3 ms a frame in FFT's battle.
+    int big = f->dec && t->L.size >= PKG_BIG_BYTES;
+    uint64_t h = 0;
+    if (big) { uint64_t wh0 = pkg_ns_now(); h = pkg_watch_hash(t->mem, t->L.size); g_pkg_hash_ns += pkg_ns_now() - wh0; }
+    int every = big ? 2 : 0;
+    pthread_mutex_lock(&g_pkgw_mu);
+    int slot = -1;
+    for (int i = 0; i < g_pkgw_n; i++) if (g_pkgw[i].im == im) { slot = i; break; }
+    int keep_age = slot >= 0 ? g_pkgw[slot].age : 0;   // a re-upload keeps the age (the big cadence watches from the upload on)
+    if (slot < 0) {
+        if (g_pkgw_n == g_pkgw_cap) {
+            int nc = g_pkgw_cap ? g_pkgw_cap * 2 : 16;
+            pkgw_t *np = realloc(g_pkgw, (size_t)nc * sizeof(*np));
+            if (!np) { pthread_mutex_unlock(&g_pkgw_mu); return; }
+            g_pkgw = np; g_pkgw_cap = nc;
+        }
+        slot = g_pkgw_n++;
+        g_pkgw[slot].reup = 0;
+        static int nlog; if (t->d.width >= 3000 && nlog < 24) { nlog++; VKLOG("pkg watch: watching ser=%llu %ux%u, %d MB%s", (unsigned long long)t->serial, t->d.width, t->d.height, (int)(t->L.size >> 20), big ? " (big: follows the fill, hash every 2 subs)" : " (page stamps only)"); }
+        if (big) pkg_fill_profile(t, t->L.size, 0);
+    }
+    g_pkgw[slot].im = im; g_pkgw[slot].t = *t; g_pkgw[slot].f = f; g_pkgw[slot].left = PKG_WATCH_SUBS;
+    g_pkgw[slot].every = every; g_pkgw[slot].quiet = 0; g_pkgw[slot].age = keep_age; g_pkgw[slot].hash = h; g_pkgw[slot].last = h;
+    g_pkgw[slot].big = big; g_pkgw[slot].up_h = h; g_pkgw[slot].since_up = 0;
+    pthread_mutex_unlock(&g_pkgw_mu);
+}
+// Called once per submission from vk_exec_reset(), inside the submission so re-uploads record into this submission's upload command buffer.
+// A packaged texture can be drawn long before the game has written all of its bytes (FFT's world map atlas: the first rows are
+// there at its first use, the rest arrives over the next seconds to a minute). The descriptor-set memo keeps vk_tex() from
+// running its per-bind check again, so the uploaded image would stay half-stale. Watch recently uploaded textures for up to
+// two minutes: re-upload on stamped writes, and (for writes the page tracker cannot see) once a sampled content hash has moved
+// and then stayed still between two checks, so a slowly arriving atlas is uploaded once it is complete rather than per row.
+// A big CPU-filled texture (the world map atlas) instead follows its fill: see the pkgw_t comment above.
+void vk_tex_watch_pkg(void) {
+    if (!vk_sub_open()) return;
+    wt_flush_pending();   // apply queued WriteTexels sub-region patches before any watch check looks at dirty pages
+    // r8fix21: a big CPU-decoded atlas first drawn while its storage is still filling (FFT world map: frames stopped filling it
+    // when the first draw was held back; drawing it half-filled left it garbled for good). It was shown as a cleared placeholder
+    // and frames kept flowing; upload the whole atlas once the fill reached 4/5 valid units, or after a timeout.
+    if (g_atlas_wait) {
+        vkimg_t *im = g_atlas_wait;
+        if (!im->atlas_wait) g_atlas_wait = NULL;
+        else {
+            im->atlas_age++;
+            int timeout = im->atlas_age >= 360;   // about 6 s of submissions at 60 Hz
+            if ((im->atlas_age & 3) == 0 || timeout) {
+                size_t good = 0; int ready = pkg_atlas_units(&g_atlas_t, &good);
+                if (ready || timeout) {
+                    im->atlas_wait = 0; g_atlas_wait = NULL; im->packaged = 1;
+                    VKLOG("atlas wait: ser=%llu %ux%u %s after %u submissions: %zu/%zu valid units", (unsigned long long)g_atlas_t.serial, g_atlas_t.d.width, g_atlas_t.d.height,
+                         ready ? "filled" : "TIMEOUT", im->atlas_age, good, g_atlas_t.L.size / 15360);
+                    pkg_upload(im, &g_atlas_t, g_atlas_f, PKG_WHY_FIRST);
+                } else if (im->atlas_age <= 24 || (im->atlas_age % 60) == 0) {
+                    VKLOG("atlas wait: ser=%llu age %u submissions, %zu/%zu valid units", (unsigned long long)g_atlas_t.serial, im->atlas_age, good, g_atlas_t.L.size / 15360);
+                }
+            }
+        }
+    }
+    enum { DUE_MAX = 16 };
+    struct { vkimg_t *im; tex_t t; const vkfmt_t *f; int why; } due[DUE_MAX]; int nd = 0;
+    pthread_mutex_lock(&g_pkgw_mu);
+    for (int i = 0; i < g_pkgw_n; i++) {
+        if (!g_pkgw[i].im) { g_pkgw[i].left = 0; continue; }
+        vkimg_t *im = g_pkgw[i].im;
+        if (!im->pkg_span || !im->pkg_mem || im->pkg_released || !im->packaged) { g_pkgw[i].im = NULL; g_pkgw[i].left = 0; continue; }
+        g_pkgw[i].age++; g_pkgw[i].since_up++;
+        int big = g_pkgw[i].big;
+        // Big textures keep the page-stamp path too (pkg_upload_ protects their storage, so a write after the upload faults) and
+        // add the tight content hash below for the writes no page stamps (hle_nvn.c registers a texture this big unprotected).
+        int dirty = g_pkgw[i].age >= (big ? PKG_BIG_GAP_SUBS : 16) && nvn_dirty_since_span(im->pkg_span, im->pkg_mem, im->pkg_len, im->pkg_stamp);
+        int by_hash = 0;
+        if (!dirty && big && (g_pkgw[i].age % g_pkgw[i].every) == 0) {
+            uint64_t wh0 = pkg_ns_now(), h = pkg_watch_hash(im->pkg_mem, im->pkg_len); g_pkg_hash_ns += pkg_ns_now() - wh0;
+            // follow the fill: any change of the storage since the upload is uploaded, at most every PKG_BIG_GAP_SUBS submissions.
+            // Once unchanged for 16 checks (32 submissions) the fill has settled: from then on hash rarely (every 240 submissions),
+            // so a big texture drawn at 30 fps does not pay a 9.8 MB hash every 2 frames for the rest of the run.
+            if (h == g_pkgw[i].up_h) { if (++g_pkgw[i].quiet == 16 && g_pkgw[i].every < 240) g_pkgw[i].every = 240; }
+            else {
+                g_pkgw[i].quiet = 0;
+                if (g_pkgw[i].since_up >= PKG_BIG_GAP_SUBS) { dirty = 1; by_hash = 1; g_pkgw[i].hash = h; g_pkgw[i].last = h; }
+            }
+        }
+        if (dirty) {
+            int cap = big ? PKG_BIG_REUP : 16;
+            if (g_pkgw[i].reup >= cap) {
+                if (big) { VKLOG("atlas fill: ser=%llu gave up after %d re-uploads, frontier still moving or stuck", (unsigned long long)g_pkgw[i].t.serial, g_pkgw[i].reup); pkg_fill_profile(&g_pkgw[i].t, im->pkg_len, g_pkgw[i].reup); }
+                g_pkgw[i].im = NULL; g_pkgw[i].left = 0; continue;
+            }
+            g_pkgw[i].reup++;
+            static int nlog; if (nlog < 40) { nlog++; VKLOG("pkg watch: re-upload ser=%llu %ux%u (%s, +%d subs, #%d)", (unsigned long long)g_pkgw[i].t.serial, g_pkgw[i].t.d.width, g_pkgw[i].t.d.height, by_hash ? (big ? "fill moved" : "content settled") : "pages stamped", g_pkgw[i].age, g_pkgw[i].reup); }
+            if (big) pkg_fill_profile(&g_pkgw[i].t, im->pkg_len, g_pkgw[i].reup);
+            if (nd < DUE_MAX) { due[nd].im = im; due[nd].t = g_pkgw[i].t; due[nd].f = g_pkgw[i].f; due[nd].why = big ? (by_hash ? PKG_WHY_WATCH_BIG : PKG_WHY_WATCH_STAMP) : (by_hash ? PKG_WHY_WATCH_HASH : PKG_WHY_WATCH_STAMP); nd++; }
+            g_pkgw[i].left = PKG_WATCH_SUBS;
+        } else if (--g_pkgw[i].left <= 0) { g_pkgw[i].im = NULL; }
+    }
+    // compact dead entries
+    int w = 0;
+    for (int i = 0; i < g_pkgw_n; i++) if (g_pkgw[i].im) { if (w != i) g_pkgw[w] = g_pkgw[i]; w++; }
+    g_pkgw_n = w;
+    pthread_mutex_unlock(&g_pkgw_mu);
+    for (int k = 0; k < nd; k++) pkg_upload(due[k].im, &due[k].t, due[k].f, due[k].why);
 }
 static int mem_any(const uint8_t *p, size_t n) {
     size_t i = 0;
@@ -428,6 +758,23 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f, int track
         VKLOG("upload: serial %llu %ux%ux%u nvn format %#x (vk %d) target %d levels %u layers %u flags %#x stride %u size %llu mem %p, tileH*100 %d%s",
               (unsigned long long)t->serial, t->d.width, t->d.height, t->d.depth, t->d.format, f->vk, t->d.target, im->levels, im->layers, t->d.flags, t->d.stride, (unsigned long long)t->L.size,
               (const void *)t->mem, (int)t->L.tileH * 100, im->packaged > 1 ? " (again)" : ""); } }
+    // DM_VK_TEXDIAG=1 (live): big texture uploads (world map atlas etc.): placement/format state, and the first two uploads' compressed source bytes written under DM_ROOT
+    { const char *dg = getenv("DM_VK_TEXDIAG");
+      if (dg && atoi(dg) && (t->d.width >= 2048 || t->d.height >= 2048 || t->L.size >= (4u << 20))) {
+          static int up_n;
+          VKLOG("texdiag upload #%d: ser=%llu %ux%u nvn fmt %#x dec=%d vk=%d target=%d flags=%#x stride=%u size=%llu layer=%llu tileH=%u tileD=%u levels=%u layers=%u gob=%u pkg_lay=%#x has_layout=%d packaged=%d track_dirty=%d",
+                up_n, (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, f->dec, f->vk, t->d.target, t->d.flags, t->d.stride,
+                (unsigned long long)t->L.size, (unsigned long long)t->L.layer_size, t->L.tileH, t->L.tileD, t->d.levels, t->L.layers, t->d.gob_order, t->d.pkg_layout,
+                (int)t->has_layout, im->packaged, track_dirty);
+          const char *root = getenv("DM_ROOT");
+          { static int dn;   // wide CPU-written textures (the world map atlas): dump every upload's source bytes, up to 8
+            if (root && dn < 8 && t->mem && t->d.width >= 3000) {
+              char path[1024]; snprintf(path, sizeof path, "%s/texsrc_%d_%llu.bin", root, dn, (unsigned long long)t->serial);
+              FILE *fp = fopen(path, "wb"); if (fp) { fwrite(t->mem, 1, (size_t)t->L.size, fp); fclose(fp); VKLOG("texdiag: wrote %s (%llu bytes)", path, (unsigned long long)t->L.size); }
+              dn++;
+            } }
+          up_n++;
+      } }
     int is_sp = t->pool && nvn_sparse_pool(t->pool);
     uint8_t *sp_buf = NULL;
     const uint8_t *src_mem = t->mem;
@@ -448,9 +795,17 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f, int track
             im->sp_gen = nvn_sparse_gen(); im->pkg_stamp = nvn_dirty_now(); im->pkg_seen = im->pkg_stamp;
             im->pkg_mem = NULL; im->pkg_len = 0; im->pkg_released = 0;
         } else {
-            nvn_dirty_protect(t->mem, t->L.size);
-            im->pkg_stamp = nvn_dirty_now(); im->pkg_span = nvn_dirty_span(t->mem, t->L.size); im->pkg_seen = im->pkg_stamp;
+            // Stamp first, then protect, then read (nvn_dirty.h): a write whose fault took its generation before the stamp
+            // but stored after this upload read would otherwise never be seen again (its page is writable from then on).
+            uint64_t st0 = nvn_dirty_now();
+            // Big CPU-decoded atlases (>= 8 MB, BC) are registered unprotected on purpose (hle_nvn.c ft_add noprot: a page fault per
+            // written page made the game's fill very slow): do not protect them here either, or the fill that continues after the
+            // first draw hits the protection (r8fix8: the atlas stopped at 432/640 units at first use and never got the rest).
+            // The big content-hash watch (vk_tex_watch_pkg) sees their writes instead.
+            if (!(f->dec && t->L.size >= PKG_BIG_BYTES)) { uint64_t pt0 = pkg_ns_now(); nvn_dirty_site(6 /* NVN_SITE_TEX_PKG */); nvn_dirty_protect(t->mem, t->L.size); nvn_dirty_site(0); g_pkg_prot_ns += pkg_ns_now() - pt0; g_pkg_prot_n++; }
+            im->pkg_stamp = st0; im->pkg_span = nvn_dirty_span(t->mem, t->L.size); im->pkg_seen = st0;
             im->pkg_mem = t->mem; im->pkg_len = t->L.size; im->pkg_released = 0;
+            pkg_watch_add(im, t, f);
         }
     }
     int linear = (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) != 0;
@@ -466,7 +821,7 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f, int track
             size_t up_slab = up_row_bytes * up_by * z;
             uint8_t *blocks = f->dec ? malloc(slab) : NULL;
             if (f->dec && !blocks) { free(sp_buf); return; }
-            uint8_t *cpu_tmp = NULL;
+            uint8_t *cpu_tmp = NULL; int cpu_owned = 1;
             VkBuffer sb = VK_NULL_HANDLE; VkDeviceSize so = 0;
 #if defined(DM_OHOS)
             const size_t sync_thresh = 512u << 10;
@@ -478,9 +833,19 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f, int track
             if (linear) {   // linear storage: rows of the texture's stride, one level, one layer
                 size_t stride = t->d.stride ? t->d.stride : pitch;
                 for (uint32_t y = 0; y < by * z; y++) memcpy(dst + y * pitch, src_mem + (size_t)y * stride, pitch);
-            } else if (nvn_deswizzle(&t->d, lv + im->mip_skip, ly, src_mem, dst, pitch)) { free(blocks); free(cpu_tmp); free(sp_buf); VKRED_ONCE(13, "deswizzle refused texture format %#x target %d", t->d.format, t->d.target); return; }
+            } else { uint64_t dt0 = pkg_ns_now(); int dr = nvn_deswizzle(&t->d, lv + im->mip_skip, ly, src_mem, dst, pitch); g_pkg_desw_ns += pkg_ns_now() - dt0; if (dr) { free(blocks); free(cpu_tmp); free(sp_buf); VKRED_ONCE(13, "deswizzle refused texture format %#x target %d", t->d.format, t->d.target); return; } }
             if (blocks) {
-                if (z == 1 && up_slab > sync_thresh) {
+                uint64_t dc0 = pkg_ns_now();
+                uint8_t *inc_img = NULL;
+                int inc = 0;
+                if (!linear && z == 1 && im->levels == 1 && im->layers == 1 && !is_sp)
+                    inc = bc_decode_inc(im, t->serial, f, blocks, pitch, w, h, slab, up_slab, &inc_img);
+                if (inc == 2) {   // every block the same as at the last upload: nothing to decode or copy
+                    free(blocks); free(sp_buf);
+                    return;
+                }
+                if (inc == 1) { dst = cpu_tmp = inc_img; cpu_owned = 0; }
+                else if (z == 1 && up_slab > sync_thresh) {
                     cpu_tmp = malloc(up_slab);
                     if (!cpu_tmp) { free(blocks); free(sp_buf); return; }
                     bc_decode(f, blocks, pitch, w, h, z, cpu_tmp);
@@ -489,6 +854,7 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f, int track
                     dst = vk_scratch(up_slab, 16, &sb, &so);
                     bc_decode(f, blocks, pitch, w, h, z, dst);
                 }
+                g_pkg_dec_ns += pkg_ns_now() - dc0;
                 free(blocks);
             }   // (BC the device lacks)
             // DM_VK_DUMPBC=1 (start-up, diagnostic): write the first CPU-decoded BC textures, level 0
@@ -520,7 +886,14 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f, int track
               } }
             VkImageAspectFlags asp = im->aspect & VK_IMAGE_ASPECT_COLOR_BIT ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
             if (cpu_tmp) {
-                if (!vk_upload_sync_2d(im, cpu_tmp, up_row_bytes, w, h, up_bh, up_by, asp, lv, ly)) {
+                // Large (>= 512 KB) levels: the first few of a submission go through the chunked async upload command
+                // buffer; only a bulk load (a loading screen: hundreds of large textures in one submission) uses the
+                // synchronous uploader, whose submit + wait-for-fence stalls the replay thread for the whole GPU
+                // round trip (measured in FFT battle: ~19 ms a call unaccounted in the upload, menu frames 20 fps).
+                extern uint64_t g_up_gen; static uint64_t big_gen; static int big_n;
+                if (big_gen != g_up_gen) { big_gen = g_up_gen; big_n = 0; }
+                int bulk = ++big_n > 3;
+                if (!bulk || !vk_upload_sync_2d(im, cpu_tmp, up_row_bytes, w, h, up_bh, up_by, asp, lv, ly)) {
                     VkCommandBuffer cb = vk_upload_cmd();
                     if (im->layout != VK_IMAGE_LAYOUT_GENERAL) vk_tex_prepare(cb, im);
                     uint32_t max_rows = (uint32_t)((4u << 20) / up_row_bytes); if (!max_rows) max_rows = 1;
@@ -536,18 +909,269 @@ static void pkg_upload_(vkimg_t *im, const tex_t *t, const vkfmt_t *f, int track
                         vkCmdCopyBufferToImage(cb, csb, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
                     }
                 }
-                free(cpu_tmp);
+                if (cpu_owned) free(cpu_tmp);
             } else {
+                uint64_t ct0 = pkg_ns_now();
                 VkCommandBuffer cb = vk_upload_cmd();
                 if (im->layout != VK_IMAGE_LAYOUT_GENERAL) vk_tex_prepare(cb, im);
                 VkBufferImageCopy r = {so, 0, 0, {asp, lv, ly, 1}, {0, 0, 0}, {w, h, z}};
                 vkCmdCopyBufferToImage(cb, sb, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+                g_pkg_copy_ns += pkg_ns_now() - ct0;
             }
         }
     }
     im->ds_clean_mask = 0;
     im->col_clean_valid = 0;
     free(sp_buf);
+}
+// ---------------- WriteTexels sub-region GPU patches (OHOS port of vn_mtl.m's mtl_tex_write_subregion) ----------------
+// FFT's battle rewrites 256x256 RGBA8 textures with WriteTexels every frame. The generic path wrote the guest block-linear
+// storage and left its pages dirty, so the replay thread re-uploaded (deswizzled + copied) the whole texture at every bind
+// (about 5 ms a frame). A sub-region write onto an already uploaded packaged texture now also stages the linear region in
+// host memory and queues a patch; the replay thread copies the staged rows straight into the image's rectangle with
+// vkCmdCopyBufferToImage on the submission's upload command buffer, and moves the image's dirty baseline past the write.
+// Guest storage is still written synchronously (ReadTexels, eviction and a fallback re-upload read it).
+// DM_NVN_WT_SUBREGION=0 disables the path for A/B testing.
+enum { WT_PATCH_MAX = 1u << 20, WT_NZ_MAX = 128, WT_QUEUE_MAX_BYTES = 64u << 20, WT_EX_MAX = 256 };
+typedef struct wt_patch {
+    akey k; uint64_t serial;
+    uint16_t level, layer; uint8_t bpb;
+    uint32_t x, y, z, w, h, d, row;   // staging rows are row bytes apart; VkBufferImageCopy.bufferRowLength = row / bpb texels
+    uint64_t lo, hi;                  // storage byte range written in guest memory (prepare + exclusion from the dirty check)
+    uint8_t *data;                    // row * h * d bytes
+    struct wt_patch *next;
+} wt_patch_t;
+static pthread_mutex_t g_wt_mu = PTHREAD_MUTEX_INITIALIZER;
+static wt_patch_t *g_wt_head, *g_wt_tail;
+static size_t g_wt_queued_bytes;
+static _Atomic int g_wt_pending_n;
+static _Atomic uint64_t g_wt_enqueued;
+static uint64_t g_wt_n_applied, g_wt_n_skipped, g_wt_bytes_applied, g_wt_calls, g_wt_rep_n, g_wt_rep_skip;
+static _Atomic uint64_t g_wt_enter_n, g_wt_rej[12], g_wt_applied25, g_wt_bytes25;
+enum { WT_RJ_ARGS, WT_RJ_FMT, WT_RJ_REGION, WT_RJ_SIZE, WT_RJ_GEOM, WT_RJ_NOIMG, WT_RJ_NOTPKG, WT_RJ_GPUW, WT_RJ_META, WT_RJ_LEVELS, WT_RJ_DIRTY, WT_RJ_OTHER };
+static int wt_subregion_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_NVN_WT_SUBREGION"); on = !e || atoi(e) != 0; } return on; }
+static void wt_patch_drop(wt_patch_t *p) { free(p->data); free(p); }
+static void wt_flush_pending(void) {
+    if (!vk_sub_open()) return;
+    pthread_mutex_lock(&g_wt_mu);
+    wt_patch_t *list = g_wt_head; g_wt_head = g_wt_tail = NULL; g_wt_queued_bytes = 0;
+    atomic_store_explicit(&g_wt_pending_n, 0, memory_order_release);
+    pthread_mutex_unlock(&g_wt_mu);
+    while (list) {
+        wt_patch_t *p = list; list = p->next; p->next = NULL;
+        wt_patch_t *grp = p, *gt = p, **pp = &list;
+        while (*pp) {
+            if (!memcmp(&(*pp)->k, &grp->k, sizeof(akey))) { wt_patch_t *q = *pp; *pp = q->next; q->next = NULL; gt->next = q; gt = q; }
+            else pp = &(*pp)->next;
+        }
+        int ng = 0; uint64_t bytes = 0;
+        for (wt_patch_t *q = grp; q; q = q->next) { ng++; bytes += (uint64_t)q->row * q->h * q->d; }
+        uint64_t st = nvn_dirty_now();   // stamp taken before the check: a write after it gets a newer generation and is seen next time
+        vkimg_t *im = NULL; int eligible = 0;
+        pthread_mutex_lock(&g_img_mu);
+        im = nvn_hm_get(&g_by_key, &grp->k);
+        if (im && im->packaged && !im->sparse_pkg && !im->gpu_w && im->pkg_span && im->pkg_mem && im->pkg_len && im->aspect == VK_IMAGE_ASPECT_COLOR_BIT)
+            eligible = 1;
+        pthread_mutex_unlock(&g_img_mu);
+        int apply = eligible && ng <= WT_EX_MAX;
+        if (apply) {
+            uintptr_t ex[WT_EX_MAX][2]; int ne = 0;
+            for (wt_patch_t *q = grp; q; q = q->next) {
+                ex[ne][0] = (uintptr_t)im->pkg_mem + (uintptr_t)q->lo; ex[ne][1] = (uintptr_t)im->pkg_mem + (uintptr_t)q->hi; ne++;
+            }
+            // pages outside the patched byte ranges written since the upload (an external CPU write, or untracked storage): the regular
+            // path re-uploads the whole texture from guest storage, which already holds both that write and these patch bytes
+            if (nvn_dirty_since_except(im->pkg_span, im->pkg_mem, im->pkg_len, im->pkg_stamp, ex, ne, NULL)) apply = 0;
+        }
+        if (!apply) {
+            g_wt_n_skipped++;
+            for (wt_patch_t *q = grp, *nx; q; q = nx) { nx = q->next; wt_patch_drop(q); }
+            continue;
+        }
+        VkCommandBuffer cb = VK_NULL_HANDLE;
+        uint32_t did = 0;
+        for (wt_patch_t *q = grp; q; q = q->next) {
+            size_t nb = (size_t)q->row * q->h * q->d;
+            VkBuffer sb; VkDeviceSize so;
+            uint8_t *dst = vk_scratch((VkDeviceSize)nb, 16, &sb, &so);
+            if (!dst) continue;
+            memcpy(dst, q->data, nb);
+            if (!cb) { cb = vk_upload_cmd(); if (im->layout != VK_IMAGE_LAYOUT_GENERAL) vk_tex_prepare(cb, im); }
+            VkBufferImageCopy c; memset(&c, 0, sizeof c);
+            c.bufferOffset = so; c.bufferRowLength = q->row / q->bpb; c.bufferImageHeight = q->h;
+            c.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; c.imageSubresource.mipLevel = q->level;
+            c.imageSubresource.baseArrayLayer = q->d > 1 ? 0 : q->layer; c.imageSubresource.layerCount = 1;
+            c.imageOffset.x = (int32_t)q->x; c.imageOffset.y = (int32_t)q->y; c.imageOffset.z = (int32_t)q->z;
+            c.imageExtent.width = q->w; c.imageExtent.height = q->h; c.imageExtent.depth = q->d;
+            vkCmdCopyBufferToImage(cb, sb, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+            did++;
+        }
+        if (did) {
+            pthread_mutex_lock(&g_img_mu);
+            im->pkg_stamp = st; im->pkg_seen = st;
+            pthread_mutex_unlock(&g_img_mu);
+            g_wt_n_applied++; g_wt_bytes_applied += bytes;
+            if (grp->k.d.format == 0x25) { atomic_fetch_add(&g_wt_applied25, 1); atomic_fetch_add(&g_wt_bytes25, bytes); }
+            static int wlog, wlog2; if (wlog < 12 || (grp->k.d.format != 0x1 && wlog2 < 12)) { if (wlog < 12) wlog++; else wlog2++; VKLOG("wt subregion: apply ser=%llu %ux%u fmt %#x lvl=%u region %u,%u %ux%u (layer %u, d %u) %u blit(s), %llu B, stamp %llu",
+                (unsigned long long)grp->serial, grp->k.d.width, grp->k.d.height, grp->k.d.format, grp->level, grp->x, grp->y, grp->w, grp->h, grp->layer, grp->d,
+                did, (unsigned long long)bytes, (unsigned long long)st); }
+        } else g_wt_n_skipped++;
+        for (wt_patch_t *q = grp, *nx; q; q = nx) { nx = q->next; wt_patch_drop(q); }
+    }
+    if (++g_wt_calls % 300 == 0 && (g_wt_n_applied != g_wt_rep_n || g_wt_n_skipped != g_wt_rep_skip)) {
+        VKLOG("wt subregion (300 flushes): %llu groups applied (%.1f MB; fmt0x25 %llu / %.1f MB), %llu skipped; calls %llu (noimg %llu notpkg %llu gpuw %llu meta %llu dirty %llu other %llu)",
+             (unsigned long long)g_wt_n_applied, g_wt_bytes_applied / 1048576.0, (unsigned long long)atomic_load(&g_wt_applied25), atomic_load(&g_wt_bytes25) / 1048576.0,
+             (unsigned long long)g_wt_n_skipped, (unsigned long long)atomic_load(&g_wt_enter_n), (unsigned long long)atomic_load(&g_wt_rej[WT_RJ_NOIMG]),
+             (unsigned long long)atomic_load(&g_wt_rej[WT_RJ_NOTPKG]), (unsigned long long)atomic_load(&g_wt_rej[WT_RJ_GPUW]), (unsigned long long)atomic_load(&g_wt_rej[WT_RJ_META]),
+             (unsigned long long)atomic_load(&g_wt_rej[WT_RJ_DIRTY]), (unsigned long long)atomic_load(&g_wt_rej[WT_RJ_OTHER]));
+        g_wt_rep_n = g_wt_n_applied; g_wt_rep_skip = g_wt_n_skipped;
+    }
+}
+static void wt_flush_key(const akey *k) {
+    if (!atomic_load_explicit(&g_wt_pending_n, memory_order_relaxed)) return;
+    pthread_mutex_lock(&g_wt_mu);
+    int hit = 0;
+    for (wt_patch_t *p = g_wt_head; p; p = p->next) if (!memcmp(&p->k, k, sizeof *k)) { hit = 1; break; }
+    pthread_mutex_unlock(&g_wt_mu);
+    if (hit) wt_flush_pending();
+}
+int mtl_tex_write_subregion(const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, const uint8_t *src, size_t row, size_t img, int bw, int bh, int bpb) {
+    if (!wt_subregion_on() || !t || !src || !t->mem || !t->serial || !t->pool || !bpb) return 0;
+    atomic_fetch_add(&g_wt_enter_n, 1);
+    if ((t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) || t->d.samples > 1) { atomic_fetch_add(&g_wt_rej[WT_RJ_ARGS], 1); return 0; }
+    if (t->d.target != NVN_TEXTURE_TARGET_2D && t->d.target != NVN_TEXTURE_TARGET_2D_ARRAY && t->d.target != NVN_TEXTURE_TARGET_3D &&
+        t->d.target != NVN_TEXTURE_TARGET_CUBEMAP && t->d.target != NVN_TEXTURE_TARGET_CUBEMAP_ARRAY) { atomic_fetch_add(&g_wt_rej[WT_RJ_ARGS], 1); return 0; }
+    if (bw != 1 || bh != 1 || bpb <= 0 || bpb > 16 || (bpb & (bpb - 1))) { atomic_fetch_add(&g_wt_rej[WT_RJ_FMT], 1); return 0; }
+    const vkfmt_t *f = vk_fmt(t->d.format);
+    if (!f || f->dec || f->compressed || f->depth || f->stencil || f->bw > 1 || f->bh > 1 || f->bpb != (uint8_t)bpb) { atomic_fetch_add(&g_wt_rej[WT_RJ_FMT], 1); return 0; }
+    if (nvn_sparse_pool(t->pool)) { atomic_fetch_add(&g_wt_rej[WT_RJ_FMT], 1); return 0; }
+    if (!r || r->xoffset < 0 || r->yoffset < 0 || r->zoffset < 0 || r->width <= 0 || r->height <= 0) { atomic_fetch_add(&g_wt_rej[WT_RJ_REGION], 1); return 0; }
+    int nz = r->depth ? r->depth : 1, is3d = t->d.target == NVN_TEXTURE_TARGET_3D;
+    if (nz <= 0 || nz > WT_NZ_MAX) { atomic_fetch_add(&g_wt_rej[WT_RJ_REGION], 1); return 0; }
+    unsigned levels = t->d.levels ? t->d.levels : 1;
+    if (level >= levels) { atomic_fetch_add(&g_wt_rej[WT_RJ_REGION], 1); return 0; }
+    uint32_t lw = t->d.width >> level ? t->d.width >> level : 1, lh = t->d.height >> level ? t->d.height >> level : 1;
+    if ((uint64_t)r->xoffset + (uint64_t)r->width > lw || (uint64_t)r->yoffset + (uint64_t)r->height > lh) { atomic_fetch_add(&g_wt_rej[WT_RJ_REGION], 1); return 0; }
+    uint64_t x0q = (uint64_t)r->xoffset * (uint64_t)bpb;
+    if (x0q > 0xFFFFFFFFu) { atomic_fetch_add(&g_wt_rej[WT_RJ_REGION], 1); return 0; }
+    uint32_t x0 = (uint32_t)x0q, y0 = (uint32_t)r->yoffset;
+    size_t wb = (size_t)r->width * (size_t)bpb, hb = (size_t)r->height;
+    size_t row_s = row ? row : wb, img_s = img ? img : row_s * hb;
+    size_t dst_row = (wb + 15u) & ~(size_t)15u, dst_img = dst_row * hb;
+    uint64_t total = (uint64_t)dst_img * (uint64_t)nz;
+    if (!total || total > WT_PATCH_MAX) { atomic_fetch_add(&g_wt_rej[WT_RJ_SIZE], 1); return 0; }
+    uint64_t lo[WT_NZ_MAX], hi[WT_NZ_MAX]; unsigned lay[WT_NZ_MAX], slc[WT_NZ_MAX];
+    uint32_t row_bytes, rows, slices, gbpb; uint64_t base; unsigned th, td;
+    for (int z = 0; z < nz; z++) {
+        unsigned layer = is3d ? 0 : layer0 + (unsigned)(r->zoffset + z), slice = is3d ? (unsigned)(r->zoffset + z) : 0;
+        if (nvn_deswizzle_geom(&t->d, level, layer, &row_bytes, &rows, &slices, &base, &th, &td, &gbpb) || (int)gbpb != bpb ||
+            slice >= slices || x0 + wb > row_bytes || y0 + hb > rows) { atomic_fetch_add(&g_wt_rej[WT_RJ_GEOM], 1); return 0; }
+        uint32_t lb = nvn_tex_level_gobs(&t->d, level) * 64; if (lb < row_bytes) lb = row_bytes;
+        uint32_t x1 = x0 + (uint32_t)wb - 1, y1 = y0 + (uint32_t)hb - 1;
+        uint32_t block_h = 1u << th, block_d = 1u << td;
+        uint64_t gobs_x = (lb + 63u) / 64u, blocks_y = (rows + 8u * block_h - 1u) / (8u * block_h), block = 512ull * block_h * block_d;
+        uint64_t z_off = (slice / block_d) * gobs_x * blocks_y * block;
+        uint64_t mn = base + z_off + (y0 / (8u * block_h)) * gobs_x * block + (x0 / 64u) * block + ((slice % block_d) * block_h + (y0 % (8u * block_h)) / 8u) * 512ull;
+        uint64_t mx = base + z_off + (y1 / (8u * block_h)) * gobs_x * block + (x1 / 64u) * block + ((slice % block_d) * block_h + (y1 % (8u * block_h)) / 8u + 1u) * 512ull;
+        if (mn >= t->L.size || mx > t->L.size || mx <= mn) { atomic_fetch_add(&g_wt_rej[WT_RJ_GEOM], 1); return 0; }
+        lo[z] = mn; hi[z] = mx; lay[z] = layer; slc[z] = slice;
+    }
+    akey k; memset(&k, 0, sizeof k); k.pool = (uint64_t)(uintptr_t)t->pool; k.off = t->off; k.d = t->d;
+    k.d.flags &= NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_MINIMAL_LAYOUT | (f->depth || f->stencil ? 0 : NVN_TEXTURE_FLAGS_IMAGE);
+    k.d.format = nvn_srgb_canonical(k.d.format);
+    // earlier WriteTexels patches for this same image still queued: their guest pages were stamped after the upload stamp too,
+    // exclude them so a second write before the flush is accepted (all of them are applied together at the flush)
+    uint64_t plo[64], phi[64]; int npend = 0, pover = 0;
+    pthread_mutex_lock(&g_wt_mu);
+    for (wt_patch_t *q = g_wt_head; q; q = q->next) if (!memcmp(&q->k, &k, sizeof k)) {
+        if (npend < 64) { plo[npend] = q->lo; phi[npend] = q->hi; npend++; } else pover = 1;
+    }
+    pthread_mutex_unlock(&g_wt_mu);
+    int ok = 0;
+    pthread_mutex_lock(&g_img_mu);
+    vkimg_t *im = nvn_hm_get(&g_by_key, &k);
+    if (!im) atomic_fetch_add(&g_wt_rej[WT_RJ_NOIMG], 1);
+    else if (!im->packaged || im->sparse_pkg) atomic_fetch_add(&g_wt_rej[WT_RJ_NOTPKG], 1);
+    else if (im->gpu_w) atomic_fetch_add(&g_wt_rej[WT_RJ_GPUW], 1);
+    else if (!im->pkg_span || im->pkg_mem != t->mem || im->pkg_len != t->L.size || im->aspect != VK_IMAGE_ASPECT_COLOR_BIT) atomic_fetch_add(&g_wt_rej[WT_RJ_META], 1);
+    else if (level >= im->levels) atomic_fetch_add(&g_wt_rej[WT_RJ_LEVELS], 1);
+    else {
+        ok = 1;
+        for (int z = 0; z < nz && ok; z++) { if (is3d) { if (slc[z] >= im->d) ok = 0; } else if (lay[z] >= im->layers) ok = 0; }
+        if (!ok) atomic_fetch_add(&g_wt_rej[WT_RJ_LEVELS], 1);
+        else if (pover) { ok = 0; atomic_fetch_add(&g_wt_rej[WT_RJ_DIRTY], 1); }
+        else {
+            // A region covering the whole single-level single-layer image replaces every texel: prior dirty pages inside its storage
+            // are superseded by this write (neighbour allocations sharing a host page also stamp pages of the storage).
+            int full_ov = im->levels == 1 && im->layers == 1 && im->d == 1 && level == 0 && r->xoffset == 0 && r->yoffset == 0 &&
+                          (uint32_t)r->width == lw && (uint32_t)r->height == lh;
+            if (!full_ov) {
+                // pages written since the upload outside the bytes this write (and the patches already queued for this image)
+                // replaces: an external write elsewhere (or untracked storage) -> the regular dirty path re-uploads from storage
+                uintptr_t ex[64 + WT_NZ_MAX][2]; int ne = 0;
+                for (int i = 0; i < npend; i++) { ex[ne][0] = (uintptr_t)im->pkg_mem + (uintptr_t)plo[i]; ex[ne][1] = (uintptr_t)im->pkg_mem + (uintptr_t)phi[i]; ne++; }
+                for (int z = 0; z < nz; z++) { ex[ne][0] = (uintptr_t)im->pkg_mem + (uintptr_t)lo[z]; ex[ne][1] = (uintptr_t)im->pkg_mem + (uintptr_t)hi[z]; ne++; }
+                uintptr_t first = 0;
+                size_t dn = nvn_dirty_since_except(im->pkg_span, t->mem, t->L.size, im->pkg_stamp, (const uintptr_t (*)[2])ex, ne, &first);
+                if (dn) {
+                    ok = 0; atomic_fetch_add(&g_wt_rej[WT_RJ_DIRTY], 1);
+                    static _Atomic int dnlog; if (atomic_fetch_add(&dnlog, 1) < 10) VKLOG("wt subregion: dirty reject ser=%llu %ux%u fmt=%#x region %d,%d %dx%d: dirty pages %zu first storage off %lld, npend %d, stamp %llu now %llu",
+                        (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, r->xoffset, r->yoffset, r->width, r->height, dn,
+                        (long long)((intptr_t)(first - (uintptr_t)im->pkg_mem)), npend, (unsigned long long)im->pkg_stamp, (unsigned long long)nvn_dirty_now());
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_img_mu);
+    if (!ok) return 0;
+    int np = is3d ? 1 : nz, ai = 0;
+    wt_patch_t **items = calloc((size_t)np, sizeof *items);
+    if (!items) return 0;
+    for (int i = 0; i < np; i++) {
+        size_t nb = is3d ? dst_img * (size_t)nz : dst_img;
+        wt_patch_t *q = calloc(1, sizeof *q);
+        uint8_t *buff = malloc(nb);
+        if (!q || !buff) {
+            free(q); free(buff);
+            for (int j = 0; j < ai; j++) wt_patch_drop(items[j]);
+            free(items); atomic_fetch_add(&g_wt_rej[WT_RJ_OTHER], 1); return 0;
+        }
+        q->k = k; q->serial = t->serial; q->level = (uint16_t)level; q->bpb = (uint8_t)bpb;
+        q->x = (uint32_t)r->xoffset; q->y = (uint32_t)r->yoffset; q->w = (uint32_t)r->width; q->h = (uint32_t)r->height;
+        q->row = (uint32_t)dst_row; q->data = buff;
+        if (is3d) {
+            q->layer = 0; q->z = (uint32_t)r->zoffset; q->d = (uint32_t)nz;
+            uint64_t mn = lo[0], mx = hi[0]; for (int z = 1; z < nz; z++) { if (lo[z] < mn) mn = lo[z]; if (hi[z] > mx) mx = hi[z]; }
+            q->lo = mn; q->hi = mx;
+            for (int z = 0; z < nz; z++)
+                for (size_t y = 0; y < hb; y++) memcpy(buff + (size_t)z * dst_img + y * dst_row, src + (size_t)z * img_s + y * row_s, wb);
+        } else {
+            q->layer = (uint16_t)lay[i]; q->z = 0; q->d = 1; q->lo = lo[i]; q->hi = hi[i];
+            for (size_t y = 0; y < hb; y++) memcpy(buff + y * dst_row, src + (size_t)i * img_s + y * row_s, wb);
+        }
+        items[ai++] = q;
+    }
+    // write guest storage in block-linear layout, as the regular path does: ReadTexels and any full re-upload read it
+    for (int z = 0; z < nz; z++) {
+        dm_guest_write_prepare((uint8_t *)t->mem + lo[z], (size_t)(hi[z] - lo[z]));
+        if (nvn_swizzle_region(&t->d, level, lay[z], slc[z], src + (size_t)z * img_s, row_s, x0, y0, (uint32_t)wb, (uint32_t)hb, t->mem)) {
+            for (int j = 0; j < ai; j++) wt_patch_drop(items[j]);
+            free(items); atomic_fetch_add(&g_wt_rej[WT_RJ_OTHER], 1); return 0;
+        }
+    }
+    pthread_mutex_lock(&g_wt_mu);
+    if (g_wt_queued_bytes + (size_t)total > WT_QUEUE_MAX_BYTES) {
+        pthread_mutex_unlock(&g_wt_mu);
+        for (int j = 0; j < ai; j++) wt_patch_drop(items[j]);
+        free(items); return 0;
+    }
+    for (int j = 0; j < ai; j++) { items[j]->next = NULL; if (g_wt_tail) g_wt_tail->next = items[j]; else g_wt_head = items[j]; g_wt_tail = items[j]; }
+    g_wt_queued_bytes += (size_t)total;
+    atomic_store_explicit(&g_wt_pending_n, 1, memory_order_release);
+    atomic_fetch_add(&g_wt_enqueued, (uint64_t)ai);
+    pthread_mutex_unlock(&g_wt_mu);
+    free(items);
+    return 1;
 }
 static int packaged_tex(const tex_t *t);
 static int lin_copy(vkimg_t *im, const tex_t *t, const vkfmt_t *f);
@@ -581,7 +1205,17 @@ extern uint64_t g_tex_frame;   // presents so far, for the packaged textures' la
 // last EVICT_KEEP presents go (their memory now holds another texture; one drawn again is made and filled again). Called with g_img_mu held
 enum { EVICT_KEEP = 60 };
 static uint64_t g_img_n, g_img_bytes, g_img_alloc_bytes, g_img_evicted;   // live images and their bytes, images evicted so far (vk_tex_sweep's line)
-static void img_drop(vkimg_t *im) { vk_lrz_forget(im); if (im->lin_mem) nvn_dirty_release(im->lin_mem, im->lin_len); if (im->packaged && !im->pkg_released && im->pkg_mem) nvn_dirty_release(im->pkg_mem, im->pkg_len); g_img_n--; g_img_bytes -= im->size > 0 ? (uint64_t)im->size : 0; g_img_alloc_bytes -= im->alloc_size; alias_unlink(im); vk_tex_view_drop_all(im); if (im->sub) vk_defer_free_image_sub(im->img, im->sub); else vk_defer_free_image_sz(im->img, im->mem, im->alloc_size, im->mem_type); free(im); }
+static void img_drop(vkimg_t *im) {
+#if defined(DM_OHOS)
+    if (im->size >= (4 << 20) || im->alloc_size >= (8u << 20) || im->w >= 3000) {
+        static int nd; if (nd < 120) { nd++;
+            VKLOG("r4 img_drop #%d: %ux%u fmt=%#x size=%lld alloc=%llu packaged=%d gpu_w=%d atlas_wait=%d off=%+lld frame=%llu",
+                nd, im->w, im->h, im->nvn_format, (long long)im->size, (unsigned long long)im->alloc_size, im->packaged, im->gpu_w, im->atlas_wait,
+                (long long)im->off, (unsigned long long)g_tex_frame);
+        }
+    }
+#endif
+    if (im == g_atlas_wait) g_atlas_wait = NULL; pkg_watch_drop(im); vk_lrz_forget(im); free(im->bc_src); free(im->bc_img); if (im->lin_mem) nvn_dirty_release(im->lin_mem, im->lin_len); if (im->packaged && !im->pkg_released && im->pkg_mem) nvn_dirty_release(im->pkg_mem, im->pkg_len); g_img_n--; g_img_bytes -= im->size > 0 ? (uint64_t)im->size : 0; g_img_alloc_bytes -= im->alloc_size; alias_unlink(im); vk_tex_view_drop_all(im); if (im->sub) vk_defer_free_image_sub(im->img, im->sub); else vk_defer_free_image_sz(im->img, im->mem, im->alloc_size, im->mem_type); free(im); }
 static void evict_overlaps(uint64_t pool, int64_t off, int64_t size) {
     akey ks[64]; int n = 0;
     for (uint32_t i = 0; i < g_by_key.cap && n < 64; i++) {
@@ -591,6 +1225,23 @@ static void evict_overlaps(uint64_t pool, int64_t off, int64_t size) {
     for (int j = 0; j < n; j++) { vkimg_t *o = nvn_hm_get(&g_by_key, &ks[j]); if (!o) continue; nvn_hm_del(&g_by_key, &ks[j]); img_drop(o); g_img_evicted++; }
 }
 static vkimg_t *vk_tex_(const tex_t *t);
+#if defined(DM_OHOS)
+// r4 diag: big-texture (>= 4 MB) image lifecycle / bind heartbeat
+static void r4_big_trace(const tex_t *t, vkimg_t *im, int fresh, const char *wh) {
+    if (!im || t->L.size < (4u << 20)) return;
+    uint8_t st = (uint8_t)((fresh ? 1 : 0) | (im->packaged ? 2 : 0) | (im->gpu_w ? 4 : 0) | (im->atlas_wait ? 8 : 0) | (im->zero_pending ? 16 : 0));
+    static int n; static uint64_t ncalls;
+    ncalls++;
+    if (st != im->r4_st || ncalls % 600 == 0) {
+        im->r4_st = st;
+        if (n < 240) { n++;
+            VKLOG("r4 bigtex #%d [%s]: ser=%llu %ux%u fmt=%#x fresh=%d im=%p packaged=%d gpu_w=%d atlas_wait=%d zero_pending=%d alloc=%llu frame=%llu calls=%llu state=%u",
+                n, wh, (unsigned long long)t->serial, t->d.width, t->d.height, t->d.format, fresh, (void *)im, im->packaged, im->gpu_w, im->atlas_wait,
+                (int)im->zero_pending, (unsigned long long)im->alloc_size, (unsigned long long)g_tex_frame, (unsigned long long)ncalls, (unsigned)st);
+        }
+    }
+}
+#endif
 vkimg_t *vk_tex(const tex_t *t) { extern int g_prof_on; extern uint64_t g_prof_ns[8]; struct timespec a, b; if (g_prof_on) clock_gettime(CLOCK_MONOTONIC, &a);
     vkimg_t *im = vk_tex_(t); if (g_prof_on) { clock_gettime(CLOCK_MONOTONIC, &b); g_prof_ns[1] += (uint64_t)((b.tv_sec - a.tv_sec) * 1000000000ll + (b.tv_nsec - a.tv_nsec)); } return im; }
 int vk_tex_is_live(const tex_t *t) {
@@ -648,15 +1299,19 @@ static vkimg_t *vk_tex_(const tex_t *t) {
     }
     im->used = g_tex_frame;
     pthread_mutex_unlock(&g_img_mu);
+#if defined(DM_OHOS)
+    r4_big_trace(t, im, fresh, "presub");
+#endif
     if (!vk_sub_open()) return fresh ? NULL : im;   // looked up outside a submission (present): nothing can be recorded, a new image has no contents yet
+    if (!fresh) wt_flush_key(&k);   // queued WriteTexels patches for this image: apply them on this submission's upload command buffer first
     if (t->mem && t->pool && nvn_sparse_pool(t->pool)) {
         if (!im->gpu_w && !(f->depth || f->stencil) && t->d.samples <= 1 && t->L.size > 0) {
             im->pkg_used = g_tex_frame;
-            if (!im->packaged) { im->packaged = 1; pkg_upload(im, t, f); }
+            if (!im->packaged) { im->packaged = 1; pkg_upload(im, t, f, PKG_WHY_FIRST); }
             else {
                 uint64_t sg = nvn_sparse_gen(), now = nvn_dirty_now();
                 if (sg != im->sp_gen || now != im->pkg_seen) {
-                    if (nvn_sparse_since(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size, im->sp_gen, im->pkg_stamp)) pkg_upload(im, t, f);
+                    if (nvn_sparse_since(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size, im->sp_gen, im->pkg_stamp)) pkg_upload(im, t, f, PKG_WHY_SPARSE);
                     else { im->sp_gen = sg; im->pkg_seen = now; }
                 }
             }
@@ -683,10 +1338,30 @@ static vkimg_t *vk_tex_(const tex_t *t) {
         im->pkg_used = g_tex_frame;
         if (!im->packaged) {
             // Do not clobber a shared image already populated by GPU work (e.g. CopyBufferToTexture into linear twin before sampling sRGB twin).
-            if (!im->gpu_w) { im->packaged = 1; pkg_upload(im, t, f); }
+            if (im->atlas_wait) { /* cleared placeholder awaits the fill, vk_tex_watch_pkg uploads when ready */ }
+            else if (!im->gpu_w) {
+                if (atlas_defer_on() && f->dec && t->L.size >= (8u << 20) && t->mem) {
+                    size_t good = 0;
+                    if (!pkg_atlas_units(t, &good)) {
+                        VkCommandBuffer ucb = vk_upload_cmd();
+                        vk_tex_prepare_rt(ucb, im);
+                        VkClearColorValue z = {{0, 0, 0, 0}};
+                        VkImageSubresourceRange sr = {VK_IMAGE_ASPECT_COLOR_BIT, 0, im->levels, 0, im->layers};
+                        vkCmdClearColorImage(ucb, im->img, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &sr);
+                        vk_img_barrier_all(ucb);
+                        im->atlas_wait = 1; im->atlas_age = 0; g_atlas_wait = im; g_atlas_t = *t; g_atlas_f = f;
+                        static int nl; if (nl++ < 8) VKLOG("atlas wait: ser=%llu %ux%u first use with %zu/%zu valid units: placeholder cleared, following the fill",
+                            (unsigned long long)t->serial, t->d.width, t->d.height, good, t->L.size / 15360);
+                    } else { im->packaged = 1; pkg_upload(im, t, f, PKG_WHY_FIRST); }
+                } else { im->packaged = 1; pkg_settle_wait(t, f); pkg_upload(im, t, f, PKG_WHY_FIRST); }
+            }
         } else {
             uint64_t now = nvn_dirty_now();
-            if ((!im->sparse_pkg && !im->pkg_span) || (now != im->pkg_seen && nvn_dirty_since_span(im->pkg_span, t->mem, t->L.size, im->pkg_stamp))) pkg_upload(im, t, f);   // pages written since the upload (or untracked storage)
+            int dirty = ((!im->sparse_pkg && !im->pkg_span) || (now != im->pkg_seen && nvn_dirty_since_span(im->pkg_span, t->mem, t->L.size, im->pkg_stamp)));
+            { const char *dg = getenv("DM_VK_TEXDIAG");   // diagnostic: does the re-upload check see writes to a big atlas after its upload?
+              if (dg && atoi(dg) && t->d.width >= 3000) { static uint64_t lastlog; static int n;
+                  if (n < 30 && (now - lastlog > 300000000ull)) { lastlog = now; n++; VKLOG("texdiag hold: ser=%llu %ux%u now=%llu pkg_seen=%llu pkg_stamp=%llu span=%d dirty=%d frame=%llu packaged=%d", (unsigned long long)t->serial, t->d.width, t->d.height, (unsigned long long)now, (unsigned long long)im->pkg_seen, (unsigned long long)im->pkg_stamp, im->pkg_span != NULL, dirty, (unsigned long long)g_tex_frame, im->packaged); } } }
+            if (dirty) pkg_upload(im, t, f, PKG_WHY_BIND_DIRTY);   // pages written since the upload (or untracked storage)
             im->pkg_seen = now;
         }
     } else if (fresh) {
@@ -709,6 +1384,9 @@ static vkimg_t *vk_tex_(const tex_t *t) {
 #endif
         }
     }
+#if defined(DM_OHOS)
+    r4_big_trace(t, im, fresh, "end");
+#endif
     return im;
 }
 // Packaged textures give up their write protection (nvn_dirty_release; drawn again, they are uploaded and protected again) when not drawn for PKG_IDLE presents, and the
@@ -839,6 +1517,9 @@ void vk_tex_sweep(void) {
       VKLOG("images: %llu live, %.0f MB of textures, %llu evicted | vk_mem: pool %llu MB, img_alloc %llu MB, scratch %llu MB, df_pending %llu MB",
             (unsigned long long)g_img_n, g_img_bytes / 1048576.0, (unsigned long long)g_img_evicted,
             (unsigned long long)pm, (unsigned long long)im, (unsigned long long)sm, (unsigned long long)vk_df_pending_mb()); }
+    { static uint64_t pn; if (g_pkg_n != pn) { VKLOG("pkg uploads %llu -> %llu: %.1f ms total (%llu protect %.1f ms, deswizzle %.1f ms, cmd+copy %.1f ms, hash %.1f ms, decode %.1f ms)",
+            (unsigned long long)pn, (unsigned long long)g_pkg_n, g_pkg_ns * 1e-6, (unsigned long long)g_pkg_prot_n, g_pkg_prot_ns * 1e-6, g_pkg_desw_ns * 1e-6, g_pkg_copy_ns * 1e-6, g_pkg_hash_ns * 1e-6, g_pkg_dec_ns * 1e-6); pn = g_pkg_n; } }
+    pkg_prof_report();
     if ((idle || lru) && (g_tex_frame % 3000 == 0 || lru)) VKLOG("packaged textures: %llu not drawn for %d presents and %llu least recently drawn released their write protection (%llu pages; %llu so far); %d protected runs",
                     (unsigned long long)idle, PKG_IDLE, (unsigned long long)lru, (unsigned long long)(nvn_dirty_released() - before), (unsigned long long)total, runs);
 }
@@ -872,6 +1553,29 @@ int vk_tex_cpu_rewritten(const tex_t *t) {
     mtl_tex_cpu_written(t);
     return MTL_REWRITE_UPLOADED;
 }
+// An explicit CPU write into the texture's storage (WriteTexels / packaged data) replaces what the GPU wrote there
+// before, so the image that shares this storage key gives up its GPU-written ownership right here, at exact byte
+// granularity (no host-page alignment involved: a 64x64 RGBA8 sprite misaligned in its pool counts too). Without it
+// a staging texture whose offset was a former CopyTextureToTexture destination kept gpu_w = 1; the sibling
+// NVNtexture a game populates with WriteTexels has a serial of its own, so packaged_tex() is false for the object
+// the copy uses as its source and the !im->gpu_w gate in vk_tex_ skipped nvn_ft_written: CopyTextureToTexture kept
+// copying the image's stale GPU content (another unit's limbs) onto neighbouring units. This is the Vulkan
+// backend's counterpart of nvn_mtl.m's mtl_tex_storage_cpu_written / gws_clear (GitHub issue #3876, FINAL FANTASY
+// TACTICS battle unit sprites).
+void mtl_tex_storage_cpu_written(const tex_t *t) {
+    if (!t || !t->mem || !t->L.size || !t->pool) return;
+    const vkfmt_t *f = vk_fmt(t->d.format);
+    if (!f) return;
+    akey k; memset(&k, 0, sizeof k); k.pool = (uint64_t)(uintptr_t)t->pool; k.off = t->off; k.d = t->d;
+    k.d.flags &= NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_MINIMAL_LAYOUT | (f->depth || f->stencil ? 0 : NVN_TEXTURE_FLAGS_IMAGE);
+    if (k.d.format == 0x38) k.d.format = 0x25;
+    else if (k.d.format == 0x9B) k.d.format = 0x99;
+    else if (k.d.format == 0x9C) k.d.format = 0x9A;
+    pthread_mutex_lock(&g_img_mu);
+    vkimg_t *im = nvn_hm_get(&g_by_key, &k);
+    if (im && im->gpu_w) { im->gpu_w = 0; im->pkg_seen = 0; bc_cache_reset(im); }   // the image holds GPU content now: the CPU upload must replace it (no incremental skip)
+    pthread_mutex_unlock(&g_img_mu);
+}
 // Linear textures (LINEAR) in a pool are their storage on the Switch: the CPU writes the pool memory and the GPU reads it (Metal's tex_linear makes them on the pool buffer).
 // Hades II rasterizes its glyphs on the CPU into a 1024x1216 R8 IMAGE|LINEAR atlas (pool CPU_UNCACHED|GPU_CACHED, no flush, no WriteTexels) and decodes its Bink movies
 // into linear planes: as GPU-only images of zeros all text, the title art and the movies were blank. A Vulkan image cannot be bound to the pool's memory (a dedicated
@@ -890,7 +1594,7 @@ static int lin_copy(vkimg_t *im, const tex_t *t, const vkfmt_t *f) {   // 1 = th
     if (stride % f->bpb || stride < (size_t)im->w * f->bpb || !vk_buf_at((uint64_t)(uintptr_t)t->mem, (uint64_t)stride * (im->h - 1) + (uint64_t)im->w * f->bpb, &b, &o) || o % f->bpb) return 0;
     // the GPU wrote it (a clear, a copy, a storage write): it holds that until the CPU writes its storage again, which its pages, set read-only, tell
     size_t len = stride * (im->h - 1) + (size_t)im->w * f->bpb;
-    if (im->gpu_w && !im->lin_mem) { nvn_dirty_protect(t->mem, len); im->lin_stamp = nvn_dirty_now(); im->lin_span = nvn_dirty_span(t->mem, len); im->lin_mem = t->mem; im->lin_len = len; return 1; }
+    if (im->gpu_w && !im->lin_mem) { nvn_dirty_site(7 /* NVN_SITE_TEX_LIN */); nvn_dirty_protect(t->mem, len); nvn_dirty_site(0); im->lin_stamp = nvn_dirty_now(); im->lin_span = nvn_dirty_span(t->mem, len); im->lin_mem = t->mem; im->lin_len = len; return 1; }
     if (im->gpu_w) { if (!nvn_dirty_since_span(im->lin_span, t->mem, len, im->lin_stamp)) return 1; nvn_dirty_release(im->lin_mem, im->lin_len); im->lin_mem = NULL; im->gpu_w = 0; im->lin_gen = 0; }
     VkCommandBuffer cb = vk_upload_cmd();
     if (im->lin_gen == g_up_gen) return 1;
@@ -1040,7 +1744,11 @@ VkImageView vk_tex_view(const tex_t *t, const view_t *vw, int dim, int arrayed, 
         if (ofp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) {
             fmt = fmt_override;
             swz = (VkComponentMapping){0};   // storage image views must use identity swizzle
-        }
+        } else { static int n; if (n++ < 8) VKLOG("[RED] storage image alias refused: format %d has no STORAGE_IMAGE on this device (image fmt %d, texture ID %d)", (int)fmt_override, (int)im->fmt, -1); }
+    } else if (fmt_override != VK_FORMAT_UNDEFINED && fmt_override != fmt && !as_attachment) {
+        static int n; if (n++ < 8) VKLOG("storage image alias skipped: override %d vs image fmt %d (fixed_fmt %d, texel %u/%u, storage usage %d)",
+                                          (int)fmt_override, (int)im->fmt, im->fixed_fmt, vk_fmt_texel_bytes(fmt_override), vk_fmt_texel_bytes(im->fmt),
+                                          (im->usage & VK_IMAGE_USAGE_STORAGE_BIT) ? 1 : 0);
     }
 #endif
     if (im->fixed_fmt && fmt != im->fmt && fmt != srgb_twin(im->fmt)) { fmt = im->fmt; static int n; if (n++ < 8) VKLOG("[RED] view format %d of a format-listed image (%d, DM_VK_UBWC): the image's own used", f->vk, im->fmt); }

@@ -33,10 +33,17 @@ int nvn_dirty_since(const void *addr, size_t len, uint64_t stamp); // Covered pa
 const void *nvn_dirty_span(const void *addr, size_t len);          // The tracked range holding the span (a handle to keep; NULL = untracked)
 int nvn_dirty_since_cached(const void **span, const void *addr, size_t len, uint64_t stamp);   // nvn_dirty_since keeping the last range found in *span
 int nvn_dirty_since_span(const void *span, const void *addr, size_t len, uint64_t stamp);   // nvn_dirty_since through a kept handle (rechecked, scanned again only if it no longer holds the span)
+// Batched: blocks of blk bytes over [addr, addr+len), bits[b>>3] bit (b&7) set where written since stamp. 0 = no single range covers it all (caller falls back)
+int nvn_dirty_blocks(const void *span, const void *addr, size_t len, size_t blk, uint64_t stamp, uint8_t *bits);
 // Pages of [addr, addr+len) written after the stamp that hold no byte of the ranges ex[0..nex) (a host write the caller accounts for): how many, the first one's address in *first
 // (when not NULL); SIZE_MAX when the span is untracked
 size_t nvn_dirty_since_except(const void *span, const void *addr, size_t len, uint64_t stamp, const uintptr_t (*ex)[2], int nex, uintptr_t *first);
 void nvn_dirty_stats(uint64_t *faults, uint64_t *preps);           // Cumulative: number of page faults triggered by game writes, number of pages unprotected before host writes
+// P1.4 attribution diagnostics: call-site tag for the protect calls that follow on this thread (0 = other), and a log line with the top faulting ranges and the protect totals per site
+enum { NVN_SITE_OTHER = 0, NVN_SITE_POOL_ENSURE, NVN_SITE_POOL_SYNC_FULL, NVN_SITE_POOL_HOT, NVN_SITE_POOL_COLD, NVN_SITE_COPYBACK, NVN_SITE_TEX_PKG, NVN_SITE_TEX_LIN,
+       NVN_SITE_FT_ADD, NVN_SITE_FT_HOTCHG, NVN_SITE_FT_WRITTEN, NVN_SITE_FT_POLL };
+void nvn_dirty_site(int site);
+void nvn_dirty_report(void);
 void nvn_dirty_mp_stats(uint64_t *calls, uint64_t *pages, uint64_t *ns);   // Cumulative: this module's mprotect call count, pages covered, time spent
 void nvn_dirty_describe(const void *addr, const void *span, char *out, size_t n);   // Diagnostic: every live range over the host page at addr (state, generation, registration; span = the caller's kept range) and the kernel's protection of it
 void nvn_dirty_slot_stats(int *live, int *used_slots, uint64_t *adds_total); // Currently live slots, slot table high-water mark, total number of registrations

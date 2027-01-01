@@ -21,7 +21,8 @@ export struct HeroSpotlight {
     iconPath: '',
     kept: false,
     stale: false,
-    perf: null
+    perf: null,
+    lastLaunch: 0
   };
   @Prop compact: boolean = false;
   @Prop portrait: boolean = false;

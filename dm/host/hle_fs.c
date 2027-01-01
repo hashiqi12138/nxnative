@@ -2058,10 +2058,15 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
     return RES_OK;
 }
 // sz bytes of fd at pos into the guest's buf (prepared by the caller); *got_out: how many came before the end of the file
+static int fs_no_bounce(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_FS_NOBOUNCE"); v = e && atoi(e) != 0; } return v; }   // A/B：=1 走旧路径（短读时只重 prepare 继续 pread，不用 bounce buffer）
 static Result read_at(int fd, int64_t pos, void *buf, size_t sz, size_t *got_out, int *reprep) {
-    size_t got = 0;
+    size_t got = 0; int iters = 0; int64_t t0 = 0, tn = 0;   // DM_NVN_ATLAS_DIAG=1: time the big reads (the atlas fill worker sits in this loop for a minute before the world map fills)
+    if (sz >= (1u << 20)) { static int tv = -1; if (tv < 0) { const char *e = getenv("DM_NVN_ATLAS_DIAG"); tv = e && atoi(e); } if (tv) { t0 = (int64_t)now_ns(); tn = t0; LOG("fs read_at begin: fd=%d pos=%lld sz=%zu buf=%p", fd, (long long)pos, sz, buf); } }
     while (got < sz) {
-        ssize_t r = pread(fd, (uint8_t *)buf + got, sz - got, pos + got);
+        size_t want = sz - got;
+        ssize_t r = pread(fd, (uint8_t *)buf + got, want, pos + got);
+        iters++;
+        if (t0) { int64_t tnn = (int64_t)now_ns(); if (tnn - tn >= 1000000000ll) { tn = tnn; LOG("fs read_at live: fd=%d pos=%lld sz=%zu got=%zu iters=%d r=%zd errno=%d el=%.1fs", fd, (long long)pos, sz, got, iters, r, errno, (tnn - t0) / 1e9); } }
         if (r < 0) { if (errno == EINTR) continue;
             // The graphics layer write-protects tracked pages again after each upload (nvn_dirty.c), so a page made writable above can be read-only again by the time pread
             // writes it: a plain write would fault into the tracker's handler, a system call gets EFAULT. Prepare the rest again (unprotect, mark dirty) and read on. Monster Train 2
@@ -2077,7 +2082,48 @@ static Result read_at(int fd, int64_t pos, void *buf, size_t sz, size_t *got_out
             return err_res("pread", "fd"); }
         if (r == 0) break;
         got += r;
+        if (!fs_no_bounce() && (size_t)r < want && want - (size_t)r >= 4096 && got < sz) {   // short count with real work left: not the normal tail of the file
+            // DM_FS_NOBOUNCE=1 时此块跳过：短读后和旧版一样直接 while 继续 pread（打印一次提示）
+            // 0.8.9 on the phone: a destination page the tracker protected again after dm_guest_write_prepare above does not fail the pread
+            // (EFAULT) as on the Mac; the kernel copies what it can up to the read-only page and returns that short count, and the next call
+            // starts at the same page. Seen as 1 byte per call: fd=28 (9.8 MB world map atlas) took 5,764,202 preads and 51.6 s with the
+            // worker at 100% of a core. Read the rest through a host bounce buffer (never tracked) and copy it in: prepare right before each
+            // copy releases any tracked page protected again meanwhile, and a copy that does run into one faults into the tracker's handler
+            // (a plain CPU write) instead of failing silently.
+            static _Atomic int once; if (!once++) { char d[400]; extern void nvn_dirty_describe(const void *addr, const void *span, char *out, size_t n); nvn_dirty_describe((uint8_t *)buf + got, NULL, d, sizeof d); LOG("[fs] read_at fd=%d +%zu/%zu: short pread r=%zd with %zu left: bounce buffer for the rest; %s", fd, got, sz, r, sz - got, d); }
+            size_t chunk = 1u << 20;
+            uint8_t *tmp = malloc(chunk);
+            if (tmp) {
+                while (got < sz) {
+                    size_t n = sz - got < chunk ? sz - got : chunk;
+                    ssize_t rr = pread(fd, tmp, n, pos + got);
+                    iters++;
+                    if (rr < 0) { if (errno == EINTR) continue; int e = errno; free(tmp); errno = e; return err_res("pread", "fd"); }
+                    if (rr == 0) break;
+                    dm_guest_write_prepare((uint8_t *)buf + got, (size_t)rr);
+                    memcpy((uint8_t *)buf + got, tmp, (size_t)rr);
+                    got += (size_t)rr;
+                }
+                free(tmp);
+                break;
+            }
+        }
     }
+    if (sz >= (8u << 20) && buf && got == sz) {   // diagnostic: does the buffer the game received hold the full block-row units (same measure as gfx_vk_tex's atlas bc7)?
+        enum { UNIT = 15360 };
+        const uint8_t *p = (const uint8_t *)buf; size_t units = sz / UNIT, valid = 0, first_bad = units;
+        char bad[700]; int bo = 0, bn = 0;
+        uint64_t h = 1469598103934665603ull;
+        for (size_t i = 0; i < units; i++) {
+            const uint8_t *u = p + i * UNIT; uint32_t nv = 0;
+            for (size_t k = 0; k + 16 <= UNIT; k += 16) { if (u[k]) nv++; uint64_t a, b; memcpy(&a, u + k, 8); memcpy(&b, u + k + 8, 8); h = (h ^ a) * 1099511628211ull; h = (h ^ b) * 1099511628211ull; }
+            if (nv * 100 >= 960 * 90) valid++;
+            else { if (first_bad == units) first_bad = i; if (bn < 24) { bo += snprintf(bad + bo, sizeof bad - (size_t)bo, " %zu:%u", i, nv); bn++; } }
+        }
+        LOG("fs read_at big buf units: fd=%d sz=%zu units=%zu valid=%zu first_bad=%zu bad=[%s%s] hash=%016llx",
+            fd, sz, units, valid, first_bad == units ? units : first_bad, bad, bn >= 24 ? " ..." : "", (unsigned long long)h);
+    }
+    if (t0) LOG("fs read_at end: fd=%d pos=%lld sz=%zu got=%zu iters=%d el=%.2fs", fd, (long long)pos, sz, got, iters, ((int64_t)now_ns() - t0) / 1e9);
     *got_out = got; return RES_OK;
 }
 // sz bytes at off of a virtualized ARD archive: its segments, and zeros between them

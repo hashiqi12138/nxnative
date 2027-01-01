@@ -23,6 +23,15 @@ import { loadControllerConfig, listManagedDevices, countGamepads, ControllerConf
 import { preferences } from '@kit.ArkData';
 import { PREF_SOURCE, normalizeSource } from './RemoteLibrary';
 import {
+  SYS_LANG_OPTIONS,
+  SYS_LANG_DEFAULT,
+  SYS_LANG_KEY,
+  SysLangOption,
+  isSysLang,
+  sysLangLabel,
+  applySysLangToAllGames
+} from '../common/SysLang';
+import {
   BuildInfo,
   LocalReportEntry,
   PREF_DIAG_RELAY,
@@ -74,6 +83,8 @@ export struct SettingsPage {
   @State fpsDefaultVisible: boolean = true;
   @State aspectMode: string = 'stretch';
   @State opMode: string = 'auto';
+  /** 系统语言: the Switch language code written to every game's env.txt as DM_LANG. */
+  @State sysLang: string = SYS_LANG_DEFAULT;
   /** Bytes on disk; -1 when unavailable/unmeasured. */
   @State gamesBytes: number = -1;
   @State gamesMeasuring: boolean = false;
@@ -263,6 +274,8 @@ export struct SettingsPage {
       const fv = lib.getSync('fpsVisible', true) as boolean;
       const ar = lib.getSync('aspectMode', 'stretch') as string;
       const om = lib.getSync('opMode', 'auto') as string;
+      const sl = lib.getSync(SYS_LANG_KEY, SYS_LANG_DEFAULT) as string;
+      if (typeof sl === 'string' && isSysLang(sl)) this.sysLang = sl;
       if (typeof av === 'number') this.audioVolume = Math.max(0, Math.min(100, av));
       if (typeof am === 'boolean') this.audioMuted = am;
       if (typeof fv === 'boolean') this.fpsDefaultVisible = fv;
@@ -421,6 +434,26 @@ export struct SettingsPage {
       lib.putSync('opMode', mode);
       lib.flush();
     }).catch(() => {});
+  }
+
+  /**
+   * 系统语言: persist the choice, then rewrite DM_LANG in every installed game's env.txt right away.
+   * The next time a game starts, front_ohos.c reads the env.txt and answers GetDesiredLanguage from it.
+   */
+  private async saveSysLang(value: string): Promise<void> {
+    if (!isSysLang(value)) return;
+    this.sysLang = value;
+    const ctx = this.getUIContext().getHostContext();
+    if (!ctx) return;
+    try {
+      const lib = await preferences.getPreferences(ctx, PREF_LIBRARY);
+      lib.putSync(SYS_LANG_KEY, value);
+      await lib.flush();
+      const n: number = applySysLangToAllGames(ctx.filesDir, value);
+      this.showToast(`系统语言：${sysLangLabel(value)} · 已写入 ${n} 个游戏`);
+    } catch (e) {
+      this.showToast('保存系统语言失败：' + (e instanceof Error ? e.message : JSON.stringify(e)));
+    }
   }
 
   /**
@@ -902,6 +935,43 @@ export struct SettingsPage {
                 .onClick(() => this.saveOpMode('auto'))
             }
             .width('100%')
+          }
+          .width('100%')
+          .padding({ top: Space.s2, bottom: Space.s2 })
+
+          // ---- 系统语言: DM_LANG in every installed game's env.txt ----
+          Column({ space: Space.s2 }) {
+            Row() {
+              Text('系统语言')
+                .fontSize(Font.label)
+                .fontColor(TextToken.secondary)
+                .layoutWeight(1)
+              Text(sysLangLabel(this.sysLang))
+                .fontSize(Font.caption)
+                .fontColor(TextToken.secondary)
+            }
+            .width('100%')
+            // Wraps: eight chips do not fit in one row on a narrow (portrait) screen.
+            Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.Start }) {
+              ForEach(SYS_LANG_OPTIONS, (opt: SysLangOption) => {
+                Button(opt.label)
+                  .height(34)
+                  .fontSize(Font.caption)
+                  .fontWeight(this.sysLang === opt.value ? FontWeight.Bold : FontWeight.Regular)
+                  .fontColor(this.sysLang === opt.value ? '#05070B' : TextToken.secondary)
+                  .backgroundColor(this.sysLang === opt.value ? '#F8FAFC' : 'rgba(255,255,255,0.06)')
+                  .borderRadius(Radius.full)
+                  .padding({ left: Space.s4, right: Space.s4 })
+                  .margin({ right: Space.s2, bottom: Space.s2 })
+                  .onClick(() => { this.saveSysLang(opt.value); })
+              }, (opt: SysLangOption) => opt.value)
+            }
+            .width('100%')
+            Text('切换后立即写入所有已装游戏的 env.txt（DM_LANG），重进游戏生效；游戏缺少该语言文本时会自动回退英文。')
+              .fontSize(Font.caption)
+              .fontColor(TextToken.tertiary)
+              .width('100%')
+              .textAlign(TextAlign.Start)
           }
           .width('100%')
           .padding({ top: Space.s2, bottom: Space.s2 })

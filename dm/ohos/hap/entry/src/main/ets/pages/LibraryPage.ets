@@ -4,7 +4,8 @@
  * Features dynamic blurred/hue ambient backdrop, frosted TopBar (游戏库 / 下载库 / 图库),
  * post-crash recovery banner (CrashRecoveryCard), Landscape Hero Focus Stage with direct
  * "启动游戏" + "详情" CTAs, compact 4-column vertical Grid (preserving scripts/nxctl.py
- * vertical swipe discovery), lastExitedTitle focus restoration, and split-pane GameDetailSheet.
+ * vertical swipe discovery), recent-launch-first order (the leftmost card is the last launched game,
+ * focused by default on entry), and split-pane GameDetailSheet.
  */
 
 import dmhost from 'libdmhost.so';
@@ -37,6 +38,7 @@ import { ReportSheet } from '../components/ReportSheet';
 import { listCheatFiles, importCheatWithPicker } from '../common/CheatFiles';
 import { OnboardingWizard } from '../components/OnboardingWizard';
 import { badgesFor } from '../components/GameBadges';
+import { applySysLangToGame, readSysLangSync } from '../common/SysLang';
 
 interface Cell {
   isAdd: boolean;
@@ -109,7 +111,7 @@ struct LibraryPage {
   @State updateModalOpen: boolean = false;
 
   aboutToAppear(): void {
-    this.reload();
+    this.reload(true);
     this.checkPendingCrash();
     this.checkOnboarding();
     this.checkAppUpdate();
@@ -180,7 +182,12 @@ struct LibraryPage {
     }
   }
 
-  private reload(): void {
+  /**
+   * Re-read the library. resetFocus is true when the page is entered: listGames() orders the games most recently
+   * launched first, so focusing index 0 lands on the leftmost card — the game started last. Later reloads (delete,
+   * lock, size fill-in, downloads, import) keep the current focus, clamped to the new list.
+   */
+  private reload(resetFocus: boolean = false): void {
     const ctx = this.getUIContext().getHostContext();
     const files: string = ctx?.filesDir ?? '';
     const t0: number = Date.now();
@@ -195,17 +202,10 @@ struct LibraryPage {
     const ms: number = Date.now() - t0;
     console.info(`library: ${this.games.length} game(s) in ${ms} ms`);
 
-    // Restore focus to the game just exited via ExitFlow; on fresh launch, spotlight the first game with a real parsed icon.jpg!
-    const lastExited: string | undefined = AppStorage.get<string>(KEY_LAST_EXITED_TITLE);
-    if (lastExited !== undefined && lastExited.length > 0) {
-      const hitIdx: number = this.games.findIndex((g: GameEntry): boolean => g.titleId === lastExited);
-      if (hitIdx >= 0) this.focusIndex = hitIdx;
+    if (resetFocus) {
+      this.focusIndex = 0;
       AppStorage.setOrCreate<string>(KEY_LAST_EXITED_TITLE, '');
-    } else if (this.focusIndex === 0 && this.games.length > 0 && this.games[0].iconPath.length === 0) {
-      const artIdx: number = this.games.findIndex((g: GameEntry): boolean => g.iconPath.length > 0);
-      if (artIdx >= 0) this.focusIndex = artIdx;
     }
-
     if (this.games.length === 0) this.focusIndex = 0;
     else if (this.focusIndex >= this.games.length) this.focusIndex = this.games.length - 1;
     this.loading = false;
@@ -413,6 +413,9 @@ struct LibraryPage {
       });
       writeStamp(dst, info.stamp);
       writeMeta(dst, info.stamp, readPackName(dst), ImportStatus.doneBytes, true, '', readPackNameZh(dst));
+      // 系统语言: a freshly imported game gets the current language in its env.txt right away.
+      const langCtx = this.getUIContext().getHostContext();
+      if (langCtx) applySysLangToGame(dst, readSysLangSync(langCtx));
       ImportStatus.finish();
       this.stopImportTimer();
       this.importPct = 100;

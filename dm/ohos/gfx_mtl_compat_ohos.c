@@ -179,24 +179,34 @@ void dm_gfx_memtrim(void) { }
 void mtl_set_samp_pool_n(int n) { (void)n; }
 void mtl_tex_pin(uint64_t serial) { (void)serial; }
 void mtl_tex_unpin(uint64_t serial) { (void)serial; }
-void mtl_reg_image(int id, const tex_t *t, const view_t *v) { (void)id; (void)t; (void)v; }
+// NVN image handles are texture-pool indices (nvnDeviceGetImageHandle returns the id as-is, hle_nvn.c BindImage stores it),
+// so a RegisterImage registration must land in the same ID table the descriptor path looks up. As a no-op, every texture the
+// game registered only as an image was unknown to vk_tex_by_id and its storage-image slots got the dummy view: the draws ran
+// and their OpImageWrite stores went nowhere. FINAL FANTASY TACTICS - The Ivalice Chronicles composites its whole UI that way,
+// in attachment-less passes that write the window texture through image slots only, so the window stayed black (2026-12-28).
+// The Vulkan image carries STORAGE usage for every colour format anyway (gfx_vk_tex.c img_new), so unlike the Metal path the
+// IMAGE flag is not forced into the storage key: the image must stay the same vkimg_t the present path looks up.
+void mtl_reg_image(int id, const tex_t *t, const view_t *v) { mtl_reg_tex(id, t, v); }
 void mtl_tex_gpu_written(const tex_t *t) { (void)t; }
 void mtl_tex_linear_cpu_written(const tex_t *t) { (void)t; }
 void mtl_prog_unpin(prog_t *p) { (void)p; }
 // the queue rebinds the record to this job-owned copy (nvn_queue.inc); without the struct copy replay sees a zeroed prog_t and skips every draw. Vulkan resolves shaders by key, so no Metal library pinning
-void mtl_prog_snapshot(prog_t *copy, const prog_t *source) { *copy = *source; }
-// Streaming submissions (upstream nvn_queue.inc nvn_queue_submit): the Metal backend publishes a job before its remaining recording
-// is copied, so the worker replays closed nodes while the game thread still records. The Vulkan replay fills one command buffer per
-// submission serially, so streaming stays off and the job is enqueued when recording ends - the path this port already uses.
-int mtl_sub_stream_on(void) { return 0; }
+void mtl_prog_snapshot(prog_t *copy, const prog_t *source) { *copy = *source; }// Streaming submissions (upstream nvn_queue.inc nvn_queue_submit): the job is published before its remaining recording is copied, so
+// the worker replays closed nodes while the game thread still records. 0.8.9 keeps streaming off for the Vulkan replay (it fills one
+// command buffer per submission serially) and coalesces consecutive jobs instead; DM_NVN_SUB_STREAM=1 re-enables our r8fix switch
+// (in a heavy battle the guest's nvnQueueSubmitCommands waited on g_sub_mu ~12 ms) for A/B against that path.
+int mtl_sub_stream_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DM_NVN_SUB_STREAM"); v = e && atoi(e); }
+    return v;
+}
 extern int vk_sub_can_coalesce(int has_write);
 extern void vk_sub_coalesce_step(void);
 int mtl_sub_can_coalesce(int has_write) { return vk_sub_can_coalesce(has_write); }
 void mtl_sub_coalesce_step(int sync_barrier, int ub_changed, int queue_switch) {
     (void)sync_barrier; (void)ub_changed; (void)queue_switch;
     vk_sub_coalesce_step();
-}
-uint64_t mtl_reg_gen_now(void) { return 0; }
+}uint64_t mtl_reg_gen_now(void) { return 0; }
 void mtl_sub_set_reg_gen(uint64_t rg) { (void)rg; }
 extern int vk_cs_sb_masks(uint64_t serial, uint32_t *ro, uint32_t *wr);
 void mtl_cs_sb_masks(uint64_t serial, uint32_t *ro, uint32_t *wr) {

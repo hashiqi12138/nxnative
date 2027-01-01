@@ -453,20 +453,26 @@ static uint64_t g_gmem_ver = 1;
 static int g_shadow_pools;
 static uint32_t vk_pool_mem_type(uint32_t bits, int *coherent_out) {
 #if defined(DM_OHOS)
+    // Off unless DM_VK_POOL_CACHED=1 asks for it; 0.8.9 preferred a HOST_CACHED type for the pools. The default was turned off while looking for FFT's title
+    // flicker (one frame in three black, Maleoon 935) and stayed off: that flicker's cause was vk_pool_ensure's stamp (zfix-stamp), not the memory type
+    // (cached and coherent flickered alike before it), so restoring the 0.8.9 default takes an A/B on that device, nothing more. The log lines name the
+    // type each pool got
     static int cached = -1;
-    if (cached < 0) { const char *e = getenv("DM_VK_POOL_CACHED"); cached = !(e && !atoi(e)); }
+    if (cached < 0) { const char *e = getenv("DM_VK_POOL_CACHED"); cached = e && atoi(e); }
     if (cached) {
         uint32_t mt = vk_mem_type(bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0);
         if (mt == UINT32_MAX)
             mt = vk_mem_type(bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 0);
         if (mt != UINT32_MAX) {
             if (coherent_out) *coherent_out = (V.mem.memoryTypes[mt].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+            { static int n; if (n++ < 2) VKLOG("pool memory: type %u flags %#x (cached 1)", mt, V.mem.memoryTypes[mt].propertyFlags); }
             return mt;
         }
     }
 #endif
     uint32_t mt = vk_mem_type(bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
     if (coherent_out) *coherent_out = 1;
+    { static int n; if (n++ < 2) VKLOG("pool memory: type %u flags %#x (coherent, not cached)", mt, V.mem.memoryTypes[mt].propertyFlags); }
     return mt;
 }
 static VkMappedMemoryRange vk_pool_mmr(const vkpool_t *p, VkDeviceSize off, VkDeviceSize len) {
@@ -498,6 +504,10 @@ void vk_pool_ensure(vkpool_t *p) {
             p->gpu = vkGetBufferDeviceAddress(V.dev, &bdai);
         }
         uint8_t *lo = (uint8_t *)(uintptr_t)p->lo;
+        // zfix-stamp: the stamp covers only before protect+memcpy. Taking it after the copy lost any guest write that
+        // faulted in while the 64 MB copy ran (gen <= stamp0): its page stayed writable, every later sync skipped it as
+        // clean and the GPU kept the pre-write bytes (FFT title: one of the three frame slots stale for the whole run).
+        uint64_t st0 = nvn_dirty_now();
         p->span = nvn_dirty_span(lo, size);
         if (p->span) nvn_dirty_protect(lo, size);
         memcpy(m, lo, size);
@@ -509,7 +519,7 @@ void vk_pool_ensure(vkpool_t *p) {
             vkFlushMappedMemoryRanges(V.dev, 1, &mr);
         }
         p->synced = 1;
-        p->stamp0 = p->stamp = nvn_dirty_now();
+        p->stamp0 = p->stamp = st0;
         p->shadow = m;
         __atomic_store_n(&g_shadow_pools, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&p->buf, buf, __ATOMIC_RELEASE);
@@ -631,6 +641,11 @@ int vk_buf_at(uint64_t addr, uint64_t len, VkBuffer *buf, VkDeviceSize *off) {
     if (!p) return 0;
     vk_pool_ensure(p);
     *buf = p->buf; *off = addr - p->lo; return 1;
+}
+// DM_VK_VDUMP (gfx_vk_exec.c vdump): the host mapping of the GPU copy of a pool range; 0 when it is no copied pool range, 1 coherent, 2 not
+int vk_pool_shadow_at(uint64_t addr, uint64_t len, const uint8_t **shadow, VkDeviceSize *off) {
+    vkpool_t *p = vk_pool_of(addr, len ? len : 1); if (!p || !p->shadow) return 0;
+    *shadow = p->shadow; *off = addr - p->lo; return p->coherent ? 1 : 2;
 }
 int mtl_addr(uint64_t addr, uint64_t len, void **buf, uint64_t *off) {
     vkpool_t *p = vk_pool_of(addr, len ? len : 1);
@@ -1067,9 +1082,8 @@ static uint64_t g_sync_skip;
 static uint64_t g_last_gw_fence;
 static int dm_staged_sync_on(void) {
 #if defined(DM_OHOS)
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("DM_VK_STAGED_SYNC"); on = !(e && !atoi(e)); }
-    return on;
+    // read at every submission (zdiag2): a DM_CTL "env" line switches the two paths while the game runs (the memcpy path waits for the GPU, the staged one does not)
+    const char *e = getenv("DM_VK_STAGED_SYNC"); return !(e && !atoi(e));
 #else
     return 0;
 #endif
@@ -1080,10 +1094,14 @@ static void vk_pools_sync_(VkCommandBuffer cb) {
     enum { BLK = 64 << 10 };
     struct timespec st0, st1; clock_gettime(CLOCK_MONOTONIC, &st0);
     pthread_rwlock_rdlock(&g_pool_mu);
-    static int use_cmp = -1;
-    if (use_cmp < 0) { const char *e = getenv("DM_VK_HOT_CMP"); use_cmp = !(e && !atoi(e)); }
-    static int cool_after = -1;
-    if (cool_after < 0) { const char *e = getenv("DM_VK_HOT_COOL"); cool_after = e ? atoi(e) : 200; }
+    // DM_VK_HOT, DM_VK_HOT_CMP, DM_VK_HOT_COOL: read at every sync (zdiag2), so DM_CTL "env" lines turn the hot pages, their content compare and their cooling off
+    // and on while the game runs (the defaults are the ones there were)
+    int use_cmp, cool_after, use_hot;
+    { const char *e = getenv("DM_VK_HOT_CMP"); use_cmp = !(e && !atoi(e)); }
+    { const char *e = getenv("DM_VK_HOT_COOL"); cool_after = e ? atoi(e) : 200; }
+    { const char *e = getenv("DM_VK_HOT"); use_hot = !(e && !atoi(e)); }
+    // DM_VK_PAGE_LOG=<address, hex> (live, zdiag2): what every sync decides for the 4 KB page holding that address
+    uint64_t pg_log = 0; { const char *e = getenv("DM_VK_PAGE_LOG"); if (e && *e) pg_log = strtoull(e, NULL, 16); }
     for (int i = 0; i < g_npool; i++) {
         vkpool_t *p = POOL_AT(i); if (!p->shadow) continue;
         uint8_t *lo = (uint8_t *)(uintptr_t)p->lo; uint64_t size = p->hi - p->lo, st = nvn_dirty_now();
@@ -1105,8 +1123,6 @@ static void vk_pools_sync_(VkCommandBuffer cb) {
             continue; }
         // judged against the sync before the last: a write whose fault took its generation before the last sync's stamp but stored it after that sync looked
         // at its block would otherwise never count (its page is writable from then on, and clean by every later stamp). A dirty block is copied twice
-        static int use_hot = -1;
-        if (use_hot < 0) { const char *e = getenv("DM_VK_HOT"); use_hot = !(e && !atoi(e)); }
         enum { PG = 4096 };
         uint64_t nblk = (size + BLK - 1) / BLK, npg = (size + PG - 1) / PG;
         if (use_hot && !p->hot) {
@@ -1121,13 +1137,19 @@ static void vk_pools_sync_(VkCommandBuffer cb) {
             uint32_t bi = (uint32_t)(off / BLK);
             int blk_has_hot = use_hot && p->hot_cnt && p->hot_cnt[bi] != 0;
             uint64_t since = (p->cb_stamp && p->cb_stamp[bi] > p->stamp0) ? p->cb_stamp[bi] : p->stamp0;
-            if (!blk_has_hot && !nvn_dirty_since_span(p->span, lo + off, n, since)) continue;
+            uint64_t plo = (uint64_t)(uintptr_t)lo;
+            if (!blk_has_hot && !nvn_dirty_since_span(p->span, lo + off, n, since)) {
+                if (pg_log >= plo + off && pg_log < plo + off + n) VKLOG("page log %#llx: sync %u: its block %u was not written since %llu and has no hot page: not looked at", (unsigned long long)pg_log, p->sync_n, bi, (unsigned long long)since);
+                continue; }
             for (uint64_t pg = 0; pg < n; pg += PG) {
                 uint64_t pn = n - pg < PG ? n - pg : PG;
                 uint64_t po = off + pg;
                 uint32_t pi = (uint32_t)(po / PG);
                 int is_hot = use_hot && p->hot && p->hot[pi] >= 2;
-                if (!is_hot && !nvn_dirty_since_span(p->span, lo + po, pn, since)) continue;
+                int in_pg = pg_log >= plo + po && pg_log < plo + po + pn;
+                if (!is_hot && !nvn_dirty_since_span(p->span, lo + po, pn, since)) {
+                    if (in_pg) VKLOG("page log %#llx: sync %u: not hot (%u), not written since %llu: skipped", (unsigned long long)pg_log, p->sync_n, p->hot ? p->hot[pi] : 0, (unsigned long long)since);
+                    continue; }
                 if (use_hot && p->hot && p->hot_cnt) {
                     if (is_hot) {
                         const uint8_t *ref = (p->hot_ref && p->hot_ref[pi]) ? p->hot_ref[pi] : (p->shadow + po);
@@ -1139,6 +1161,7 @@ static void vk_pools_sync_(VkCommandBuffer cb) {
                                 if (p->hot_cnt[bi]) p->hot_cnt[bi]--;
                                 nvn_dirty_protect(lo + po, pn);
                             }
+                            if (in_pg) VKLOG("page log %#llx: sync %u: hot %u, same as its reference: skipped%s", (unsigned long long)pg_log, p->sync_n, (unsigned)p->hot[pi], p->hot[pi] == 1 ? " (cooled and protected)" : "");
                             continue;
                         }
                         p->hot[pi] = 2;
@@ -1171,6 +1194,7 @@ static void vk_pools_sync_(VkCommandBuffer cb) {
                     memcpy(p->shadow + po, lo + po, pn);
                 }
                 g_sync_bytes += pn;
+                if (in_pg) VKLOG("page log %#llx: sync %u: copied (%s); hot now %u", (unsigned long long)pg_log, p->sync_n, staged ? "staged, through the upload buffer" : "memcpy into the shadow", p->hot ? (unsigned)p->hot[pi] : 0);
                 if (!staged && !p->coherent) {
                     if (rhi && po == rhi) { rhi = po + pn; }
                     else {

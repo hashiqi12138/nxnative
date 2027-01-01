@@ -11,6 +11,9 @@
 #include <mach/mach_time.h>
 #include <mach/mach.h>
 #include <sched.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <ucontext.h>
 
 // Order of page state and mprotect: the side changing protection first sets the state to BUSY and sets the final state only after mprotect has landed; other threads wait when they see BUSY.
 //   set read-only: NONE -> BUSY -> mprotect(read-only) -> PROT; unprotect: PROT -> BUSY -> mprotect(writable) -> NONE.
@@ -35,7 +38,7 @@ enum { BLK_SHIFT = 10, BLK = 1 << BLK_SHIFT, NBLK = 256, MAX_RANGE = BLK * NBLK 
 // pins: the lock-free readers (the fault hook, the host pre-write hook, the dirty checks, describe) pin a slot before they read its fields past base and end, and add_range rewrites a
 // retired slot for the next pool only once none holds it (pin). base and end are read before the pin, to pass over slots that cannot hold the address, so they are atomic
 enum { WATCH_SPARSE = 1u << 0, WATCH_SHADOW = 1u << 1 };
-typedef struct { _Atomic uintptr_t base, end; uintptr_t mem; _Atomic uint8_t *state; _Atomic uint64_t *gen; _Atomic(_Atomic uint8_t *) watch; size_t cap; _Atomic int live, pins; _Atomic uint64_t born, max_gen, rgen; int shared_n; int big_idx; size_t prot_lo, prot_hi; uint64_t visit_gen; } range_t;   // watch: per-page watch bitmask (WATCH_SPARSE / WATCH_SHADOW); max_gen: highest page generation stamped in this range; rgen: this range's own change/lifetime counter (nvn_dirty_span_gen); shared_n/big_idx/prot_lo/prot_hi/visit_gen: under g_slot_mu
+typedef struct { _Atomic uintptr_t base, end; uintptr_t mem; _Atomic uint8_t *state; _Atomic uint64_t *gen; _Atomic(_Atomic uint8_t *) watch; size_t cap; _Atomic int live, pins; _Atomic uint64_t born, max_gen, rgen; _Atomic uint64_t faults, prot_pg; _Atomic uint32_t psite[16]; int shared_n; int big_idx; size_t prot_lo, prot_hi; uint64_t visit_gen; } range_t;   // watch: per-page watch bitmask (WATCH_SPARSE / WATCH_SHADOW); max_gen: highest page generation stamped in this range; rgen: this range's own change/lifetime counter (nvn_dirty_span_gen); shared_n/big_idx/prot_lo/prot_hi/visit_gen: under g_slot_mu
 static inline uintptr_t rb(range_t *r) { return atomic_load_explicit(&r->base, memory_order_relaxed); }
 static inline uintptr_t re(range_t *r) { return atomic_load_explicit(&r->end, memory_order_relaxed); }
 static _Atomic(range_t *) g_blk[NBLK];
@@ -156,6 +159,12 @@ static uintptr_t g_pg, g_shift;
 static _Atomic uint64_t g_now = 1;
 static _Atomic uint64_t g_touches;   // nvn_dirty_touch calls, folded into every range's nvn_dirty_span_gen
 static _Atomic uint64_t g_faults, g_preps;
+// P1.4 attribution diagnostics (counters only, no behaviour change): which ranges take the write-protection faults, and how many pages each protect call site protects
+enum { SITE_OTHER = 0, SITE_POOL_ENSURE, SITE_POOL_SYNC_FULL, SITE_POOL_HOT, SITE_POOL_COLD, SITE_COPYBACK, SITE_TEX_PKG, SITE_TEX_LIN, SITE_FT_ADD, SITE_FT_HOTCHG, SITE_FT_WRITTEN, SITE_FT_POLL, NSITE };
+static const char *const g_site_name[NSITE] = { "other", "ensure", "full", "hot", "cold", "copyback", "pkg", "lin", "ft_add", "ft_hotchg", "ft_written", "ft_poll" };
+static __thread int t_site;
+static _Atomic uint64_t g_site_pg[NSITE], g_site_calls[NSITE];
+void nvn_dirty_site(int site) { t_site = site; }
 static _Atomic uint64_t g_adds_total;
 static _Atomic int g_live, g_live_peak;   // number of registered pools and peak (for the memory readout line)
 void nvn_dirty_stat(int *live, int *peak, int *cap) { *live = atomic_load(&g_live); *peak = atomic_load(&g_live_peak); *cap = MAX_RANGE; }
@@ -521,25 +530,51 @@ static int page_writable(uintptr_t a) {
 // scan then found no range to claim the fault, so the crash handler stopped the host on a write that was the tracker's (t_dirty_reuse). So a fault no range claims is re-executed
 // when the page is writable by now; and when it is not, but a protection change of this module ran during the scan (a pool registered over the page and protected it, say),
 // the scan runs again. Only a scan and look with no change of this module during them hands the fault on as not ours (the next hook, or the crash path)
+// ---- fault probe (DM_NVN_ATLAS_PROBE=1): record the PC/LR/SP, thread and time of guest writes to a protected probe page ----
+typedef struct { _Atomic uint64_t addr, pc, lr, sp, tid, ts; } fault_probe_t;
+static fault_probe_t g_fprobe[24];
+static _Atomic int g_fprobe_n, g_fprobe_armed;
+static _Atomic uintptr_t g_probe_lo;
+static _Atomic size_t g_probe_len;
+static volatile uint64_t g_cur_pc, g_cur_lr, g_cur_sp;
+static int g_fprobe_reported;
+void nvn_dirty_probe_set(const void *lo, size_t len) { atomic_store(&g_probe_lo, (uintptr_t)lo); atomic_store(&g_probe_len, len); }
+void nvn_dirty_probe_arm(void) { atomic_store(&g_fprobe_n, 0); atomic_store(&g_fprobe_armed, 1); }
+static void fault_probe_note(uintptr_t a) {
+    if (!atomic_load(&g_fprobe_armed)) return;
+    uintptr_t lo = atomic_load(&g_probe_lo); size_t ln = atomic_load(&g_probe_len);
+    if (!ln || a < lo || a >= lo + ln) return;
+    int i = atomic_fetch_add(&g_fprobe_n, 1);
+    if (i < 24) {
+        struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+        atomic_store(&g_fprobe[i].addr, (uint64_t)a); atomic_store(&g_fprobe[i].pc, g_cur_pc); atomic_store(&g_fprobe[i].lr, g_cur_lr);
+        atomic_store(&g_fprobe[i].sp, g_cur_sp); atomic_store(&g_fprobe[i].tid, (uint64_t)syscall(SYS_gettid));
+        atomic_store(&g_fprobe[i].ts, (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec);
+    }
+}
+void nvn_fault_probe_report(void) {
+    int n = atomic_load(&g_fprobe_n); if (n > 24) n = 24;
+    for (int i = g_fprobe_reported; i < n; i++) {
+        LOG("[probe] fault #%d t=%.3f addr=%#llx tid=%llu pc=%#llx lr=%#llx sp=%#llx", i, (double)atomic_load(&g_fprobe[i].ts) * 1e-9,
+            (unsigned long long)atomic_load(&g_fprobe[i].addr), (unsigned long long)atomic_load(&g_fprobe[i].tid),
+            (unsigned long long)atomic_load(&g_fprobe[i].pc), (unsigned long long)atomic_load(&g_fprobe[i].lr), (unsigned long long)atomic_load(&g_fprobe[i].sp));
+    }
+    if (n > g_fprobe_reported) g_fprobe_reported = n;
+}
 static int on_fault_slot(int slot, uintptr_t a) {
     range_t *r = rg(slot);
     if (!live_at(slot) || a < rb(r) || a >= re(r) || !pin(r)) return 0;
+    fault_probe_note(a);
+
     int ours = 0;
     if (a >= rb(r) && a < re(r)) ours = release_page(r, (a - rb(r)) >> g_shift, &g_faults);
+    if (ours) atomic_fetch_add(&r->faults, 1);
     unpin(r);
     return ours;
 }
 static int on_fault(void *addr, int is_write, void *uc) {
-    (void)uc;
     if (!is_write) return 0;
-    // DM_VK_NO_FAULT_HOOK=1 makes this hook claim nothing, so every fault reaches on_crash and is reported. It exists
-    // to tell "the dirty tracker mishandled a page" apart from "something else faults": with the hook off, a start that
-    // still crashes leaves a report, and one that no longer crashes was the hook's.
-    {
-        static int off = -1;
-        if (off < 0) { const char *e = getenv("DM_VK_NO_FAULT_HOOK"); off = e && atoi(e) != 0; }
-        if (off) return 0;
-    }
+    if (uc) { ucontext_t *u = (ucontext_t *)uc; g_cur_pc = u->uc_mcontext.pc; g_cur_lr = u->uc_mcontext.regs[30]; g_cur_sp = u->uc_mcontext.sp; }
     uintptr_t a = (uintptr_t)addr;
     int claimed = 0;
     for (int tries = 0; tries < 1000; tries++) {
@@ -756,6 +791,8 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
     }
     atomic_store_explicit(&r->base, base, memory_order_relaxed); atomic_store_explicit(&r->end, end, memory_order_relaxed); r->mem = (uintptr_t)mem; r->state = state; r->gen = gen;
     r->prot_lo = SIZE_MAX; r->prot_hi = 0; r->visit_gen = 0;
+    atomic_store_explicit(&r->faults, 0, memory_order_relaxed); atomic_store_explicit(&r->prot_pg, 0, memory_order_relaxed);
+    for (int k = 0; k < NSITE; k++) atomic_store_explicit(&r->psite[k], 0, memory_order_relaxed);
     atomic_store_explicit(&r->max_gen, 0, memory_order_relaxed);
     atomic_store_explicit(&r->born, atomic_fetch_add(&g_now, 1) + 1, memory_order_relaxed); atomic_fetch_add(&g_now, 1); atomic_fetch_add(&r->rgen, 1);   // published by the release store of live below; stamps taken from now on are past it
     int shared = 0;
@@ -997,6 +1034,9 @@ static void protect_range_locked(range_t *r, uintptr_t lo, uintptr_t hi, uint8_t
             mp(base + (run << g_shift), (i - run) << g_shift, PROT_READ);
             if (watch) mark_watch_locked(r, run, i - 1, watch);
             for (uintptr_t k = run; k < i; k++) atomic_store(&r->state[k], PG_PROT);
+            { uint64_t np_ = (uint64_t)(i - run); int s = (t_site >= 0 && t_site < NSITE) ? t_site : SITE_OTHER;
+              atomic_fetch_add(&r->prot_pg, np_); atomic_fetch_add(&r->psite[s], (uint32_t)np_);
+              atomic_fetch_add(&g_site_pg[s], np_); atomic_fetch_add(&g_site_calls[s], 1); }
             open = 0;
         }
         if (!took && i <= q && st == PG_BUSY && busy_wait(r, i)) i--;   // this page again
@@ -1212,6 +1252,29 @@ int nvn_dirty_since_cached(const void **span, const void *addr, size_t len, uint
 }
 int nvn_dirty_since_span(const void *span, const void *addr, size_t len, uint64_t stamp) { return nvn_dirty_since_cached(&span, addr, len, stamp); }
 int nvn_dirty_since(const void *addr, size_t len, uint64_t stamp) { return nvn_dirty_since_span(NULL, addr, len, stamp); }
+// Batched form of nvn_dirty_since_span for a whole pool: blocks of blk bytes over [addr, addr+len), bits[b>>3] bit (b&7) set where
+// written since stamp. One pin/unpin instead of one per block (vk_pools_sync_'s scan called it 4,000 times a submission, 0.85 ms).
+// Returns 0 (bits untouched) when no single registered range covers all of [addr, addr+len): the caller falls back to per-block calls.
+int nvn_dirty_blocks(const void *span, const void *addr, size_t len, size_t blk, uint64_t stamp, uint8_t *bits) {
+    if (!len || !blk) return 0;
+    uintptr_t a = (uintptr_t)addr, end = a + len; if (end < a) return 0;
+    range_t *r = pin_holding((range_t *)span, a, len);
+    if (!r) return 0;
+    size_t nb = (len + blk - 1) / blk; memset(bits, 0, (nb + 7) / 8);
+    int all = stamp < atomic_load_explicit(&r->born, memory_order_relaxed);
+    if (all) memset(bits, 0xff, (nb + 7) / 8);
+    else if (stamp < atomic_load_explicit(&r->max_gen, memory_order_acquire)) {
+        uintptr_t base = rb(r);
+        for (size_t b = 0; b < nb; b++) {
+            uintptr_t lo = a + b * blk, hi = lo + ((len - b * blk) < blk ? (len - b * blk) : blk);
+            uintptr_t p = (lo - base) >> g_shift, q = (hi - 1 - base) >> g_shift;
+            for (uintptr_t i = p; i <= q; i++) if (atomic_load(&r->gen[i]) > stamp) { bits[b >> 3] |= (uint8_t)(1u << (b & 7)); break; }
+        }
+    }
+    unpin(r);
+    if (all) for (size_t b = nb; b < ((nb + 7) / 8) * 8; b++) bits[b >> 3] &= (uint8_t)~(1u << (b & 7));
+    return 1;
+}
 // A page counts unless it holds a byte of an excepted range: a write the caller accounts for itself and judges any other write into those pages (none can be told from it by
 // the page's generation). nvn_mtl.m's DM_NVN_REUPLOADS line counts with no exception
 size_t nvn_dirty_since_except(const void *span, const void *addr, size_t len, uint64_t stamp, const uintptr_t (*ex)[2], int nex, uintptr_t *first) {
@@ -1264,6 +1327,41 @@ void nvn_dirty_slot_stats(int *live, int *used_slots, uint64_t *adds_total) {
     *live = active; *used_slots = n; *adds_total = atomic_load(&g_adds_total);
 }
 void nvn_dirty_stats(uint64_t *faults, uint64_t *preps) { *faults = atomic_load(&g_faults); *preps = atomic_load(&g_preps); }
+// P1.4 diagnostics: ranges (memory pools) by fault count, each with the pages protected in it per call site, and the protect totals per site
+void nvn_dirty_report(void) {
+    enum { TOPN = 6 };
+    struct { uint64_t faults, prot; uintptr_t base; uint64_t size; uint64_t ps[NSITE]; } top[TOPN];
+    memset(top, 0, sizeof top);
+    int n = atomic_load(&g_nr), live = 0;
+    for (int i = 0; i < n; i++) {
+        range_t *r = rg(i);
+        if (!live_at(i)) continue;
+        live++;
+        uint64_t f = atomic_load(&r->faults);
+        if (!f) continue;
+        int pos = TOPN;
+        for (int k = 0; k < TOPN; k++) if (f > top[k].faults) { pos = k; break; }
+        if (pos >= TOPN) continue;
+        for (int k = TOPN - 1; k > pos; k--) top[k] = top[k - 1];
+        top[pos].faults = f; top[pos].base = rb(r); top[pos].size = (uint64_t)(re(r) - rb(r)); top[pos].prot = atomic_load(&r->prot_pg);
+        for (int k = 0; k < NSITE; k++) top[pos].ps[k] = atomic_load(&r->psite[k]);
+    }
+    char ln[1000]; size_t o = 0; ln[0] = 0;
+    for (int k = 0; k < TOPN && top[k].faults; k++) {
+        if (o < sizeof ln - 1) o += (size_t)snprintf(ln + o, sizeof ln - o, " #%d base=%#llx %llu KB faults=%llu prot=%llu [", k + 1,
+            (unsigned long long)top[k].base, (unsigned long long)(top[k].size >> 10), (unsigned long long)top[k].faults, (unsigned long long)top[k].prot);
+        { int first = 1;
+          for (int s = 0; s < NSITE && o < sizeof ln - 1; s++) if (top[k].ps[s]) {
+              o += (size_t)snprintf(ln + o, sizeof ln - o, "%s%s %llu", first ? "" : ", ", g_site_name[s], (unsigned long long)top[k].ps[s]);
+              first = 0;
+          } }
+        if (o < sizeof ln - 1) o += (size_t)snprintf(ln + o, sizeof ln - o, "];");
+    }
+    LOG("[nvn] dirty attribution: %d live ranges; top faulting ranges:%s", live, ln[0] ? ln : " none");
+    o = 0; ln[0] = 0;
+    for (int s = 0; s < NSITE && o < sizeof ln - 1; s++) o += (size_t)snprintf(ln + o, sizeof ln - o, "%s%s %llu", s ? ", " : "", g_site_name[s], (unsigned long long)atomic_load(&g_site_pg[s]));
+    LOG("[nvn] protect pages by site: %s", ln);
+}
 void nvn_dirty_mp_stats(uint64_t *calls, uint64_t *pages, uint64_t *ns) {
     static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
     *calls = atomic_load(&g_mp_calls); *pages = atomic_load(&g_mp_pages); *ns = atomic_load(&g_mp_ticks) * tb.numer / tb.denom;

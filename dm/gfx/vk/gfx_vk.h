@@ -161,6 +161,10 @@ struct vkimg {
 #if defined(DM_OHOS)
     uint8_t zero_pending;             // deferred RT zero-init: folded into LOAD_OP_CLEAR on pass open, or flushed on non-RT use
     uint64_t write_fence;             // submission fence of the last GPU write to this image (per-texture ReadTexels wait)
+    uint8_t *bc_src, *bc_img;         // CPU-decoded (BC) packaged texture: source blocks and decoded image of the last upload, for incremental re-decode
+    size_t bc_src_len; uint32_t bc_w, bc_h;
+    uint8_t atlas_wait; uint32_t atlas_age;   // r8fix21: big BC atlas first used while still filling: placeholder until filled (vk_tex_watch_pkg uploads it)
+    uint8_t r4_st;                    // r4 diag: last logged big-texture state bits
 #endif
 };
 vkimg_t *vk_tex(const tex_t *t);                                 // the image of a texture object (created, uploaded or refreshed as needed)

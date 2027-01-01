@@ -245,6 +245,8 @@ static void nq_snapshot_sync(nq_node *n,const sync_t *s) {
     }
 }
 static _Atomic int nq_prepared;
+// 诊断（r8fix13）：guest 线程 flatten（nvn_queue_submit）与 worker replay（nq_worker）各自的墙钟时间，每 300 帧汇总打印一次
+static _Atomic uint64_t nq_guest_sub_ns, nq_replay_sub_ns;
 typedef struct { uint64_t wall, cpu, instr, cycles; int detailed; } nq_cost;
 static nq_cost nq_cost_begin(void) {
     nq_cost c = {.wall = now_ns(), .detailed = frame_rec()};
@@ -465,7 +467,7 @@ static void *nq_worker(void *unused) {
             nvn_rt_tick(rt);
             dm_host_mutex_lock(&g_sub_mu); void *pool=objc_autoreleasePoolPush();
             if(!atomic_load_explicit(&nq_prepared,memory_order_acquire)) { dm_host_work++; mtl_prepare(); dm_host_work--; atomic_store_explicit(&nq_prepared,1,memory_order_release); }
-            gfx_enter(); nq_cost cost=nq_cost_begin();
+            gfx_enter(); nq_cost cost=nq_cost_begin(); uint64_t nqr0=now_ns();
             uint64_t j_frame = j->frame;
             if(frame==UINT64_MAX || j_frame>frame) { frame=j_frame; mtl_set_frame(frame); nq_worker_sample_frame(cost.detailed); }
             mtl_queue_activate(q->serial); mtl_set_queue_origin_lower_left(q->origin);
@@ -585,7 +587,7 @@ static void *nq_worker(void *unused) {
                 present=mtl_present(&n->texture,n->period,n->crop,n->present_flags,&copy); mtl_tex_unpin(n->texture.serial);
                 { void dm_vi_frame_ticket(uint64_t,uint64_t); dm_vi_frame_ticket(j->frame+1,present); }
             }
-            nq_cost_end(cost); gfx_leave(); objc_autoreleasePoolPop(pool); pthread_mutex_unlock(&g_sub_mu);
+            nq_cost_end(cost); atomic_fetch_add(&nq_replay_sub_ns, now_ns()-nqr0); gfx_leave(); objc_autoreleasePoolPop(pool); pthread_mutex_unlock(&g_sub_mu);
         }
         for (nq_node *cur = b_head; cur; cur = cur->next) {
             if(cur->ubq) { mtl_ubq_release(cur->ubq, fence); cur->ubq=NULL; }
@@ -1007,7 +1009,7 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     if(need_lock) dm_host_mutex_lock(&g_sub_mu);
     void *pool=objc_autoreleasePoolPush();
     if(need_lock) { dm_host_work++; mtl_prepare(); dm_host_work--; atomic_store_explicit(&nq_prepared,1,memory_order_release); }
-    nq_cost cost=nq_cost_begin();
+    nq_cost cost=nq_cost_begin(); uint64_t nqg0=now_ns();
     if(stream) {
         j->open=1;
         pthread_mutex_lock(&nq_mu); nq_queue *nq=nq_get(q); j->cs=&nq->cs; nq_enqueue(nq,j); pthread_mutex_unlock(&nq_mu);
@@ -1015,10 +1017,8 @@ void nvn_queue_submit(queue_t *q,int count,const uint64_t *handles) {
     } else {
         pthread_mutex_lock(&nq_mu); j->cs=&nq_get(q)->cs; pthread_mutex_unlock(&nq_mu);
     }
-    for(int i=0;i<count;i++) nq_flatten(j,(const uint8_t *)(uintptr_t)handles[i]); nq_end(j);
-    nq_cost_end(cost); objc_autoreleasePoolPop(pool);
-    nvn_cap_queue(q->serial,j->cap_waits);
-    pthread_mutex_lock(&nq_mu); nq_writes_publish_locked(j); nq_publish_staged(j);
+    for(int i=0;i<count;i++) nq_flatten(j,(const uint8_t *)(uintptr_t)handles[i]); nq_end(j);    nq_cost_end(cost); atomic_fetch_add(&nq_guest_sub_ns, now_ns()-nqg0); objc_autoreleasePoolPop(pool);
+    nvn_cap_queue(q->serial,j->cap_waits);    pthread_mutex_lock(&nq_mu); nq_writes_publish_locked(j); nq_publish_staged(j);
     if(stream) { j->open=0; pthread_cond_broadcast(&nq_cv); }
     else nq_enqueue(nq_get(q),j);
     pthread_mutex_unlock(&nq_mu);

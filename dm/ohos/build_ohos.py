@@ -222,6 +222,7 @@ if a.lib:
                        cwd=str(obj), capture_output=True, text=True, errors='replace')
     if r.returncode: print(r.stderr.strip(), file=sys.stderr); sys.exit(1)
     print(f'linked {out / "libdmhost.so"}')
+    shutil.copy2(out / 'libdmhost.so', out / 'libdmhost.unstripped.so')   # symbol table kept for DM_VK_PROF offsets
     if a.release:
         subprocess.run([str(bin_ / ('llvm-strip.exe' if os.name == 'nt' else 'llvm-strip')), '--strip-unneeded', str(out / 'libdmhost.so')], check=True)
         print(f'stripped {out / "libdmhost.so"}: {(out / "libdmhost.so").stat().st_size // 1024} KB')

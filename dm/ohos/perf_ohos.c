@@ -28,7 +28,7 @@ int dm_perf_pin_cpus(const char *e, cpu_set_t *set, char *l, size_t ln) {
         int prime = !strcmp(e, "prime"); long mhz[32] = {0}, hi = 0, lo = 0;
         for (long c = 0; c < n; c++) { char p[96]; snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%ld/cpufreq/cpuinfo_max_freq", c); FILE *f = fopen(p, "r");
             if (f) { if (fscanf(f, "%ld", &mhz[c]) != 1) mhz[c] = 0; fclose(f); } mhz[c] /= 1000; if (mhz[c] > hi) hi = mhz[c]; if (mhz[c] && (!lo || mhz[c] < lo)) lo = mhz[c]; }
-        if (!hi || hi == lo) { LOG("[perf] DM_PIN_REPLAY: the cores' clocks are unknown or all alike, not pinned"); return -1; }
+        if (!hi || hi == lo) { LOG("[perf] DM_PIN_REPLAY: the cores' clocks are unknown or all alike, not pinned (sysfs cpufreq is often locked on HarmonyOS; use the explicit list form, e.g. DM_PIN_REPLAY=4-7)"); return -1; }
         for (long c = 0; c < n; c++) if (prime ? mhz[c] == hi : mhz[c] > lo) { CPU_SET(c, set); o += snprintf(l + o, ln - o, " %ld", c); }
         return 0;
     }
@@ -46,7 +46,7 @@ int dm_perf_pin_cpus(const char *e, cpu_set_t *set, char *l, size_t ln) {
 
 // On the replay thread itself.
 void dm_perf_replay_thread(void) {
-    const char *e = getenv("DM_PIN_REPLAY"); if (!e || !*e || !strcmp(e, "0")) return;
+    const char *e = getenv("DM_PIN_REPLAY"); if (!e || !*e || !strcmp(e, "0")) { LOG("[perf] DM_PIN_REPLAY unset: the replay thread is not pinned"); return; }
     cpu_set_t set; char l[96]; if (dm_perf_pin_cpus(e, &set, l, sizeof l)) return;
     if (sched_setaffinity(0, sizeof set, &set)) { LOG("[perf] DM_PIN_REPLAY: sched_setaffinity refused (%s)", strerror(errno)); return; }
     LOG("[perf] replay thread on CPUs%s", l);
@@ -86,9 +86,9 @@ void dm_perf_pin_fast(const char *tag) {
 #define REPLAY_COMM "NVN queue repla"   // comm is cut at 15 characters
 void dm_perf_pin_replay(void) {
     static _Atomic int done; if (atomic_load(&done)) return; atomic_store(&done, 1);
-    const char *e = getenv("DM_PIN_REPLAY"); if (!e || !*e || !strcmp(e, "0")) return;
+    const char *e = getenv("DM_PIN_REPLAY"); if (!e || !*e || !strcmp(e, "0")) { LOG("[perf] DM_PIN_REPLAY unset: the queue replay thread is not pinned"); return; }
     cpu_set_t set; char l[96]; if (dm_perf_pin_cpus(e, &set, l, sizeof l)) return;
-    DIR *d = opendir("/proc/self/task"); if (!d) { LOG("[perf] DM_PIN_REPLAY: /proc/self/task cannot be opened"); return; }
+    DIR *d = opendir("/proc/self/task"); if (!d) { LOG("[perf] DM_PIN_REPLAY: /proc/self/task cannot be opened (%s)", strerror(errno)); return; }
     long tid = 0; char nm[64];
     for (struct dirent *x; !tid && (x = readdir(d));) if (x->d_name[0] >= '0' && x->d_name[0] <= '9') { char p[96]; snprintf(p, sizeof p, "/proc/self/task/%s/comm", x->d_name);
         FILE *f = fopen(p, "r"); if (!f) continue; int got = fgets(nm, sizeof nm, f) != NULL; fclose(f);

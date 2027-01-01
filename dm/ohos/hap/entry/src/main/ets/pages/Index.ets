@@ -54,7 +54,8 @@ import { router } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { importPack, readPackHeader, readStamp, writeStamp, removeTree, PackInfo, ImportProgress } from './PackImport';
 import { packSave, saveDir, SaveProgress } from './SaveData';
-import { GameEntry, gamesDir, listGames, deleteGame, humanSize, displayName, imageUriFor } from './GameLibrary';
+import { GameEntry, gamesDir, listGames, deleteGame, humanSize, displayName, imageUriFor, markGameLaunched } from './GameLibrary';
+import { applySysLangToGame, readSysLangSync } from '../common/SysLang';
 
 // The dev data import's loopback port (P2.1): devpush.py serves the pack here and `hdc fport` forwards the
 // device's 127.0.0.1:IMPORT_PORT to it, so a 14 GB pack reaches the sandbox without a HAP module.
@@ -436,6 +437,8 @@ struct Index {
     dmhost.log(`launch: ${titleId} from ${root}`);
     this.loadPadConfig(root);
     this.applySavedOpMode();
+    markGameLaunched(root);
+    this.applySysLang(root);
     dmhost.startGame(root, filesDir + '/save', cache);
   }
 
@@ -973,6 +976,23 @@ struct Index {
       // default to profile opmode
     }
     dmhost.setOpMode(mode === 'handheld' ? 0 : mode === 'docked' ? 1 : -1);
+  }
+
+  /**
+   * 系统语言: keep this game's env.txt DM_LANG in step with 设置 → 系统语言 right before the host starts.
+   * Done on the launch path (not only on the settings page) so a pack installed or imported under an older
+   * setting picks the current language up on its first start.
+   */
+  private applySysLang(root: string): void {
+    try {
+      const ctx = this.getUIContext().getHostContext();
+      if (!ctx) return;
+      const lang: string = readSysLangSync(ctx);
+      const ok: boolean = applySysLangToGame(root, lang);
+      dmhost.log(`lang: ${lang} -> ${root}/env.txt ${ok ? 'ok' : 'failed'}`);
+    } catch (e) {
+      // a failed write must not block the launch
+    }
   }
 
   private loadAppAudioPrefs(): void {
@@ -1648,6 +1668,7 @@ struct Index {
                 this.importNote = p.currentName.length ? p.currentName : 'finishing';
               });
               writeStamp(dstD, infoD.stamp);
+              this.applySysLang(dstD);
               this.importing = false;
               this.importNote = '';
               dmhost.log(`staging: unpacked ${nC} files from the cached pack`);
@@ -1804,6 +1825,7 @@ struct Index {
             this.importNote = p.currentName.length ? p.currentName : 'finishing';
           });
           writeStamp(dst, info.stamp);
+          this.applySysLang(dst);
           this.importing = false;
           this.importNote = '';
           this.selectedTitle = info.title;
@@ -2054,6 +2076,7 @@ struct Index {
         this.importNote = p.currentName.length ? p.currentName : 'finishing';
       });
       writeStamp(root, info.stamp);
+      this.applySysLang(root);
       this.importNote = `imported ${n} files (stamp ${info.stamp.substring(0, 12)})`;
       dmhost.log(`import: ${n} files into ${root}, stamp ${info.stamp.substring(0, 12)}`);
       this.importing = false;
@@ -2182,6 +2205,9 @@ struct Index {
       dmhost.stopDemo();
       this.loadPadConfig(root);   // P1.4: the pack's default layout and the user's saved layout (async, draws when loaded)
       this.applySavedOpMode();
+      // Remember this launch: the library lists recently launched games first, so this one is leftmost next time.
+      markGameLaunched(root);
+      this.applySysLang(root);
       dmhost.startGame(root, files + '/save', cache);
     } else {
       this.pendingEditOnLoad = false;

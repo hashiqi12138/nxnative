@@ -57,7 +57,8 @@ export function listGameNames(filesDir: string): GameEntry[] {
       iconPath: '',
       kept: false,
       stale: false,
-      perf: null
+      perf: null,
+      lastLaunch: readLastLaunch(game)
     });
   }
   return out;
@@ -89,6 +90,43 @@ export interface GameEntry {
    * which survives a re-import because PackImport only clears mods/, RomFS/ and aoc/.
    */
   perf: PerfRecord | null;
+  /**
+   * When the player last started this game (epoch ms, from <root>/.last-launch); 0 = never launched.
+   * listGames() sorts on it first, so the most recently launched game is the leftmost card in the library.
+   */
+  lastLaunch: number;
+}
+
+/** Marker file beside the game's data: epoch ms written by markGameLaunched() when the game is started. */
+const LAST_LAUNCH_FILE: string = '/.last-launch';
+
+/**
+ * Record that the game was just started (epoch ms in <root>/.last-launch). listGames() reads it back and puts the
+ * most recently launched game leftmost; the library page then opens focused on that card.
+ */
+export function markGameLaunched(root: string, when: number = Date.now()): void {
+  try {
+    const f = fs.openSync(root + LAST_LAUNCH_FILE, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+    try {
+      fs.writeSync(f.fd, `${when}`);
+    } finally {
+      fs.closeSync(f);
+    }
+  } catch (e) {
+    // a launch that cannot be recorded still plays: the card just stays where it was in the list
+    dmhost.log(`library: could not record the launch of ${root}: ${e}`);
+  }
+}
+
+/** Epoch ms of the last recorded launch (see markGameLaunched), or 0 when the game was never launched. */
+export function readLastLaunch(root: string): number {
+  try {
+    const n: number = parseFloat(fs.readTextSync(root + LAST_LAUNCH_FILE).trim());
+    return isNaN(n) || n < 0 ? 0 : n;
+  } catch (e) {
+    // no file: never launched through the library
+    return 0;
+  }
 }
 
 /**
@@ -495,7 +533,8 @@ export function readPackNameZh(root: string): string {
 }
 
 /**
- * List the installed games, newest stamp first.
+ * List the installed games: most recently launched first (the library's leftmost card is the game the player
+ * started last), then the games never launched in the old order, newest stamp first.
  *
  * Each game's directory carries a .meta.json written at import time, so a load costs one read per game instead of
  * a walk over 41k files (measured: 500 ms for five games without the cache). A game whose cache is missing or
@@ -583,11 +622,16 @@ export function listGames(filesDir: string): GameEntry[] {
       stale: isStaleBuild(root),
       // Read on every scan rather than cached: perf.json is small, it changes without the pack's stamp changing (a
       // fresh measurement never touches the data), and a cached copy would show a stale number after a re-measure.
-      perf: bestFor(readPerf(root), DEVICE_MODEL)
+      perf: bestFor(readPerf(root), DEVICE_MODEL),
+      lastLaunch: readLastLaunch(root)
     });
   }
-  // newest stamp first: a fresh import floats to the top
-  out.sort((a: GameEntry, b: GameEntry): number => a.stamp < b.stamp ? 1 : (a.stamp > b.stamp ? -1 : 0));
+  // Most recently launched first: the leftmost card is the game the player started last, then the ones before it
+  // in recency order. Games never launched (lastLaunch 0) follow in the old order, newest stamp first.
+  out.sort((a: GameEntry, b: GameEntry): number => {
+    if (a.lastLaunch !== b.lastLaunch) return b.lastLaunch - a.lastLaunch;
+    return a.stamp < b.stamp ? 1 : (a.stamp > b.stamp ? -1 : 0);
+  });
   dmhost.log(`library: listGames -> ${out.length} game(s): ${out.map((g: GameEntry): string => g.titleId + (g.perf !== null ? '(perf)' : '')).join(' ')}`);
   return out;
 }

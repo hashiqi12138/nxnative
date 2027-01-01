@@ -30,7 +30,7 @@
 #define LOG_RING_LINES 512
 #define RED_RING_LINES 64
 #define LOG_LINE_CAP   256
-#define LOG_FILE_MAX   (4u * 1024u * 1024u)
+#define LOG_FILE_MAX   (16u * 1024u * 1024u)   // was 4 MB; 16 MB so a pass-list trace window (DM_VK_TRACE_FROM/_TO) fits
 
 static _Atomic int g_log_fd = -1;
 static _Atomic uint32_t g_log_bytes;

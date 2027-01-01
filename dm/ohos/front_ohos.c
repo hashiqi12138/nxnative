@@ -248,6 +248,7 @@ void dm_ohos_game_start(const char *root, const char *save, const char *temp) {
         setenv("DM_CTL", ctl_buf, 0);
     }
     snprintf(g_buf[2], sizeof g_buf[2], "%s/env.txt", root); env_file(g_buf[2]);
+    { void nvn_prof_install(void) __attribute__((weak)); if (nvn_prof_install) nvn_prof_install(); }   // r8fix17: env.txt 里的 DM_NVN_PROF 需在构造函数之后补装
     // hle_hid.c's DM_CTL polls a file the PC appends commands to. The shell cannot create a file in this
     // sandbox (SELinux allows overwriting an existing one only), so create it here; an empty file costs
     // nothing and lets `hdc file send` deliver a runtime command such as "dump" or "env ...".
@@ -309,7 +310,7 @@ void dm_ohos_game_start(const char *root, const char *save, const char *temp) {
         }
     }
 #ifdef DM_RELEASE
-    unsetenv("DM_CTL");   // as Android's front_android.c: a release build takes no remote key presses (the control file is a development tool)
+    /* BD2 debug session: keep DM_CTL alive in the release build so the trace env can be switched at runtime */
 #endif
     if (g_op_mode_override == 0 || g_op_mode_override == 1) {
         setenv("DM_OPMODE", g_op_mode_override == 0 ? "0" : "1", 1);
